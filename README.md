@@ -14,6 +14,7 @@
 
 # IGUANAx
 
+[![CI](https://github.com/mariocaballeroyus/iguanax/actions/workflows/ci.yml/badge.svg)](https://github.com/mariocaballeroyus/iguanax/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
