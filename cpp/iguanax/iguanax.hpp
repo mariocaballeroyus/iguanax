@@ -1,0 +1,16 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef IGUANAX_IGUANAX_HPP
+#define IGUANAX_IGUANAX_HPP
+
+/**
+ * @brief Isogeometric boundary-unfitted analysis with MPI parallelism
+ */
+namespace iguanax
+{
+} // namespace iguanax
+
+#endif // IGUANAX_IGUANAX_HPP

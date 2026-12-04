@@ -1,0 +1,26 @@
+find_package(MPI REQUIRED COMPONENTS CXX)
+
+add_executable(iguanax_tests
+    main.cpp)
+
+set_target_properties(iguanax_tests PROPERTIES CXX_EXTENSIONS OFF)
+
+target_compile_options(iguanax_tests PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>)
+
+target_link_libraries(iguanax_tests PRIVATE
+    IGUANAx::iguanax
+    Catch2::Catch2
+    MPI::MPI_CXX)
+
+# Run the tests on 1 to 4 ranks
+foreach(num_ranks 1 2 3 4)
+    add_test(NAME iguanax_tests_np_${num_ranks}
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${num_ranks}
+                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:iguanax_tests>
+                     --allow-running-no-tests ${MPIEXEC_POSTFLAGS})
+
+    set_tests_properties(iguanax_tests_np_${num_ranks} PROPERTIES
+        PROCESSORS ${num_ranks}
+        TIMEOUT 300)
+endforeach()
