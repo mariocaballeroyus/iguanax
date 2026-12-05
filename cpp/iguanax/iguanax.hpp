@@ -6,6 +6,8 @@
 #ifndef IGUANAX_IGUANAX_HPP
 #define IGUANAX_IGUANAX_HPP
 
+#include "iguanax/grid/knot_vector.hpp"
+
 /**
  * @brief Isogeometric boundary-unfitted analysis with MPI parallelism
  */
