@@ -58,6 +58,13 @@ KnotVector::KnotVector(int degree, std::vector<double> knots)
                                         "p + 1 times");
         }
     }
+
+    // The elements are the non-empty spans [t_s, t_{s+1}) with p <= s < m-p-1
+    for (std::size_t span = order - 1; span + order < num_knots; ++span) {
+        if (knots_[span] < knots_[span + 1]) {
+            element_spans_.push_back(static_cast<int>(span));
+        }
+    }
 }
 
 } // namespace iguanax

@@ -6,6 +6,7 @@
 #ifndef IGUANAX_GRID_KNOT_VECTOR_HPP
 #define IGUANAX_GRID_KNOT_VECTOR_HPP
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -56,12 +57,50 @@ public:
     /// @brief Number of functions active on each element, p + 1
     int num_active() const noexcept { return degree_ + 1; }
 
+    /// @brief Number of elements
+    int num_elements() const noexcept
+    {
+        return static_cast<int>(element_spans_.size());
+    }
+
+    /**
+     * @brief Index s of the knot at which an element starts, the last of its
+     *        repeats, so that t_s < t_{s+1}
+     *
+     * The element runs from t_s to t_{s+1}, and the functions active on it
+     * are those of index s - p to s
+     *
+     * @param element Element index
+     *
+     * @pre @p element lies in [0, num_elements())
+     */
+    int element_span(int element) const noexcept
+    {
+        return element_spans_[static_cast<std::size_t>(element)];
+    }
+
+    /**
+     * @brief Index of the first function active on an element, s - p with s
+     *        the span of the element
+     *
+     * @param element Element index
+     *
+     * @pre @p element lies in [0, num_elements())
+     */
+    int first_active(int element) const noexcept
+    {
+        return element_span(element) - degree_;
+    }
+
 private:
     /// @brief Polynomial degree p of the space
     int degree_;
 
     /// @brief Non-decreasing knots t_0, ..., t_{m-1}
     std::vector<double> knots_;
+
+    /// @brief Index of the knot at which each element starts, increasing
+    std::vector<int> element_spans_;
 };
 
 } // namespace iguanax
