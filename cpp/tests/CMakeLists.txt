@@ -1,7 +1,8 @@
 find_package(MPI REQUIRED COMPONENTS CXX)
 
 add_executable(iguanax_tests
-    main.cpp)
+    main.cpp
+    grid/test_knot_vector.cpp)
 
 set_target_properties(iguanax_tests PROPERTIES CXX_EXTENSIONS OFF)
 
@@ -18,7 +19,7 @@ foreach(num_ranks 1 2 3 4)
     add_test(NAME iguanax_tests_np_${num_ranks}
              COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${num_ranks}
                      ${MPIEXEC_PREFLAGS} $<TARGET_FILE:iguanax_tests>
-                     --allow-running-no-tests ${MPIEXEC_POSTFLAGS})
+                     ${MPIEXEC_POSTFLAGS})
 
     set_tests_properties(iguanax_tests_np_${num_ranks} PROPERTIES
         PROCESSORS ${num_ranks}
