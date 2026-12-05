@@ -1,9 +1,15 @@
-add_library(iguanax INTERFACE)
+add_library(iguanax
+    grid/knot_vector.cpp)
 
 add_library(IGUANAx::iguanax ALIAS iguanax)
 
-target_compile_features(iguanax INTERFACE cxx_std_20)
+target_compile_features(iguanax PUBLIC cxx_std_20)
 
-target_include_directories(iguanax INTERFACE ${PROJECT_SOURCE_DIR}/cpp)
+set_target_properties(iguanax PROPERTIES CXX_EXTENSIONS OFF)
 
-target_link_libraries(iguanax INTERFACE Eigen3::Eigen)
+target_compile_options(iguanax PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>)
+
+target_include_directories(iguanax PUBLIC ${PROJECT_SOURCE_DIR}/cpp)
+
+target_link_libraries(iguanax PUBLIC Eigen3::Eigen)
