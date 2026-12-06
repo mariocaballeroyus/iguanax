@@ -7,6 +7,7 @@
 #define IGUANAX_IGUANAX_HPP
 
 #include "iguanax/basis/bspline.hpp"
+#include "iguanax/basis/tensor_bspline.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
 
