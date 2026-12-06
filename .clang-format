@@ -26,6 +26,7 @@ BreakBeforeBinaryOperators: NonAssignment
 PenaltyReturnTypeOnItsOwnLine: 1000
 SpaceAfterTemplateKeyword: false
 BinPackParameters: false
+PackConstructorInitializers: NextLineOnly
 AllowShortFunctionsOnASingleLine: InlineOnly
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false

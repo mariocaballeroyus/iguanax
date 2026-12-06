@@ -6,6 +6,7 @@
 #ifndef IGUANAX_IGUANAX_HPP
 #define IGUANAX_IGUANAX_HPP
 
+#include "iguanax/basis/bspline.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 
 /**

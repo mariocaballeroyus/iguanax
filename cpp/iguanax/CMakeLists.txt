@@ -1,4 +1,5 @@
 add_library(iguanax
+    basis/bspline.cpp
     grid/knot_vector.cpp)
 
 add_library(IGUANAx::iguanax ALIAS iguanax)
