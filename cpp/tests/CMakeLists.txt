@@ -3,7 +3,8 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 add_executable(iguanax_tests
     main.cpp
     basis/test_bspline.cpp
-    grid/test_knot_vector.cpp)
+    grid/test_knot_vector.cpp
+    tensor/test_kronecker_product.cpp)
 
 set_target_properties(iguanax_tests PROPERTIES CXX_EXTENSIONS OFF)
 
