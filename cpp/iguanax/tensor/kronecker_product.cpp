@@ -10,14 +10,17 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/basis/bspline.hpp"
+
 namespace iguanax
 {
 
 namespace
 {
 
-// Largest number of rows of factors 0 to d - 2, whose columns go on the stack
-constexpr int max_functions = 16;
+// Largest number of rows of factors 0 to d - 2, whose columns go on the stack,
+// tied to the B-spline degree so that raising it cannot overflow the stack
+constexpr int max_functions = BSpline::max_degree + 1;
 
 } // namespace
 
