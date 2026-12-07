@@ -1,5 +1,6 @@
 add_library(iguanax
     basis/bspline.cpp
+    basis/tensor_bspline.cpp
     grid/knot_vector.cpp
     tensor/kronecker_product.cpp)
 

@@ -1,0 +1,91 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "iguanax/basis/tensor_bspline.hpp"
+
+#include <array>
+#include <cstdint>
+#include <utility>
+
+#include <Eigen/Core>
+
+#include "iguanax/tensor/kronecker_product.hpp"
+
+namespace iguanax
+{
+
+template<int d> requires(d >= 1 && d <= 3)
+TensorBSpline<d>::TensorBSpline(std::array<BSpline, d> bsplines)
+    : bsplines_(std::move(bsplines))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+std::int64_t TensorBSpline<d>::num_functions() const noexcept
+{
+    // The product of the numbers of functions in each direction
+    std::int64_t count = 1;
+
+    for (const BSpline& basis : bsplines_) {
+        count *= basis.knot_vector().num_functions();
+    }
+
+    return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+std::int64_t TensorBSpline<d>::num_elements() const noexcept
+{
+    // The product of the numbers of elements in each direction
+    std::int64_t count = 1;
+
+    for (const BSpline& basis : bsplines_) {
+        count *= basis.knot_vector().num_elements();
+    }
+
+    return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+int TensorBSpline<d>::num_active() const noexcept
+{
+    // The product of p_k + 1 over the directions
+    int count = 1;
+
+    for (const BSpline& basis : bsplines_) {
+        count *= basis.knot_vector().num_active();
+    }
+
+    return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void TensorBSpline<d>::evaluate_on(const MultiIndex& element,
+                                   const PointGrid& points,
+                                   Factors& factors,
+                                   Eigen::MatrixXd& values) const
+{
+    // Loop over the directions k, each evaluated at its own points only
+    for (int k = 0; k < d; ++k) {
+        bsplines_[k].evaluate_on(element[k], points[k], factors[k]);
+    }
+
+    // Values = F_{d-1} x ... x F_0
+    if constexpr (d == 1) {
+        kronecker_product<1>({factors[0]}, values);
+    }
+    else if constexpr (d == 2) {
+        kronecker_product<2>({factors[0], factors[1]}, values);
+    }
+    else {
+        kronecker_product<3>({factors[0], factors[1], factors[2]}, values);
+    }
+}
+
+template class TensorBSpline<1>;
+template class TensorBSpline<2>;
+template class TensorBSpline<3>;
+
+} // namespace iguanax
