@@ -8,6 +8,9 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
+
+#include <Eigen/Core>
 
 #include "iguanax/basis/bspline.hpp"
 
@@ -37,6 +40,12 @@ public:
     /// @brief Index in each direction of an element or a function
     using MultiIndex = std::array<int, d>;
 
+    /// @brief Tensor grid of points, given by its coordinates in each direction
+    using PointGrid = std::array<std::span<const double>, d>;
+
+    /// @brief Univariate values of each direction, of size (p_k+1,n_k)
+    using Factors = std::array<Eigen::MatrixXd, d>;
+
     /**
      * @brief Constructs the tensor product of univariate bases
      *
@@ -64,6 +73,25 @@ public:
 
     /// @brief Number of functions active on each element
     int num_active() const noexcept;
+
+    /**
+     * @brief Evaluates the functions active on an element at a grid of points
+     *
+     * Each function is evaluated as its polynomial on the element. The values
+     * are the Kronecker product of factors[d-1], ..., factors[0]
+     *
+     * @param element Index of the element in each direction
+     * @param points Grid of points
+     * @param factors Univariate values of each direction, resized when needed
+     * @param values Values of size (num_active,num_points), rows and columns
+     *        ordered as their multi-indices, resized when needed
+     *
+     * @pre element[k] lies in [0, bspline(k).knot_vector().num_elements())
+     */
+    void evaluate_on(const MultiIndex& element,
+                     const PointGrid& points,
+                     Factors& factors,
+                     Eigen::MatrixXd& values) const;
 
 private:
     /// @brief Univariate basis of each direction

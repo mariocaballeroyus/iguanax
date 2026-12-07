@@ -9,6 +9,10 @@
 #include <cstdint>
 #include <utility>
 
+#include <Eigen/Core>
+
+#include "iguanax/tensor/kronecker_product.hpp"
+
 namespace iguanax
 {
 
@@ -55,6 +59,29 @@ int TensorBSpline<d>::num_active() const noexcept
     }
 
     return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void TensorBSpline<d>::evaluate_on(const MultiIndex& element,
+                                   const PointGrid& points,
+                                   Factors& factors,
+                                   Eigen::MatrixXd& values) const
+{
+    // Loop over the directions k, each evaluated at its own points only
+    for (int k = 0; k < d; ++k) {
+        bsplines_[k].evaluate_on(element[k], points[k], factors[k]);
+    }
+
+    // Values = F_{d-1} x ... x F_0
+    if constexpr (d == 1) {
+        kronecker_product<1>({factors[0]}, values);
+    }
+    else if constexpr (d == 2) {
+        kronecker_product<2>({factors[0], factors[1]}, values);
+    }
+    else {
+        kronecker_product<3>({factors[0], factors[1], factors[2]}, values);
+    }
 }
 
 template class TensorBSpline<1>;
