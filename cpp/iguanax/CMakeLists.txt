@@ -1,6 +1,7 @@
 add_library(iguanax
     basis/bspline.cpp
     basis/tensor_bspline.cpp
+    grid/cartesian_partition.cpp
     grid/knot_vector.cpp
     tensor/kronecker_product.cpp)
 
@@ -15,4 +16,4 @@ target_compile_options(iguanax PRIVATE
 
 target_include_directories(iguanax PUBLIC ${PROJECT_SOURCE_DIR}/cpp)
 
-target_link_libraries(iguanax PUBLIC Eigen3::Eigen)
+target_link_libraries(iguanax PUBLIC Eigen3::Eigen MPI::MPI_CXX)

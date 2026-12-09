@@ -1,0 +1,176 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef IGUANAX_GRID_CARTESIAN_PARTITION_HPP
+#define IGUANAX_GRID_CARTESIAN_PARTITION_HPP
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include <mpi.h>
+
+namespace iguanax
+{
+
+/**
+ * @brief Partition of the elements of a tensor grid among the ranks of a
+ *        communicator, cutting each direction
+ *
+ * The ranks form a grid, and the elements of each direction are split
+ * evenly among the ranks of that direction, so that each rank owns a box
+ * of elements. The global indices follow the ranks: each rank owns a
+ * contiguous block, in rank order, and numbers the elements of its box
+ * with direction 0 fastest, so they differ from the natural indices of the
+ * whole grid
+ *
+ * Replicated: every rank builds it from the same arguments, without
+ * communicating, although the elements it describes are distributed
+ *
+ * @tparam d Number of directions of the grid, from 1 to 3
+ */
+template<int d> requires(d >= 1 && d <= 3)
+class CartesianPartition
+{
+public:
+    /// @brief One integer per direction: the index of an element, or a
+    ///        number of elements or of ranks
+    using MultiIndex = std::array<int, d>;
+
+    /// @brief Box of elements, with begin[k] <= e_k < end[k] in direction k
+    struct Box
+    {
+        /// @brief First element in each direction
+        MultiIndex begin;
+
+        /// @brief One past the last element in each direction
+        MultiIndex end;
+    };
+
+    /**
+     * @brief Partitions the elements among a given grid of ranks
+     *
+     * @param comm Communicator
+     * @param num_elements Number of elements N_k in each direction
+     * @param num_ranks Number of ranks n_k in each direction
+     *
+     * @pre @p comm stays valid for the lifetime of the partition
+     *
+     * @throws std::invalid_argument If a direction has no elements
+     * @throws std::invalid_argument If the elements are too many for 64-bit
+     *         indices
+     * @throws std::invalid_argument If a direction has no ranks
+     * @throws std::invalid_argument If the grid of ranks has not the size
+     *         of the communicator
+     * @throws std::invalid_argument If a direction has more ranks than
+     *         elements
+     * @throws std::invalid_argument If a rank would own more elements than
+     *         a 32-bit index holds
+     *
+     * @note Collective
+     */
+    CartesianPartition(MPI_Comm comm,
+                       const MultiIndex& num_elements,
+                       const MultiIndex& num_ranks);
+
+    /// @brief Communicator among whose ranks the elements are partitioned
+    MPI_Comm comm() const noexcept { return comm_; }
+
+    /// @brief Number of elements, N_0 ... N_{d-1}
+    std::int64_t num_elements() const noexcept;
+
+    /**
+     * @brief Number of elements N_k in a direction
+     *
+     * @param direction Direction index
+     *
+     * @pre @p direction lies in [0, d)
+     */
+    int num_elements(int direction) const noexcept
+    {
+        return num_elements_[direction];
+    }
+
+    /**
+     * @brief Number of ranks n_k in a direction
+     *
+     * @param direction Direction index
+     *
+     * @pre @p direction lies in [0, d)
+     */
+    int num_ranks(int direction) const noexcept
+    {
+        return num_ranks_[direction];
+    }
+
+    /// @brief Box of the elements owned by the calling rank
+    Box owned_box() const noexcept { return box_of(rank_); }
+
+    /**
+     * @brief Box of the elements owned by a rank
+     *
+     * @param rank Rank of the communicator
+     *
+     * @pre @p rank lies in [0, size of the communicator)
+     */
+    Box box_of(int rank) const noexcept;
+
+    /// @brief Number of elements owned by the calling rank
+    std::int32_t num_owned() const noexcept;
+
+    /// @brief Global indices owned by the calling rank, from the first to
+    ///        one past the last
+    std::array<std::int64_t, 2> owned_range() const noexcept;
+
+    /**
+     * @brief Rank that owns an element
+     *
+     * @param element Index of the element in each direction
+     *
+     * @pre element[k] lies in [0, num_elements(k))
+     */
+    int owner(const MultiIndex& element) const noexcept;
+
+    /**
+     * @brief Global index of an element, owned by the calling rank or not
+     *
+     * With s_k and w_k the start and the width in direction k of the box
+     * that holds the element, and l_k = e_k - s_k, for d = 3
+     *
+     *     s_2 N_0 N_1 + w_2 s_1 N_0 + w_2 w_1 s_0 + l_0 + w_0 (l_1 + w_1 l_2)
+     *
+     * whose first three terms count the elements of the lower ranks
+     *
+     * @param element Index of the element in each direction
+     *
+     * @pre element[k] lies in [0, num_elements(k))
+     */
+    std::int64_t global_index(const MultiIndex& element) const noexcept;
+
+private:
+    /// @brief Communicator among whose ranks the elements are partitioned
+    MPI_Comm comm_;
+
+    /// @brief Rank of the calling process in the communicator
+    int rank_;
+
+    /// @brief Number of elements N_k in each direction
+    MultiIndex num_elements_;
+
+    /// @brief Number of ranks n_k in each direction
+    MultiIndex num_ranks_;
+
+    /// @brief Start of the range of each rank of each direction, n_k + 1 values
+    ///        to N_k
+    std::array<std::vector<int>, d> cuts_;
+};
+
+extern template class CartesianPartition<1>;
+extern template class CartesianPartition<2>;
+extern template class CartesianPartition<3>;
+
+} // namespace iguanax
+
+#endif // IGUANAX_GRID_CARTESIAN_PARTITION_HPP

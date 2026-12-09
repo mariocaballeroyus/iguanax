@@ -1,0 +1,354 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <iguanax/basis/bspline.hpp>
+#include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/knot_vector.hpp>
+
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+#include <Eigen/Core>
+#include <catch2/catch_test_macros.hpp>
+#include <mpi.h>
+
+using iguanax::BSpline;
+using iguanax::CartesianPartition;
+using iguanax::KnotVector;
+using iguanax::TensorBSpline;
+
+namespace
+{
+
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    return size;
+}
+
+/// @brief Sum over the elements of a box of the values of their active
+///        functions at one point per element, each weighted by the index of
+///        its function, so that the sum tells which elements were evaluated
+double weighted_sum(const TensorBSpline<2>& basis,
+                    const CartesianPartition<2>::Box& box)
+{
+    const KnotVector& knots_0 = basis.bspline(0).knot_vector();
+    const KnotVector& knots_1 = basis.bspline(1).knot_vector();
+
+    TensorBSpline<2>::Factors factors;
+    Eigen::MatrixXd values;
+    double sum = 0.0;
+
+    const auto [begin, end] = box;
+
+    // Loop over the elements e_1 of direction 1
+    for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+        // Loop over the elements e_0 of direction 0
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            // A point off the center of the element [e_0, e_0 + 1] x
+            // [e_1, e_1 + 1], so that no two functions have the same value
+            const std::vector<double> points_0{e_0 + 0.25};
+            const std::vector<double> points_1{e_1 + 0.75};
+
+            basis.evaluate_on({e_0, e_1}, {points_0, points_1}, factors,
+                              values);
+
+            // Loop over the active functions r_1 of direction 1
+            for (int r_1 = 0; r_1 < knots_1.num_active(); ++r_1) {
+                // Loop over the active functions r_0 of direction 0
+                for (int r_0 = 0; r_0 < knots_0.num_active(); ++r_0) {
+                    const int function =
+                        knots_0.first_active(e_0) + r_0
+                        + knots_0.num_functions()
+                              * (knots_1.first_active(e_1) + r_1);
+
+                    sum +=
+                        function * values(r_0 + knots_0.num_active() * r_1, 0);
+                }
+            }
+        }
+    }
+
+    return sum;
+}
+
+} // namespace
+
+TEST_CASE("A direction is split evenly, with the larger ranges first",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Start of the range of each rank of 10 elements, on 1 to 4 ranks, and
+    // their end
+    const std::vector<std::vector<int>> cuts{
+        {0, 10},
+        {0, 5, 10},
+        {0, 4, 7, 10},
+        {0, 3, 6, 8, 10},
+    };
+    const std::vector<int>& expected = cuts[size - 1];
+
+    const CartesianPartition<1> partition(MPI_COMM_WORLD, {10}, {size});
+
+    REQUIRE(partition.num_elements() == 10);
+    REQUIRE(partition.num_ranks(0) == size);
+
+    // Loop over the ranks
+    for (int rank = 0; rank < size; ++rank) {
+        const auto [begin, end] = partition.box_of(rank);
+
+        REQUIRE(begin[0] == expected[rank]);
+        REQUIRE(end[0] == expected[rank + 1]);
+
+        // Loop over the elements e_0 of the box
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            REQUIRE(partition.owner({e_0}) == rank);
+
+            // In one direction the global index is the natural one
+            REQUIRE(partition.global_index({e_0}) == e_0);
+        }
+    }
+}
+
+TEST_CASE("Each rank owns a box and a block of global indices",
+          "[cartesian_partition]")
+{
+    using MultiIndex = CartesianPartition<2>::MultiIndex;
+
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // 5 x 3 elements on a given grid of ranks, for 1 to 4 ranks
+    const std::vector<MultiIndex> grids{{1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+    // Box of each rank, as its begin and its end
+    const std::vector<std::vector<std::array<MultiIndex, 2>>> boxes{
+        {{{{0, 0}, {5, 3}}}},
+        {{{{0, 0}, {3, 3}}}, {{{3, 0}, {5, 3}}}},
+        {{{{0, 0}, {2, 3}}}, {{{2, 0}, {4, 3}}}, {{{4, 0}, {5, 3}}}},
+        {{{{0, 0}, {3, 2}}},
+         {{{3, 0}, {5, 2}}},
+         {{{0, 2}, {3, 3}}},
+         {{{3, 2}, {5, 3}}}},
+    };
+
+    // Global index of each element, one row per e_1 and one column per e_0
+    const std::vector<std::vector<std::vector<std::int64_t>>> indices{
+        {{0, 1, 2, 3, 4}, {5, 6, 7, 8, 9}, {10, 11, 12, 13, 14}},
+        {{0, 1, 2, 9, 10}, {3, 4, 5, 11, 12}, {6, 7, 8, 13, 14}},
+        {{0, 1, 6, 7, 12}, {2, 3, 8, 9, 13}, {4, 5, 10, 11, 14}},
+        {{0, 1, 2, 6, 7}, {3, 4, 5, 8, 9}, {10, 11, 12, 13, 14}},
+    };
+
+    const CartesianPartition<2> partition(MPI_COMM_WORLD, {5, 3},
+                                          grids[size - 1]);
+
+    for (int rank = 0; rank < size; ++rank) {
+        const auto [begin, end] = partition.box_of(rank);
+
+        REQUIRE(begin == boxes[size - 1][rank][0]);
+        REQUIRE(end == boxes[size - 1][rank][1]);
+    }
+
+    // Loop over the elements e_1 of direction 1
+    for (int e_1 = 0; e_1 < 3; ++e_1) {
+        // Loop over the elements e_0 of direction 0
+        for (int e_0 = 0; e_0 < 5; ++e_0) {
+            REQUIRE(partition.global_index({e_0, e_1})
+                    == indices[size - 1][e_1][e_0]);
+        }
+    }
+}
+
+TEST_CASE("The boxes tile the elements, numbered rank by rank",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    // 5 x 4 x 6 elements, by their natural index e_0 + 5 (e_1 + 4 e_2)
+    const int num_elements = 5 * 4 * 6;
+
+    // Loop over the numbers of ranks n_0 of direction 0
+    for (int n_0 = 1; n_0 <= size; ++n_0) {
+        // Loop over the numbers of ranks n_1 of direction 1
+        for (int n_1 = 1; n_0 * n_1 <= size; ++n_1) {
+            const int n_2 = size / (n_0 * n_1);
+
+            // Only the grids of the size of the communicator that fit
+            if (n_0 * n_1 * n_2 != size || n_0 > 5 || n_1 > 4 || n_2 > 6) {
+                continue;
+            }
+
+            CAPTURE(n_0, n_1, n_2);
+
+            const CartesianPartition<3> partition(MPI_COMM_WORLD, {5, 4, 6},
+                                                  {n_0, n_1, n_2});
+
+            // What each rank says of itself: the elements of its box, and
+            // its range of global indices and number of elements
+            std::vector<int> num_owners(num_elements, 0);
+            std::vector<std::int64_t> ranges(3 * size, 0);
+
+            const auto [owned_begin, owned_end] = partition.owned_box();
+
+            // Loop over the elements e_2 of the owned box
+            for (int e_2 = owned_begin[2]; e_2 < owned_end[2]; ++e_2) {
+                // Loop over the elements e_1 of the owned box
+                for (int e_1 = owned_begin[1]; e_1 < owned_end[1]; ++e_1) {
+                    // Loop over the elements e_0 of the owned box
+                    for (int e_0 = owned_begin[0]; e_0 < owned_end[0]; ++e_0) {
+                        num_owners[e_0 + 5 * (e_1 + 4 * e_2)] = 1;
+                    }
+                }
+            }
+
+            ranges[3 * rank] = partition.owned_range()[0];
+            ranges[3 * rank + 1] = partition.owned_range()[1];
+            ranges[3 * rank + 2] = partition.num_owned();
+
+            // Gathered on every rank, since each rank fills its own entries
+            MPI_Allreduce(MPI_IN_PLACE, num_owners.data(), num_elements,
+                          MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, ranges.data(), 3 * size, MPI_INT64_T,
+                          MPI_SUM, MPI_COMM_WORLD);
+
+            // Every element is in the box of exactly one rank
+            for (int element = 0; element < num_elements; ++element) {
+                REQUIRE(num_owners[element] == 1);
+            }
+
+            // The ranks follow each other in the global indices
+            std::int64_t next = 0;
+
+            // Loop over the ranks, called owner
+            for (int owner = 0; owner < size; ++owner) {
+                const auto [begin, end] = partition.box_of(owner);
+
+                REQUIRE(ranges[3 * owner] == next);
+
+                // Loop over the elements e_2 of the box
+                for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+                    // Loop over the elements e_1 of the box
+                    for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                        // Loop over the elements e_0 of the box
+                        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                            REQUIRE(partition.owner({e_0, e_1, e_2}) == owner);
+                            REQUIRE(partition.global_index({e_0, e_1, e_2})
+                                    == next);
+
+                            ++next;
+                        }
+                    }
+                }
+
+                REQUIRE(ranges[3 * owner + 1] == next);
+                REQUIRE(ranges[3 * owner + 2] == next - ranges[3 * owner]);
+            }
+
+            REQUIRE(next == num_elements);
+        }
+    }
+}
+
+TEST_CASE("Invalid partitions are rejected", "[cartesian_partition]")
+{
+    using Partition2 = CartesianPartition<2>;
+    using Partition3 = CartesianPartition<3>;
+
+    // Every rank passes the same arguments, so all of them throw alike
+    const int size = num_ranks();
+    const MPI_Comm comm = MPI_COMM_WORLD;
+
+    // A direction without elements
+    REQUIRE_THROWS_AS(Partition2(comm, {0, 4}, {size, 1}),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(Partition2(comm, {4, -1}, {size, 1}),
+                      std::invalid_argument);
+
+    // A direction without ranks
+    REQUIRE_THROWS_AS(Partition2(comm, {8, 8}, {size, 0}),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(Partition2(comm, {8, 8}, {-1, -size}),
+                      std::invalid_argument);
+
+    // A grid of ranks that has not the size of the communicator
+    REQUIRE_THROWS_AS(Partition2(comm, {8, 8}, {size + 1, 1}),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(Partition2(comm, {8, 8}, {size, 2}),
+                      std::invalid_argument);
+
+    // More ranks than elements in a direction
+    REQUIRE_THROWS_AS(Partition2(comm, {size - 1, 8}, {size, 1}),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(Partition3(comm, {8, 8, size - 1}, {1, 1, size}),
+                      std::invalid_argument);
+
+    // As many ranks as elements in a direction
+    REQUIRE_NOTHROW(Partition2(comm, {size, 8}, {size, 1}));
+    REQUIRE_NOTHROW(Partition3(comm, {8, 8, size}, {1, 1, size}));
+
+    // Too many elements for 64-bit indices, and per rank for 32-bit ones
+    REQUIRE_THROWS_AS(
+        Partition3(comm, {3'000'000, 3'000'000, 3'000'000}, {size, 1, 1}),
+        std::invalid_argument);
+
+    if (size <= 4) {
+        REQUIRE_THROWS_AS(Partition2(comm, {2'000'000, 2'000'000}, {size, 1}),
+                          std::invalid_argument);
+    }
+}
+
+TEST_CASE("Ranks evaluating their own elements cover the grid",
+          "[cartesian_partition]")
+{
+    // Degrees 1 and 2 on 5 x 4 elements, with integer knots
+    const TensorBSpline<2> basis(
+        {BSpline(KnotVector(1, {0, 0, 1, 2, 3, 4, 5, 5})),
+         BSpline(KnotVector(2, {0, 0, 0, 1, 2, 3, 4, 4, 4}))});
+
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // A grid of ranks for 1 to 4 ranks
+    const std::vector<CartesianPartition<2>::MultiIndex> grids{
+        {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+    const CartesianPartition<2> partition(
+        MPI_COMM_WORLD,
+        {basis.bspline(0).knot_vector().num_elements(),
+         basis.bspline(1).knot_vector().num_elements()},
+        grids[size - 1]);
+
+    REQUIRE(partition.num_elements() == basis.num_elements());
+
+    // Each rank evaluates the elements of its own box only
+    double sum = weighted_sum(basis, partition.owned_box());
+
+    MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    // The same as one rank evaluating every element. The values are sums of
+    // fractions of powers of two, so the comparison is exact in any order
+    REQUIRE(sum == weighted_sum(basis, {{0, 0}, {5, 4}}));
+}
