@@ -15,4 +15,4 @@ target_compile_options(iguanax PRIVATE
 
 target_include_directories(iguanax PUBLIC ${PROJECT_SOURCE_DIR}/cpp)
 
-target_link_libraries(iguanax PUBLIC Eigen3::Eigen)
+target_link_libraries(iguanax PUBLIC Eigen3::Eigen MPI::MPI_CXX)

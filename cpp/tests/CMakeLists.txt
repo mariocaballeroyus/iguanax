@@ -1,5 +1,3 @@
-find_package(MPI REQUIRED COMPONENTS CXX)
-
 add_executable(iguanax_tests
     main.cpp
     basis/test_bspline.cpp
