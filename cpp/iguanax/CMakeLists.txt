@@ -3,6 +3,7 @@ add_library(iguanax
     basis/tensor_bspline.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
+    quadrature/gauss_legendre.cpp
     tensor/kronecker_product.cpp)
 
 add_library(IGUANAx::iguanax ALIAS iguanax)
