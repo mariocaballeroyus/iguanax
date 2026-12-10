@@ -16,6 +16,7 @@
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
 #include <mpi.h>
+#include <petscvec.h>
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
@@ -351,4 +352,50 @@ TEST_CASE("Ranks evaluating their own elements cover the grid",
     // The same as one rank evaluating every element. The values are sums of
     // fractions of powers of two, so the comparison is exact in any order
     REQUIRE(sum == weighted_sum(basis, {{0, 0}, {5, 4}}));
+}
+
+TEST_CASE("The blocks of global indices are the ownership ranges of a PETSc "
+          "vector",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // A grid of ranks on 5 x 4 elements for 1 to 4 ranks
+    const std::vector<CartesianPartition<2>::MultiIndex> grids{
+        {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+    const CartesianPartition<2> partition(MPI_COMM_WORLD, {5, 4},
+                                          grids[size - 1]);
+
+    // A vector with one entry per element, each rank holding those it owns.
+    // A PETSc call that fails aborts every rank
+    PetscInt num_owned = 0;
+    PetscInt num_elements = 0;
+    PetscCallAbort(MPI_COMM_WORLD,
+                   PetscIntCast(partition.num_owned(), &num_owned));
+    PetscCallAbort(MPI_COMM_WORLD,
+                   PetscIntCast(partition.num_elements(), &num_elements));
+
+    Vec vector = nullptr;
+    PetscCallAbort(MPI_COMM_WORLD, VecCreateMPI(partition.comm(), num_owned,
+                                                num_elements, &vector));
+
+    PetscInt begin = 0;
+    PetscInt end = 0;
+    PetscCallAbort(MPI_COMM_WORLD, VecGetOwnershipRange(vector, &begin, &end));
+
+    // Destroying the vector is collective: every rank does it here
+    PetscCallAbort(MPI_COMM_WORLD, VecDestroy(&vector));
+
+    // Each rank compares its own range, and one that differs makes all fail
+    const std::array<std::int64_t, 2> range = partition.owned_range();
+    int same = (begin == range[0] && end == range[1]) ? 1 : 0;
+
+    MPI_Allreduce(MPI_IN_PLACE, &same, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    REQUIRE(same == 1);
 }

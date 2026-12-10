@@ -4,11 +4,12 @@
  */
 
 #include <catch2/catch_session.hpp>
-#include <mpi.h>
+#include <petscsys.h>
 
 int main(int argc, char* argv[])
 {
-    MPI_Init(&argc, &argv);
+    // PETSc initializes MPI
+    PetscCall(PetscInitializeNoArguments());
 
     Catch::Session session;
 
@@ -17,7 +18,7 @@ int main(int argc, char* argv[])
 
     const int result = session.run(argc, argv);
 
-    MPI_Finalize();
+    PetscCall(PetscFinalize());
 
     return result;
 }

@@ -21,11 +21,11 @@ jobs:
         with:
           submodules: true
 
-      - name: Install MPI
+      - name: Install MPI and PETSc
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libopenmpi-dev openmpi-bin
+            libopenmpi-dev openmpi-bin petsc-dev pkg-config
 
       - name: Configure
         run: >
