@@ -11,6 +11,7 @@
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"
+#include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
 
 /**
