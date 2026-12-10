@@ -5,6 +5,7 @@ add_executable(iguanax_tests
     grid/test_cartesian_partition.cpp
     grid/test_knot_vector.cpp
     quadrature/test_gauss_legendre.cpp
+    quadrature/test_quadrature.cpp
     tensor/test_kronecker_product.cpp)
 
 set_target_properties(iguanax_tests PROPERTIES CXX_EXTENSIONS OFF)
