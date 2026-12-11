@@ -8,6 +8,7 @@
 
 #include "iguanax/basis/bspline.hpp"
 #include "iguanax/basis/tensor_bspline.hpp"
+#include "iguanax/dofs/index_map.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"
