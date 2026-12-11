@@ -200,49 +200,6 @@ int CartesianPartition<d>::owner(const MultiIndex& element) const noexcept
     return rank;
 }
 
-template<int d> requires(d >= 1 && d <= 3)
-std::int64_t CartesianPartition<d>::global_index(
-    const MultiIndex& element) const noexcept
-{
-    // Start s_k and width w_k of the box that holds the element, and
-    // index l_k of the element inside it
-    std::array<std::int64_t, d> start;
-    std::array<std::int64_t, d> width;
-    std::array<std::int64_t, d> inside;
-
-    for (int k = 0; k < d; ++k) {
-        const int range = find_range(cuts_[k], element[k]);
-
-        start[k] = cuts_[k][range];
-        width[k] = cuts_[k][range + 1] - start[k];
-        inside[k] = element[k] - start[k];
-    }
-
-    // The elements of the lower ranks, which fill whole slabs, and then the
-    // index inside the box, with direction 0 fastest
-    if constexpr (d == 1) {
-        // s_0 + l_0
-        return start[0] + inside[0];
-    }
-    else if constexpr (d == 2) {
-        const std::int64_t elements_0 = num_elements_[0];
-
-        // s_1 N_0 + w_1 s_0 + l_0 + w_0 l_1
-        return start[1] * elements_0 + width[1] * start[0] + inside[0]
-               + width[0] * inside[1];
-    }
-    else {
-        const std::int64_t elements_0 = num_elements_[0];
-        const std::int64_t elements_1 = num_elements_[1];
-
-        // s_2 N_0 N_1 + w_2 s_1 N_0 + w_2 w_1 s_0 + l_0 + w_0 (l_1 + w_1 l_2)
-        return start[2] * elements_0 * elements_1
-               + width[2] * start[1] * elements_0
-               + width[2] * width[1] * start[0] + inside[0]
-               + width[0] * (inside[1] + width[1] * inside[2]);
-    }
-}
-
 template class CartesianPartition<1>;
 template class CartesianPartition<2>;
 template class CartesianPartition<3>;

@@ -12,6 +12,8 @@
 
 #include <mpi.h>
 
+#include "iguanax/tensor/global_index.hpp"
+
 namespace iguanax
 {
 
@@ -134,20 +136,18 @@ public:
     int owner(const MultiIndex& element) const noexcept;
 
     /**
-     * @brief Global index of an element, owned by the calling rank or not
-     *
-     * With s_k and w_k the start and the width in direction k of the box
-     * that holds the element, and l_k = e_k - s_k, for d = 3
-     *
-     *     s_2 N_0 N_1 + w_2 s_1 N_0 + w_2 w_1 s_0 + l_0 + w_0 (l_1 + w_1 l_2)
-     *
-     * whose first three terms count the elements of the lower ranks
+     * @brief Global index of an element, owned by the calling rank or not,
+     *        as the free function global_index() numbers the grid cut into
+     *        the boxes of the ranks
      *
      * @param element Index of the element in each direction
      *
      * @pre element[k] lies in [0, num_elements(k))
      */
-    std::int64_t global_index(const MultiIndex& element) const noexcept;
+    std::int64_t global_index(const MultiIndex& element) const noexcept
+    {
+        return iguanax::global_index<d>(cuts_, element);
+    }
 
 private:
     /// @brief Communicator among whose ranks the elements are partitioned

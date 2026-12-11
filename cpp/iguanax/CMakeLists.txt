@@ -5,6 +5,7 @@ add_library(iguanax
     grid/knot_vector.cpp
     quadrature/gauss_legendre.cpp
     quadrature/quadrature.cpp
+    tensor/global_index.cpp
     tensor/kronecker_product.cpp)
 
 add_library(IGUANAx::iguanax ALIAS iguanax)

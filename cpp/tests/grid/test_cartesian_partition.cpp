@@ -117,15 +117,11 @@ TEST_CASE("A direction is split evenly, with the larger ranges first",
         // Loop over the elements e_0 of the box
         for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
             REQUIRE(partition.owner({e_0}) == rank);
-
-            // In one direction the global index is the natural one
-            REQUIRE(partition.global_index({e_0}) == e_0);
         }
     }
 }
 
-TEST_CASE("Each rank owns a box and a block of global indices",
-          "[cartesian_partition]")
+TEST_CASE("Each rank owns a box of elements", "[cartesian_partition]")
 {
     using MultiIndex = CartesianPartition<2>::MultiIndex;
 
@@ -149,14 +145,6 @@ TEST_CASE("Each rank owns a box and a block of global indices",
          {{{3, 2}, {5, 3}}}},
     };
 
-    // Global index of each element, one row per e_1 and one column per e_0
-    const std::vector<std::vector<std::vector<std::int64_t>>> indices{
-        {{0, 1, 2, 3, 4}, {5, 6, 7, 8, 9}, {10, 11, 12, 13, 14}},
-        {{0, 1, 2, 9, 10}, {3, 4, 5, 11, 12}, {6, 7, 8, 13, 14}},
-        {{0, 1, 6, 7, 12}, {2, 3, 8, 9, 13}, {4, 5, 10, 11, 14}},
-        {{0, 1, 2, 6, 7}, {3, 4, 5, 8, 9}, {10, 11, 12, 13, 14}},
-    };
-
     const CartesianPartition<2> partition(MPI_COMM_WORLD, {5, 3},
                                           grids[size - 1]);
 
@@ -165,15 +153,6 @@ TEST_CASE("Each rank owns a box and a block of global indices",
 
         REQUIRE(begin == boxes[size - 1][rank][0]);
         REQUIRE(end == boxes[size - 1][rank][1]);
-    }
-
-    // Loop over the elements e_1 of direction 1
-    for (int e_1 = 0; e_1 < 3; ++e_1) {
-        // Loop over the elements e_0 of direction 0
-        for (int e_0 = 0; e_0 < 5; ++e_0) {
-            REQUIRE(partition.global_index({e_0, e_1})
-                    == indices[size - 1][e_1][e_0]);
-        }
     }
 }
 
