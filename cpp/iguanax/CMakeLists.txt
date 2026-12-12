@@ -1,6 +1,7 @@
 add_library(iguanax
     basis/bspline.cpp
     basis/tensor_bspline.cpp
+    dofs/function_partition.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
     quadrature/gauss_legendre.cpp
