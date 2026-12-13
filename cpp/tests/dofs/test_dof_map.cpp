@@ -9,6 +9,8 @@
 #include <iguanax/dofs/index_map.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/quadrature/gauss_legendre.hpp>
+#include <iguanax/quadrature/quadrature.hpp>
 
 #include <algorithm>
 #include <array>
@@ -16,18 +18,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <mpi.h>
+#include <petscmat.h>
 #include <petscsf.h>
+#include <petscvec.h>
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
 using iguanax::DofMap;
+using iguanax::GaussLegendre;
 using iguanax::IndexMap;
 using iguanax::KnotVector;
+using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 
 namespace
@@ -110,6 +118,21 @@ std::vector<double> greville(const KnotVector& knot_vector)
     return abscissae;
 }
 
+/// @brief Integral of every function of a knot vector of degree p,
+///        (t_{i+p+1} - t_i) / (p + 1)
+std::vector<double> integrals(const KnotVector& knot_vector)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    std::vector<double> values(knot_vector.num_functions());
+
+    for (int i = 0; i < knot_vector.num_functions(); ++i) {
+        values[i] = (knots[i + degree + 1] - knots[i]) / (degree + 1);
+    }
+
+    return values;
+}
+
 /// @brief Values of the local indices of the calling rank, owned and ghost,
 ///        from the values that every rank owns: a ghost update
 std::vector<PetscScalar> update_ghosts(const IndexMap& map,
@@ -150,6 +173,32 @@ std::vector<PetscScalar> update_ghosts(const IndexMap& map,
     return local;
 }
 
+/// @brief First element on which a function of a knot vector is active
+int first_element(const KnotVector& knots, int function)
+{
+    int element = 0;
+
+    // Skip the elements whose last active function comes before it
+    while (knots.first_active(element) + knots.degree() < function) {
+        ++element;
+    }
+
+    return element;
+}
+
+/// @brief Last element on which a function of a knot vector is active
+int last_element(const KnotVector& knots, int function)
+{
+    int element = knots.num_elements() - 1;
+
+    // Skip the elements whose first active function comes after it
+    while (knots.first_active(element) > function) {
+        --element;
+    }
+
+    return element;
+}
+
 /// @brief Functions that the calling rank owns: in each direction, from
 ///        the first one active on its first element to the first one of
 ///        the next range of elements
@@ -187,6 +236,52 @@ typename CartesianPartition<d>::Box local_functions(
     }
 
     return box;
+}
+
+/// @brief Box of functions in two directions
+using Box = CartesianPartition<2>::Box;
+
+/// @brief Nonzeros of every row that the calling rank owns, in a matrix
+///        between two spaces on the same elements: those in the columns
+///        the rank owns, and those in the other columns, as PETSc takes
+///        them to preallocate. A row couples with the columns whose
+///        function shares an element with its own
+void count_nonzeros(const Box& rows,
+                    const std::array<KnotVector, 2>& row_knots,
+                    const Box& columns,
+                    const std::array<KnotVector, 2>& column_knots,
+                    std::vector<PetscInt>& diagonal,
+                    std::vector<PetscInt>& off_diagonal)
+{
+    diagonal.clear();
+    off_diagonal.clear();
+
+    // Loop over the owned rows, in the order of their global indices
+    for (int i_1 = rows.begin[1]; i_1 < rows.end[1]; ++i_1) {
+        for (int i_0 = rows.begin[0]; i_0 < rows.end[0]; ++i_0) {
+            const std::array<int, 2> row{i_0, i_1};
+            PetscInt all = 1;
+            PetscInt own = 1;
+
+            // Loop over the directions k: the columns active on the elements
+            // of the support of the row are contiguous, and so is their
+            // part in the columns of the rank
+            for (int k = 0; k < 2; ++k) {
+                const int first = column_knots[k].first_active(
+                    first_element(row_knots[k], row[k]));
+                const int last = column_knots[k].element_span(
+                    last_element(row_knots[k], row[k]));
+                const int own_first = std::max(first, columns.begin[k]);
+                const int own_last = std::min(last, columns.end[k] - 1);
+
+                all *= last - first + 1;
+                own *= std::max(0, own_last - own_first + 1);
+            }
+
+            diagonal.push_back(own);
+            off_diagonal.push_back(all - own);
+        }
+    }
 }
 
 /// @brief Reduces a condition over the ranks: true when it holds on all
@@ -389,5 +484,204 @@ TEST_CASE("A spline is evaluated on every element from local values",
 
     MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
+    REQUIRE(error < tolerance);
+}
+
+TEST_CASE("Matrices are assembled with exact preallocation", "[dof_map]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // The mass matrix of a space, the coupling block of a velocity component
+    // with the pressure, and that of two spaces of different continuity,
+    // whose functions the ranks cut at different places
+    const auto [row_space, column_space] =
+        GENERATE(std::pair<int, int>{0, 0}, std::pair<int, int>{1, 0},
+                 std::pair<int, int>{1, 2});
+    CAPTURE(row_space, column_space);
+
+    const auto [row_knots_0, row_knots_1] = space(row_space);
+    const auto [column_knots_0, column_knots_1] = space(column_space);
+
+    const TensorBSpline<2> row_basis(
+        {BSpline(row_knots_0), BSpline(row_knots_1)});
+    const TensorBSpline<2> column_basis(
+        {BSpline(column_knots_0), BSpline(column_knots_1)});
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+    const DofMap<2> row_map({row_knots_0, row_knots_1}, elements);
+    const DofMap<2> column_map({column_knots_0, column_knots_1}, elements);
+    const IndexMap& rows = row_map.index_map();
+    const IndexMap& columns = column_map.index_map();
+
+    // Functions that the rank owns in each space, in global order
+    const Box owned_rows =
+        owned_functions<2>({row_knots_0, row_knots_1}, elements);
+    const Box owned_columns =
+        owned_functions<2>({column_knots_0, column_knots_1}, elements);
+
+    // The matrix, with one block of rows and one of columns per rank, the
+    // nonzeros of every row counted by the maps, and no new ones allowed
+    std::vector<PetscInt> diagonal;
+    std::vector<PetscInt> off_diagonal;
+    count_nonzeros(owned_rows, {row_knots_0, row_knots_1}, owned_columns,
+                   {column_knots_0, column_knots_1}, diagonal, off_diagonal);
+
+    Mat matrix = nullptr;
+    check(MatCreate(MPI_COMM_WORLD, &matrix));
+    check(MatSetSizes(matrix, rows.num_owned(), columns.num_owned(),
+                      rows.num_global(), columns.num_global()));
+    check(MatSetType(matrix, MATAIJ));
+    check(MatXAIJSetPreallocation(matrix, 1, diagonal.data(),
+                                  off_diagonal.data(), nullptr, nullptr));
+    check(MatSetOption(matrix, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE));
+
+    // Local indices of rows and columns go to their global indices
+    const std::span<const std::int64_t> row_global = rows.local_to_global();
+    const std::span<const std::int64_t> column_global =
+        columns.local_to_global();
+    ISLocalToGlobalMapping row_mapping = nullptr;
+    ISLocalToGlobalMapping column_mapping = nullptr;
+
+    check(ISLocalToGlobalMappingCreate(MPI_COMM_WORLD, 1, rows.num_local(),
+                                       to_petsc(row_global).data(),
+                                       PETSC_COPY_VALUES, &row_mapping));
+    check(ISLocalToGlobalMappingCreate(MPI_COMM_WORLD, 1, columns.num_local(),
+                                       to_petsc(column_global).data(),
+                                       PETSC_COPY_VALUES, &column_mapping));
+    check(MatSetLocalToGlobalMapping(matrix, row_mapping, column_mapping));
+    check(ISLocalToGlobalMappingDestroy(&row_mapping));
+    check(ISLocalToGlobalMappingDestroy(&column_mapping));
+
+    // 3 and 2 points integrate the products of the two bases exactly
+    const Quadrature<2> quadrature({GaussLegendre(3), GaussLegendre(2)});
+    const Quadrature<1> quadrature_0({quadrature.rule(0)});
+    const Quadrature<1> quadrature_1({quadrature.rule(1)});
+
+    const std::span<const double> t_0 = row_knots_0.knots();
+    const std::span<const double> t_1 = row_knots_1.knots();
+    const auto [first, last] = elements.owned_box();
+
+    Eigen::MatrixXd points_0, points_1, points;
+    Eigen::VectorXd weights_0, weights_1, weights;
+    TensorBSpline<2>::Factors factors;
+    Eigen::MatrixXd row_values, column_values, scaled, block;
+    std::int32_t element = 0;
+
+    // Every rank integrates its own elements. Loop over the elements e_1
+    for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
+        const double a_1 = t_1[row_knots_1.element_span(e_1)];
+        const double b_1 = t_1[row_knots_1.element_span(e_1) + 1];
+
+        // Loop over the elements e_0 of direction 0
+        for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
+            const double a_0 = t_0[row_knots_0.element_span(e_0)];
+            const double b_0 = t_0[row_knots_0.element_span(e_0) + 1];
+
+            quadrature_0.map_to({a_0}, {b_0}, points_0, weights_0);
+            quadrature_1.map_to({a_1}, {b_1}, points_1, weights_1);
+            quadrature.map_to({a_0, a_1}, {b_0, b_1}, points, weights);
+
+            const std::span<const double> u_0(points_0.data(), 3);
+            const std::span<const double> u_1(points_1.data(), 2);
+
+            row_basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors, row_values);
+            column_basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors,
+                                     column_values);
+
+            // Block of the element, column by column: PETSc reads it row
+            // by row, so this is its transpose
+            scaled.noalias() = column_values * weights.asDiagonal();
+            block.noalias() = scaled * row_values.transpose();
+
+            // The elements of the rank are numbered in this order
+            const std::span<const std::int32_t> row_dofs =
+                row_map.dofs_on(element);
+            const std::span<const std::int32_t> column_dofs =
+                column_map.dofs_on(element);
+            ++element;
+
+            check(MatSetValuesLocal(
+                matrix, std::ssize(row_dofs), to_petsc(row_dofs).data(),
+                std::ssize(column_dofs), to_petsc(column_dofs).data(),
+                block.data(), ADD_VALUES));
+        }
+    }
+
+    check(MatAssemblyBegin(matrix, MAT_FINAL_ASSEMBLY));
+    check(MatAssemblyEnd(matrix, MAT_FINAL_ASSEMBLY));
+
+    // Every nonzero that was counted is used, and no other
+    MatInfo info;
+    check(MatGetInfo(matrix, MAT_GLOBAL_SUM, &info));
+
+    std::int64_t counted = 0;
+
+    for (std::size_t row = 0; row < diagonal.size(); ++row) {
+        counted += diagonal[row] + off_diagonal[row];
+    }
+
+    MPI_Allreduce(MPI_IN_PLACE, &counted, 1, MPI_INT64_T, MPI_SUM,
+                  MPI_COMM_WORLD);
+
+    // The matrix times a vector of ones integrates every row function,
+    // since the column functions add up to one, and its transpose every
+    // column function
+    Vec row_sums = nullptr;
+    Vec column_sums = nullptr;
+    Vec row_ones = nullptr;
+    Vec column_ones = nullptr;
+    check(MatCreateVecs(matrix, &column_ones, &row_ones));
+    check(VecDuplicate(row_ones, &row_sums));
+    check(VecDuplicate(column_ones, &column_sums));
+    check(VecSet(row_ones, 1.0));
+    check(VecSet(column_ones, 1.0));
+    check(MatMult(matrix, column_ones, row_sums));
+    check(MatMultTranspose(matrix, row_ones, column_sums));
+
+    double error = 0.0;
+
+    // Loop over the two sums, each against the integrals of its functions
+    for (int side = 0; side < 2; ++side) {
+        const Box& box = (side == 0) ? owned_rows : owned_columns;
+        const std::vector<double> integrals_0 =
+            integrals((side == 0) ? row_knots_0 : column_knots_0);
+        const std::vector<double> integrals_1 =
+            integrals((side == 0) ? row_knots_1 : column_knots_1);
+        const Vec sums = (side == 0) ? row_sums : column_sums;
+
+        const PetscScalar* owned = nullptr;
+        check(VecGetArrayRead(sums, &owned));
+
+        const auto [begin, end] = box;
+        std::size_t n = 0;
+
+        // Loop over the functions the rank owns, in global order
+        for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+            for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+                const double exact = integrals_0[i_0] * integrals_1[i_1];
+                error = std::max(error, std::abs(owned[n] - exact));
+                ++n;
+            }
+        }
+
+        check(VecRestoreArrayRead(sums, &owned));
+    }
+
+    MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    // Destroying PETSc objects is collective: every rank does it here
+    check(VecDestroy(&row_sums));
+    check(VecDestroy(&column_sums));
+    check(VecDestroy(&row_ones));
+    check(VecDestroy(&column_ones));
+    check(MatDestroy(&matrix));
+
+    REQUIRE(info.nz_used == static_cast<double>(counted));
+    REQUIRE(info.nz_allocated == info.nz_used);
     REQUIRE(error < tolerance);
 }
