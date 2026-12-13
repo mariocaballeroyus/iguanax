@@ -2,6 +2,7 @@ add_executable(iguanax_tests
     main.cpp
     basis/test_bspline.cpp
     basis/test_tensor_bspline.cpp
+    dofs/test_dof_map.cpp
     dofs/test_function_partition.cpp
     dofs/test_index_map.cpp
     grid/test_cartesian_partition.cpp
