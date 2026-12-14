@@ -6,6 +6,7 @@
 #ifndef IGUANAX_GRID_KNOT_VECTOR_HPP
 #define IGUANAX_GRID_KNOT_VECTOR_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <span>
 #include <vector>
@@ -90,6 +91,37 @@ public:
     int first_active(int element) const noexcept
     {
         return element_span(element) - degree_;
+    }
+
+    /**
+     * @brief First element of the support of a function: the first one
+     *        whose span s reaches the function, s >= i
+     *
+     * @param function Function index i
+     *
+     * @pre @p function lies in [0, num_functions())
+     */
+    int first_element(int function) const noexcept
+    {
+        const auto element = std::ranges::lower_bound(element_spans_, function);
+
+        return static_cast<int>(element - element_spans_.begin());
+    }
+
+    /**
+     * @brief Last element of the support of a function: the last one whose
+     *        span s still has the function active, s <= i + p
+     *
+     * @param function Function index i
+     *
+     * @pre @p function lies in [0, num_functions())
+     */
+    int last_element(int function) const noexcept
+    {
+        const auto element =
+            std::ranges::upper_bound(element_spans_, function + degree_);
+
+        return static_cast<int>(element - element_spans_.begin()) - 1;
     }
 
 private:
