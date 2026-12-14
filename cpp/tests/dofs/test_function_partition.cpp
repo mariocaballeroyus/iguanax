@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -154,6 +155,54 @@ bool ghosts_match_owners(const IndexMap& map)
     return match;
 }
 
+/// @brief Index in each direction of an entry of a grid, from its index with
+///        direction 0 fastest
+template<int d>
+std::array<int, d> multi_index(int index, const std::array<int, d>& sizes)
+{
+    std::array<int, d> entry;
+
+    for (int k = 0; k < d; ++k) {
+        entry[k] = index % sizes[k];
+        index /= sizes[k];
+    }
+
+    return entry;
+}
+
+/// @brief Rank that owns a function: that of the last element of its support
+template<int d>
+int owner_of(const std::array<int, d>& function,
+             const std::array<KnotVector, d>& knots,
+             const CartesianPartition<d>& elements)
+{
+    std::array<int, d> element;
+
+    for (int k = 0; k < d; ++k) {
+        element[k] = last_element(knots[k], function[k]);
+    }
+
+    return elements.owner(element);
+}
+
+/// @brief Whether a function is active on an element
+template<int d>
+bool is_active_on(const std::array<int, d>& element,
+                  const std::array<int, d>& function,
+                  const std::array<KnotVector, d>& knots)
+{
+    bool active = true;
+
+    for (int k = 0; k < d; ++k) {
+        const int first = knots[k].first_active(element[k]);
+
+        active = active && first <= function[k]
+                 && function[k] < first + knots[k].num_active();
+    }
+
+    return active;
+}
+
 /// @brief Reduces a condition over the ranks: true when it holds on all
 bool on_every_rank(bool condition)
 {
@@ -162,6 +211,101 @@ bool on_every_rank(bool condition)
     MPI_Allreduce(MPI_IN_PLACE, &holds, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
 
     return holds == 1;
+}
+
+/// @brief Whether the stencil of every function that the calling rank owns
+///        is the functions of another space that share an element with it,
+///        found by looking at the functions active on every element of the
+///        grid, and numbered function by function
+template<int d>
+bool stencils_match(const std::array<KnotVector, d>& row_knots,
+                    const std::array<KnotVector, d>& column_knots,
+                    const CartesianPartition<d>& elements)
+{
+    const int size = num_ranks();
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    // Sizes in each direction, and in all of them
+    std::array<int, d> elements_in;
+    std::array<int, d> rows_in;
+    std::array<int, d> columns_in;
+    int num_elements = 1;
+    int num_rows = 1;
+    int num_columns = 1;
+
+    for (int k = 0; k < d; ++k) {
+        elements_in[k] = row_knots[k].num_elements();
+        rows_in[k] = row_knots[k].num_functions();
+        columns_in[k] = column_knots[k].num_functions();
+
+        num_elements *= elements_in[k];
+        num_rows *= rows_in[k];
+        num_columns *= columns_in[k];
+    }
+
+    // Global index of every column: the ranks in order, each numbering the
+    // functions it owns with direction 0 fastest
+    std::vector<std::int64_t> column_global(num_columns);
+    std::int64_t next = 0;
+
+    // Loop over the ranks, and over the columns j
+    for (int owner = 0; owner < size; ++owner) {
+        for (int j = 0; j < num_columns; ++j) {
+            const std::array<int, d> column = multi_index<d>(j, columns_in);
+
+            if (owner_of<d>(column, column_knots, elements) == owner) {
+                column_global[j] = next;
+                ++next;
+            }
+        }
+    }
+
+    const FunctionPartition<d> rows(row_knots, elements);
+    const FunctionPartition<d> columns(column_knots, elements);
+
+    std::vector<std::int64_t> stencil;
+    std::int32_t owned_row = 0;
+    bool match = true;
+
+    // Loop over the rows i, keeping those that the rank owns: they come in
+    // the order of their global indices
+    for (int i = 0; match && i < num_rows; ++i) {
+        const std::array<int, d> row = multi_index<d>(i, rows_in);
+
+        if (owner_of<d>(row, row_knots, elements) != rank) {
+            continue;
+        }
+
+        std::set<std::int64_t> expected;
+
+        // Loop over the elements e on which the row is active
+        for (int e = 0; e < num_elements; ++e) {
+            const std::array<int, d> element = multi_index<d>(e, elements_in);
+
+            if (!is_active_on<d>(element, row, row_knots)) {
+                continue;
+            }
+
+            // Loop over the columns j active on the element
+            for (int j = 0; j < num_columns; ++j) {
+                const std::array<int, d> column = multi_index<d>(j, columns_in);
+
+                if (is_active_on<d>(element, column, column_knots)) {
+                    expected.insert(column_global[j]);
+                }
+            }
+        }
+
+        rows.stencil_of(owned_row, columns, stencil);
+        std::ranges::sort(stencil);
+
+        match = std::ranges::equal(stencil, expected);
+        ++owned_row;
+    }
+
+    return on_every_rank(match);
 }
 
 } // namespace
@@ -381,6 +525,83 @@ TEST_CASE("The ghost functions of a rank receive the values of their owners",
             FunctionPartition<1>({knots}, elements).index_map();
 
         REQUIRE(on_every_rank(ghosts_match_owners(map)));
+    }
+}
+
+TEST_CASE("The stencil of a function is the functions that share an element "
+          "with it",
+          "[function_partition]")
+{
+    const int size = num_ranks();
+
+    SECTION("In one direction")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degrees 3 and 2 on the same 8 elements, the second with a double
+        // knot
+        const KnotVector cubic(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+                                   6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
+        const KnotVector quadratic(2, {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0,
+                                       5.0, 6.0, 7.0, 8.0, 8.0, 8.0});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(stencils_match<1>({cubic}, {cubic}, elements));
+        REQUIRE(stencils_match<1>({cubic}, {quadratic}, elements));
+        REQUIRE(stencils_match<1>({quadratic}, {cubic}, elements));
+    }
+
+    SECTION("In two directions")
+    {
+        if (size > 4) {
+            SKIP("Written for 1 to 4 ranks");
+        }
+
+        // The space of the other tests, and one of degree 3 in direction 0
+        // with other repeated knots on the same 5 x 3 elements, so that the
+        // ranks cut its functions elsewhere
+        const std::array<KnotVector, 2> other{
+            KnotVector(3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 3.0, 4.0, 4.0,
+                           5.0, 5.0, 5.0, 5.0}),
+            KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+        const std::vector<CartesianPartition<2>::MultiIndex> grids{
+            {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids[size - 1]);
+
+        REQUIRE(stencils_match<2>(space(), space(), elements));
+        REQUIRE(stencils_match<2>(other, space(), elements));
+        REQUIRE(stencils_match<2>(space(), other, elements));
+    }
+
+    SECTION("In three directions")
+    {
+        if (size > 4) {
+            SKIP("Written for 1 to 4 ranks");
+        }
+
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and
+        // degree 1 in every direction on the same elements
+        const std::array<KnotVector, 3> mixed{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const std::array<KnotVector, 3> linear{
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 2.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d[size - 1]);
+
+        REQUIRE(stencils_match<3>(mixed, mixed, elements));
+        REQUIRE(stencils_match<3>(mixed, linear, elements));
+        REQUIRE(stencils_match<3>(linear, mixed, elements));
     }
 }
 
