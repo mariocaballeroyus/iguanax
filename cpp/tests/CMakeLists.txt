@@ -7,6 +7,7 @@ add_executable(iguanax_tests
     dofs/test_index_map.cpp
     grid/test_cartesian_partition.cpp
     grid/test_knot_vector.cpp
+    linalg/test_matrix.cpp
     quadrature/test_gauss_legendre.cpp
     quadrature/test_quadrature.cpp
     tensor/test_global_index.cpp

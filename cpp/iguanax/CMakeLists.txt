@@ -5,6 +5,7 @@ add_library(iguanax
     dofs/function_partition.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
+    linalg/matrix.cpp
     quadrature/gauss_legendre.cpp
     quadrature/quadrature.cpp
     tensor/global_index.cpp
