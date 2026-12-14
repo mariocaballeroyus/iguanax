@@ -13,6 +13,7 @@
 #include "iguanax/dofs/index_map.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
+#include "iguanax/linalg/matrix.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/tensor/global_index.hpp"
