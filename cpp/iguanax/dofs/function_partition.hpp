@@ -7,6 +7,7 @@
 #define IGUANAX_DOFS_FUNCTION_PARTITION_HPP
 
 #include <array>
+#include <cstdint>
 #include <vector>
 
 #include <mpi.h>
@@ -30,7 +31,8 @@ namespace iguanax
  * boxes one after another in rank order, each with direction 0 fastest
  *
  * Replicated: every rank builds it from the same arguments, without
- * communicating, although the functions it describes are distributed
+ * communicating, although the functions it describes are distributed. It
+ * keeps the knot vectors
  *
  * @tparam d Number of parametric directions, from 1 to 3
  */
@@ -74,12 +76,37 @@ public:
      */
     IndexMap index_map() const;
 
+    /**
+     * @brief Stencil of a function that the calling rank owns: the
+     *        functions of another space that share an element with it
+     *
+     * In each direction they are consecutive, from the first function of
+     * the other space active on the first element of the support to the
+     * last one active on its last element
+     *
+     * @param row Number of the function among those that the calling rank
+     *        owns, in the order of their global indices
+     * @param columns Partition of the functions of the other space
+     * @param stencil Global index of each function of the stencil, with
+     *        direction 0 fastest. It is resized when necessary
+     *
+     * @pre @p row lies in [0, number of functions that the calling rank
+     *      owns)
+     * @pre @p columns partitions its functions after the same elements
+     */
+    void stencil_of(std::int32_t row,
+                    const FunctionPartition& columns,
+                    std::vector<std::int64_t>& stencil) const;
+
 private:
     /// @brief Index in each direction of a function
     using MultiIndex = std::array<int, d>;
 
     /// @brief Communicator among whose ranks the functions are partitioned
     MPI_Comm comm_;
+
+    /// @brief Knot vector of each direction
+    std::array<KnotVector, d> knot_vectors_;
 
     /// @brief First function owned by each range of each direction, followed
     ///        by the number of functions of the direction
