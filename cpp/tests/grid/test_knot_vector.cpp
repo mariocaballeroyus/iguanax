@@ -164,3 +164,42 @@ TEST_CASE("An element starts at the last repeat of its knot", "[knot_vector]")
     // The third element has active functions 3 to 5
     REQUIRE(knots.first_active(2) == 3);
 }
+
+TEST_CASE("The support of a function runs from its first element to its last",
+          "[knot_vector]")
+{
+    // Degrees 1 to 3, with double and triple knots
+    const std::vector<KnotVector> knot_vectors{
+        KnotVector(1, {0., 0., 1., 2., 3., 3.}),
+        KnotVector(2, {0., 0., 0., 1., 1., 2., 3., 3., 3., 4., 4., 4.}),
+        KnotVector(3, {0., 0., 0., 0., 1., 2., 2., 3., 4., 4., 4., 4.})};
+
+    for (const KnotVector& knot_vector : knot_vectors) {
+        // Loop over the functions i
+        for (int i = 0; i < knot_vector.num_functions(); ++i) {
+            // Elements e on which the function is active, by the functions
+            // active on each one
+            int first = -1;
+            int last = -1;
+            int num_elements = 0;
+
+            for (int e = 0; e < knot_vector.num_elements(); ++e) {
+                const int first_active = knot_vector.first_active(e);
+
+                if (first_active <= i
+                    && i < first_active + knot_vector.num_active()) {
+                    first = (num_elements == 0) ? e : first;
+                    last = e;
+                    ++num_elements;
+                }
+            }
+
+            CAPTURE(knot_vector.degree(), i);
+            REQUIRE(knot_vector.first_element(i) == first);
+            REQUIRE(knot_vector.last_element(i) == last);
+
+            // The support has no gap between them
+            REQUIRE(num_elements == last - first + 1);
+        }
+    }
+}
