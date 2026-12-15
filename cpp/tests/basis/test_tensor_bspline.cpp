@@ -8,6 +8,9 @@
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/tensor/kronecker_product.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -38,6 +41,116 @@ BSpline uniform(int degree, int num_elements)
     knots.resize(knots.size() + degree, knots.back());
 
     return BSpline(KnotVector(degree, knots));
+}
+
+/// @brief Basis of degree 2, 3 or 4 with repeated or non-uniform knots, on
+///        3, 3 and 2 elements
+BSpline non_uniform(int degree)
+{
+    if (degree == 2) {
+        // A double interior knot
+        return BSpline(
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0}));
+    }
+
+    if (degree == 3) {
+        // Elements of different lengths
+        return BSpline(
+            KnotVector(3, {0.0, 0.0, 0.0, 0.0, 0.2, 0.7, 1.0, 1.0, 1.0, 1.0}));
+    }
+
+    // A triple interior knot
+    return BSpline(KnotVector(
+        4, {0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.3, 1.0, 1.0, 1.0, 1.0, 1.0}));
+}
+
+/// @brief Points of an element in each direction: its ends and two points
+///        inside
+template<int d>
+std::array<std::vector<double>, d> points_on(const TensorBSpline<d>& basis,
+                                             const std::array<int, d>& element)
+{
+    std::array<std::vector<double>, d> points;
+
+    for (int k = 0; k < d; ++k) {
+        const KnotVector& knot_vector = basis.bspline(k).knot_vector();
+        const int span = knot_vector.element_span(element[k]);
+        const double start = knot_vector.knots()[span];
+        const double end = knot_vector.knots()[span + 1];
+
+        points[k] = {start, start + 0.3 * (end - start),
+                     start + 0.8 * (end - start), end};
+    }
+
+    return points;
+}
+
+/// @brief Points with those of one direction moved by a shift
+template<int d>
+std::array<std::vector<double>, d> moved(
+    std::array<std::vector<double>, d> points, int direction, double shift)
+{
+    for (double& point : points[direction]) {
+        point += shift;
+    }
+
+    return points;
+}
+
+/// @brief Grid of the points with the given coordinates in each direction
+template<int d>
+typename TensorBSpline<d>::PointGrid grid_of(
+    const std::array<std::vector<double>, d>& points)
+{
+    typename TensorBSpline<d>::PointGrid grid;
+
+    for (int k = 0; k < d; ++k) {
+        grid[k] = points[k];
+    }
+
+    return grid;
+}
+
+/// @brief Largest difference between the gradients on an element and the
+///        central differences of the values along each direction, relative
+///        to the largest derivative
+template<int d>
+double gradient_error(const TensorBSpline<d>& basis,
+                      const std::array<int, d>& element)
+{
+    const std::array<std::vector<double>, d> points =
+        points_on<d>(basis, element);
+
+    typename TensorBSpline<d>::DerivativeFactors derivative_factors;
+    typename TensorBSpline<d>::Gradients gradients;
+    basis.gradients_on(element, grid_of<d>(points), derivative_factors,
+                       gradients);
+
+    typename TensorBSpline<d>::Factors factors;
+    Eigen::MatrixXd before;
+    Eigen::MatrixXd after;
+    double error = 0.0;
+
+    for (int k = 0; k < d; ++k) {
+        // A step much smaller than the element, on both sides of every
+        // point, where the polynomials of the element are extended
+        const double step = 1e-5 * (points[k].back() - points[k].front());
+        const std::array<std::vector<double>, d> points_before =
+            moved<d>(points, k, -step);
+        const std::array<std::vector<double>, d> points_after =
+            moved<d>(points, k, step);
+
+        basis.evaluate_on(element, grid_of<d>(points_before), factors, before);
+        basis.evaluate_on(element, grid_of<d>(points_after), factors, after);
+
+        const Eigen::MatrixXd difference = (after - before) / (2.0 * step);
+        const double scale = std::max(1.0, gradients[k].cwiseAbs().maxCoeff());
+
+        error = std::max(
+            error, (difference - gradients[k]).cwiseAbs().maxCoeff() / scale);
+    }
+
+    return error;
 }
 
 } // namespace
@@ -184,4 +297,59 @@ TEST_CASE("In one direction, a tensor-product basis is its univariate basis",
 
     // The same values, copied without products
     REQUIRE(values == expected);
+}
+
+TEST_CASE("Tensor-product gradients differentiate the values along each "
+          "direction",
+          "[tensor_bspline]")
+{
+    SECTION("One direction")
+    {
+        // The univariate first derivatives, copied without products
+        const TensorBSpline<1> basis({uniform(3, 4)});
+        const std::vector<double> points{1.0, 1.25, 1.5, 2.0};
+
+        TensorBSpline<1>::DerivativeFactors factors;
+        TensorBSpline<1>::Gradients gradients;
+        basis.gradients_on({1}, {points}, factors, gradients);
+
+        std::array<Eigen::MatrixXd, 2> expected;
+        basis.bspline(0).derivatives_on(1, points, expected);
+
+        REQUIRE(gradients[0] == expected[1]);
+    }
+
+    SECTION("Two directions")
+    {
+        // Degrees 2 and 3, on 3 x 3 elements
+        const TensorBSpline<2> basis({non_uniform(2), non_uniform(3)});
+
+        // Loop over the elements e_1 of direction 1
+        for (int e_1 = 0; e_1 < 3; ++e_1) {
+            // Loop over the elements e_0 of direction 0
+            for (int e_0 = 0; e_0 < 3; ++e_0) {
+                CAPTURE(e_0, e_1);
+                REQUIRE(gradient_error<2>(basis, {e_0, e_1}) < 1e-8);
+            }
+        }
+    }
+
+    SECTION("Three directions")
+    {
+        // Degrees 2, 3 and 4, on 3 x 3 x 2 elements
+        const TensorBSpline<3> basis(
+            {non_uniform(2), non_uniform(3), non_uniform(4)});
+
+        // Loop over the elements e_2 of direction 2
+        for (int e_2 = 0; e_2 < 2; ++e_2) {
+            // Loop over the elements e_1 of direction 1
+            for (int e_1 = 0; e_1 < 3; ++e_1) {
+                // Loop over the elements e_0 of direction 0
+                for (int e_0 = 0; e_0 < 3; ++e_0) {
+                    CAPTURE(e_0, e_1, e_2);
+                    REQUIRE(gradient_error<3>(basis, {e_0, e_1, e_2}) < 1e-8);
+                }
+            }
+        }
+    }
 }
