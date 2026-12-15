@@ -63,6 +63,29 @@ public:
                      std::span<const double> points,
                      Eigen::MatrixXd& values) const;
 
+    /**
+     * @brief Evaluates the functions active on an element and their
+     *        derivatives with respect to the parameter
+     *
+     * Each function is evaluated as its polynomial on the element: at the
+     * element ends the derivatives are the limits from inside, and beyond
+     * them those of the polynomial extended. The derivatives of an order
+     * above the degree vanish
+     *
+     * @param element Element index
+     * @param points Parameters at which the functions are evaluated
+     * @param derivatives Derivatives of each order k, from 0 to
+     *        derivatives.size() - 1, each of size (p+1,num_points) with row
+     *        r for the function first_active(element) + r. Each is resized
+     *        when necessary
+     *
+     * @pre @p element lies in [0, knot_vector().num_elements())
+     * @pre @p derivatives is not empty
+     */
+    void derivatives_on(int element,
+                        std::span<const double> points,
+                        std::span<Eigen::MatrixXd> derivatives) const;
+
 private:
     /// @brief Knot vector, with the degree, functions and elements
     KnotVector knot_vector_;
