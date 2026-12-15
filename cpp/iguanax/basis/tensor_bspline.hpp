@@ -46,6 +46,17 @@ public:
     /// @brief Univariate values of each direction, of size (p_k+1,n_k)
     using Factors = std::array<Eigen::MatrixXd, d>;
 
+    /// @brief Univariate derivatives of orders 0 to 2 of each direction, each
+    ///        of size (p_k+1,n_k)
+    using DerivativeFactors = std::array<std::array<Eigen::MatrixXd, 3>, d>;
+
+    /// @brief Derivative along each direction
+    using Gradients = std::array<Eigen::MatrixXd, d>;
+
+    /// @brief Second derivatives: along each direction, and then along each
+    ///        pair of directions k < l, in lexicographic order
+    using Hessians = std::array<Eigen::MatrixXd, d*(d + 1) / 2>;
+
     /**
      * @brief Constructs the tensor product of univariate bases
      *
@@ -92,6 +103,55 @@ public:
                      const PointGrid& points,
                      Factors& factors,
                      Eigen::MatrixXd& values) const;
+
+    /**
+     * @brief Evaluates the gradients, with respect to the parameters, of the
+     *        functions active on an element at a grid of points
+     *
+     * Each function is differentiated as its polynomial on the element. The
+     * derivative along direction k is the Kronecker product of the values,
+     * with the first derivatives in place of the values of direction k
+     *
+     * @param element Index of the element in each direction
+     * @param points Grid of points
+     * @param factors Univariate derivatives of each direction, of which
+     *        orders 0 and 1 are computed, resized when needed
+     * @param gradients Derivative along each direction, each of size
+     *        (num_active,num_points) with rows and columns ordered as their
+     *        multi-indices, resized when needed
+     *
+     * @pre element[k] lies in [0, bspline(k).knot_vector().num_elements())
+     */
+    void gradients_on(const MultiIndex& element,
+                      const PointGrid& points,
+                      DerivativeFactors& factors,
+                      Gradients& gradients) const;
+
+    /**
+     * @brief Evaluates the Hessians, with respect to the parameters, of the
+     *        functions active on an element at a grid of points
+     *
+     * Each function is differentiated as its polynomial on the element. The
+     * second derivative along directions k and l is the Kronecker product of
+     * the values, with the second derivatives in place of the values of
+     * direction k when k = l, and the first derivatives in place of those
+     * of directions k and l otherwise
+     *
+     * @param element Index of the element in each direction
+     * @param points Grid of points
+     * @param factors Univariate derivatives of each direction, of orders 0
+     *        to 2, resized when needed
+     * @param hessians Second derivative along each direction, and then
+     *        along each pair of directions k < l in lexicographic order,
+     *        each of size (num_active,num_points) with rows and columns
+     *        ordered as their multi-indices, resized when needed
+     *
+     * @pre element[k] lies in [0, bspline(k).knot_vector().num_elements())
+     */
+    void hessians_on(const MultiIndex& element,
+                     const PointGrid& points,
+                     DerivativeFactors& factors,
+                     Hessians& hessians) const;
 
 private:
     /// @brief Univariate basis of each direction
