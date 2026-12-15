@@ -89,6 +89,32 @@ std::vector<double> all_values(const BSpline& basis, int element, double point)
     return all;
 }
 
+/// @brief Product of the integers from n - k + 1 to n, n! / (n - k)!, which
+///        vanishes when k > n
+double falling_factorial(int n, int k)
+{
+    double product = 1.0;
+
+    for (int i = 0; i < k; ++i) {
+        product *= n - i;
+    }
+
+    return product;
+}
+
+/// @brief Derivatives of each order up to num_orders - 1 of the functions
+///        active on an element, at its points
+std::vector<Eigen::MatrixXd> all_derivatives(const BSpline& basis,
+                                             int element,
+                                             std::span<const double> points,
+                                             int num_orders)
+{
+    std::vector<Eigen::MatrixXd> derivatives(num_orders);
+    basis.derivatives_on(element, points, derivatives);
+
+    return derivatives;
+}
+
 } // namespace
 
 TEST_CASE("A B-spline basis rejects degrees beyond max_degree", "[bspline]")
@@ -188,6 +214,141 @@ TEST_CASE("B-splines are continuous where knots repeat at most p times",
             else {
                 // Repeated p + 1 times, the values jump
                 REQUIRE(before != after);
+            }
+        }
+    }
+}
+
+TEST_CASE("The derivatives on a single element are those of the Bernstein "
+          "basis",
+          "[bspline]")
+{
+    // Inside [0, 1], and beyond it, where the polynomials are extended
+    const std::vector<double> points{-0.5, 0.0, 0.1, 0.25, 0.5,
+                                     0.75, 0.9, 1.0, 1.5};
+
+    for (int degree = 0; degree <= BSpline::max_degree; ++degree) {
+        // Every order up to one above the degree, which vanishes
+        const std::vector<Eigen::MatrixXd> derivatives = all_derivatives(
+            BSpline(single_element(degree)), 0, points, degree + 2);
+
+        for (int k = 0; k <= degree + 1; ++k) {
+            REQUIRE(derivatives[k].rows() == degree + 1);
+            REQUIRE(derivatives[k].cols() == std::ssize(points));
+        }
+
+        // Loop over the points and the functions r
+        for (std::size_t point = 0; point < points.size(); ++point) {
+            const double u = points[point];
+            double binomial = 1.0;
+
+            for (int r = 0; r <= degree; ++r) {
+                const int s = degree - r;
+
+                // Order k of B_r(u) = C(p, r) u^r (1 - u)^s, by Leibniz's
+                // rule over the i derivatives of u^r and the k - i of
+                // (1 - u)^s
+                for (int k = 0; k <= degree + 1; ++k) {
+                    double exact = 0.0;
+                    double scale = 0.0;
+                    double binomial_k = 1.0;
+
+                    for (int i = 0; i <= k; ++i) {
+                        const double term =
+                            binomial * binomial_k * falling_factorial(r, i)
+                            * falling_factorial(s, k - i)
+                            * std::pow(u, std::max(r - i, 0))
+                            * std::pow(1.0 - u, std::max(s - k + i, 0))
+                            * ((k - i) % 2 == 0 ? 1.0 : -1.0);
+
+                        exact += term;
+                        scale += std::abs(term);
+                        binomial_k = binomial_k * (k - i) / (i + 1);
+                    }
+
+                    CAPTURE(degree, k, r, u);
+                    REQUIRE_THAT(
+                        derivatives[k](r, point),
+                        WithinAbs(exact, 1e-14 * std::max(1.0, scale)));
+                }
+
+                binomial = binomial * (degree - r) / (r + 1);
+            }
+        }
+    }
+}
+
+TEST_CASE("The derivatives agree with finite differences", "[bspline]")
+{
+    for (const BSpline& basis : test_bases()) {
+        const KnotVector& knot_vector = basis.knot_vector();
+        const int degree = knot_vector.degree();
+
+        for (int element = 0; element < knot_vector.num_elements(); ++element) {
+            const std::vector<double> points = points_on(knot_vector, element);
+
+            // A step much smaller than the element, on both sides of every
+            // point, where the polynomial of the element is extended
+            const int span = knot_vector.element_span(element);
+            const double step =
+                1e-5
+                * (knot_vector.knots()[span + 1] - knot_vector.knots()[span]);
+
+            std::vector<double> before(points.size());
+            std::vector<double> after(points.size());
+
+            for (std::size_t point = 0; point < points.size(); ++point) {
+                before[point] = points[point] - step;
+                after[point] = points[point] + step;
+            }
+
+            const int num_orders = degree + 2;
+            const std::vector<Eigen::MatrixXd> exact =
+                all_derivatives(basis, element, points, num_orders);
+            const std::vector<Eigen::MatrixXd> left =
+                all_derivatives(basis, element, before, num_orders);
+            const std::vector<Eigen::MatrixXd> right =
+                all_derivatives(basis, element, after, num_orders);
+
+            // Order k against the central difference of order k - 1
+            for (int k = 1; k < num_orders; ++k) {
+                const Eigen::MatrixXd difference =
+                    (right[k - 1] - left[k - 1]) / (2.0 * step);
+                const double scale =
+                    std::max(1.0, exact[k].cwiseAbs().maxCoeff());
+
+                CAPTURE(degree, element, k);
+                REQUIRE((difference - exact[k]).cwiseAbs().maxCoeff()
+                        <= 1e-8 * scale);
+            }
+        }
+    }
+}
+
+TEST_CASE("The derivatives of a partition of unity vanish", "[bspline]")
+{
+    for (const BSpline& basis : test_bases()) {
+        const KnotVector& knot_vector = basis.knot_vector();
+        const int degree = knot_vector.degree();
+
+        for (int element = 0; element < knot_vector.num_elements(); ++element) {
+            const std::vector<double> points = points_on(knot_vector, element);
+            const std::vector<Eigen::MatrixXd> derivatives =
+                all_derivatives(basis, element, points, degree + 1);
+
+            // At every point, the functions sum to one and their derivatives
+            // of every order to zero
+            for (int k = 0; k <= degree; ++k) {
+                const double sum_to = (k == 0) ? 1.0 : 0.0;
+                const double scale =
+                    std::max(1.0, derivatives[k].cwiseAbs().maxCoeff());
+
+                for (Eigen::Index point = 0; point < derivatives[k].cols();
+                     ++point) {
+                    CAPTURE(degree, element, k, point);
+                    REQUIRE_THAT(derivatives[k].col(point).sum(),
+                                 WithinAbs(sum_to, 1e-14 * scale));
+                }
             }
         }
     }
