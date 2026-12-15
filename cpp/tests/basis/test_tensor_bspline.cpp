@@ -153,6 +153,51 @@ double gradient_error(const TensorBSpline<d>& basis,
     return error;
 }
 
+/// @brief Largest difference between the Hessians on an element and the
+///        central differences of the gradients, relative to the largest
+///        second derivative: component c is the derivative along the second
+///        direction of pairs[c] of the derivative along the first
+template<int d>
+double hessian_error(const TensorBSpline<d>& basis,
+                     const std::array<int, d>& element,
+                     const std::vector<std::array<int, 2>>& pairs)
+{
+    const std::array<std::vector<double>, d> points =
+        points_on<d>(basis, element);
+
+    typename TensorBSpline<d>::DerivativeFactors factors;
+    typename TensorBSpline<d>::Hessians hessians;
+    basis.hessians_on(element, grid_of<d>(points), factors, hessians);
+
+    typename TensorBSpline<d>::Gradients before;
+    typename TensorBSpline<d>::Gradients after;
+    double error = 0.0;
+
+    for (std::size_t c = 0; c < pairs.size(); ++c) {
+        const auto [k, l] = pairs[c];
+
+        // A step much smaller than the element, on both sides of every
+        // point, where the polynomials of the element are extended
+        const double step = 1e-5 * (points[l].back() - points[l].front());
+        const std::array<std::vector<double>, d> points_before =
+            moved<d>(points, l, -step);
+        const std::array<std::vector<double>, d> points_after =
+            moved<d>(points, l, step);
+
+        basis.gradients_on(element, grid_of<d>(points_before), factors, before);
+        basis.gradients_on(element, grid_of<d>(points_after), factors, after);
+
+        const Eigen::MatrixXd difference =
+            (after[k] - before[k]) / (2.0 * step);
+        const double scale = std::max(1.0, hessians[c].cwiseAbs().maxCoeff());
+
+        error = std::max(error, (difference - hessians[c]).cwiseAbs().maxCoeff()
+                                    / scale);
+    }
+
+    return error;
+}
+
 } // namespace
 
 TEST_CASE("A tensor-product basis multiplies the counts of its directions",
@@ -348,6 +393,70 @@ TEST_CASE("Tensor-product gradients differentiate the values along each "
                 for (int e_0 = 0; e_0 < 3; ++e_0) {
                     CAPTURE(e_0, e_1, e_2);
                     REQUIRE(gradient_error<3>(basis, {e_0, e_1, e_2}) < 1e-8);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Tensor-product Hessians differentiate the gradients along each "
+          "direction",
+          "[tensor_bspline]")
+{
+    SECTION("One direction")
+    {
+        // The univariate second derivatives, copied without products
+        const TensorBSpline<1> basis({uniform(3, 4)});
+        const std::vector<double> points{1.0, 1.25, 1.5, 2.0};
+
+        TensorBSpline<1>::DerivativeFactors factors;
+        TensorBSpline<1>::Hessians hessians;
+        basis.hessians_on({1}, {points}, factors, hessians);
+
+        std::array<Eigen::MatrixXd, 3> expected;
+        basis.bspline(0).derivatives_on(1, points, expected);
+
+        REQUIRE(hessians[0] == expected[2]);
+    }
+
+    SECTION("Two directions")
+    {
+        // Degrees 2 and 3, on 3 x 3 elements
+        const TensorBSpline<2> basis({non_uniform(2), non_uniform(3)});
+
+        // The second derivative along each direction, and then the mixed one
+        const std::vector<std::array<int, 2>> pairs{{0, 0}, {1, 1}, {0, 1}};
+
+        // Loop over the elements e_1 of direction 1
+        for (int e_1 = 0; e_1 < 3; ++e_1) {
+            // Loop over the elements e_0 of direction 0
+            for (int e_0 = 0; e_0 < 3; ++e_0) {
+                CAPTURE(e_0, e_1);
+                REQUIRE(hessian_error<2>(basis, {e_0, e_1}, pairs) < 1e-8);
+            }
+        }
+    }
+
+    SECTION("Three directions")
+    {
+        // Degrees 2, 3 and 4, on 3 x 3 x 2 elements
+        const TensorBSpline<3> basis(
+            {non_uniform(2), non_uniform(3), non_uniform(4)});
+
+        // The second derivative along each direction, and then the mixed
+        // ones in lexicographic order
+        const std::vector<std::array<int, 2>> pairs{{0, 0}, {1, 1}, {2, 2},
+                                                    {0, 1}, {0, 2}, {1, 2}};
+
+        // Loop over the elements e_2 of direction 2
+        for (int e_2 = 0; e_2 < 2; ++e_2) {
+            // Loop over the elements e_1 of direction 1
+            for (int e_1 = 0; e_1 < 3; ++e_1) {
+                // Loop over the elements e_0 of direction 0
+                for (int e_0 = 0; e_0 < 3; ++e_0) {
+                    CAPTURE(e_0, e_1, e_2);
+                    REQUIRE(hessian_error<3>(basis, {e_0, e_1, e_2}, pairs)
+                            < 1e-8);
                 }
             }
         }
