@@ -119,6 +119,51 @@ void TensorBSpline<d>::gradients_on(const MultiIndex& element,
     }
 }
 
+template<int d> requires(d >= 1 && d <= 3)
+void TensorBSpline<d>::hessians_on(const MultiIndex& element,
+                                   const PointGrid& points,
+                                   DerivativeFactors& factors,
+                                   Hessians& hessians) const
+{
+    // Loop over the directions k, each with its values and first two
+    // derivatives
+    for (int k = 0; k < d; ++k) {
+        bsplines_[k].derivatives_on(element[k], points[k], factors[k]);
+    }
+
+    // The mixed derivatives follow the d pure ones
+    int mixed = d;
+
+    // Loop over the directions k of the first derivative
+    for (int k = 0; k < d; ++k) {
+        // Loop over the directions l of the second derivative, from k on
+        for (int l = k; l < d; ++l) {
+            // Order of the derivative of the factor of each direction
+            MultiIndex orders{};
+            ++orders[k];
+            ++orders[l];
+
+            Eigen::MatrixXd& hessian =
+                (k == l) ? hessians[k] : hessians[mixed++];
+
+            // Hessian = F_{d-1} x ... x F_0, each factor of its order
+            if constexpr (d == 1) {
+                kronecker_product<1>({factors[0][orders[0]]}, hessian);
+            }
+            else if constexpr (d == 2) {
+                kronecker_product<2>(
+                    {factors[0][orders[0]], factors[1][orders[1]]}, hessian);
+            }
+            else {
+                kronecker_product<3>({factors[0][orders[0]],
+                                      factors[1][orders[1]],
+                                      factors[2][orders[2]]},
+                                     hessian);
+            }
+        }
+    }
+}
+
 template class TensorBSpline<1>;
 template class TensorBSpline<2>;
 template class TensorBSpline<3>;
