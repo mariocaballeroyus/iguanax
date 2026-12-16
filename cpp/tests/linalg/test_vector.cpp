@@ -1,0 +1,306 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <iguanax/basis/bspline.hpp>
+#include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/dofs/dof_map.hpp>
+#include <iguanax/dofs/function_partition.hpp>
+#include <iguanax/dofs/index_map.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/linalg/vector.hpp>
+#include <iguanax/quadrature/gauss_legendre.hpp>
+#include <iguanax/quadrature/quadrature.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include <Eigen/Core>
+#include <catch2/catch_test_macros.hpp>
+#include <mpi.h>
+#include <petscvec.h>
+
+using iguanax::BSpline;
+using iguanax::CartesianPartition;
+using iguanax::DofMap;
+using iguanax::FunctionPartition;
+using iguanax::GaussLegendre;
+using iguanax::IndexMap;
+using iguanax::KnotVector;
+using iguanax::Quadrature;
+using iguanax::TensorBSpline;
+using iguanax::Vector;
+
+namespace
+{
+
+/// @brief Round-off allowed in an integral
+constexpr double tolerance = 1e-13;
+
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    return size;
+}
+
+/// @brief Stops every rank when a PETSc call fails
+void check(PetscErrorCode code)
+{
+    PetscCallAbort(MPI_COMM_WORLD, code);
+}
+
+/// @brief Knot vectors of a space on 5 x 3 elements of different lengths:
+///        degree 2 with a double knot in direction 0, and degree 1 in
+///        direction 1
+std::array<KnotVector, 2> space()
+{
+    return {
+        KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.5, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0}),
+        KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+}
+
+/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
+const std::vector<CartesianPartition<2>::MultiIndex> grids{
+    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+/// @brief Integral of every function of a knot vector of degree p,
+///        (t_{i+p+1} - t_i) / (p + 1)
+std::vector<double> integrals(const KnotVector& knot_vector)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    std::vector<double> values(knot_vector.num_functions());
+
+    for (int i = 0; i < knot_vector.num_functions(); ++i) {
+        values[i] = (knots[i + degree + 1] - knots[i]) / (degree + 1);
+    }
+
+    return values;
+}
+
+/// @brief Reduces a condition over the ranks: true when it holds on all
+bool on_every_rank(bool condition)
+{
+    int holds = condition ? 1 : 0;
+
+    MPI_Allreduce(MPI_IN_PLACE, &holds, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return holds == 1;
+}
+
+/// @brief Whether every local index of the calling rank holds the value of
+///        its global index, after the owners set the value
+///        scale g + shift at every global index g and the ghosts are updated
+bool ghosts_match_owners(Vector& vector,
+                         const IndexMap& map,
+                         double scale,
+                         double shift)
+{
+    const std::array<std::int64_t, 2> range = map.owned_range();
+
+    PetscScalar* owned = nullptr;
+    check(VecGetArray(vector.vec(), &owned));
+
+    for (std::int32_t n = 0; n < map.num_owned(); ++n) {
+        owned[n] = scale * static_cast<double>(range[0] + n) + shift;
+    }
+
+    check(VecRestoreArray(vector.vec(), &owned));
+
+    vector.update_ghosts();
+
+    const std::span<const std::int64_t> global = map.local_to_global();
+    const std::span<const double> local = vector.local_values();
+
+    bool match = local.size() == global.size();
+
+    for (std::size_t l = 0; match && l < global.size(); ++l) {
+        match = local[l] == scale * static_cast<double>(global[l]) + shift;
+    }
+
+    return match;
+}
+
+} // namespace
+
+TEST_CASE("The ghosts of a vector receive the values of their owners",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    SECTION("The functions of a space in two directions")
+    {
+        if (size > 4) {
+            SKIP("Written for 1 to 4 ranks");
+        }
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids[size - 1]);
+        const IndexMap map =
+            FunctionPartition<2>(space(), elements).index_map();
+
+        Vector vector(map);
+
+        // Every value is zero until the owners set theirs
+        vector.update_ghosts();
+
+        const std::span<const double> local = vector.local_values();
+
+        REQUIRE(on_every_rank(std::ssize(local) == map.num_local()
+                              && std::ranges::count(local, 0.0)
+                                     == std::ssize(local)));
+
+        // The values of the owners, and those they hold after changing them
+        REQUIRE(on_every_rank(ghosts_match_owners(vector, map, 1.0, 0.0)));
+        REQUIRE(on_every_rank(ghosts_match_owners(vector, map, -2.0, 0.5)));
+    }
+
+    SECTION("Every rank but the first owns nothing")
+    {
+        // Rank 0 owns the three indices. Every other rank holds the last
+        // and the first of them as ghosts, in that order
+        const std::int64_t first = (rank == 0) ? 0 : 3;
+        std::vector<std::int64_t> global{2, 0};
+
+        if (rank == 0) {
+            global = {0, 1, 2};
+        }
+
+        const IndexMap map(MPI_COMM_WORLD, 3, {first, 3}, global);
+
+        Vector vector(map);
+
+        REQUIRE(on_every_rank(ghosts_match_owners(vector, map, 1.0, 0.0)));
+        REQUIRE(on_every_rank(ghosts_match_owners(vector, map, -2.0, 0.5)));
+    }
+}
+
+TEST_CASE("A vector is assembled from the contributions of the elements",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    const auto [knots_0, knots_1] = space();
+    const TensorBSpline<2> basis({BSpline(knots_0), BSpline(knots_1)});
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+    const DofMap<2> dof_map({knots_0, knots_1}, elements);
+
+    Vector load(dof_map.index_map());
+
+    // 2 points per direction integrate the functions, of degrees 2 and 1,
+    // exactly
+    const Quadrature<2> quadrature({GaussLegendre(2), GaussLegendre(2)});
+    const Quadrature<1> quadrature_0({quadrature.rule(0)});
+    const Quadrature<1> quadrature_1({quadrature.rule(1)});
+
+    const std::span<const double> t_0 = knots_0.knots();
+    const std::span<const double> t_1 = knots_1.knots();
+    const auto [first, last] = elements.owned_box();
+
+    Eigen::MatrixXd points_0, points_1, points;
+    Eigen::VectorXd weights_0, weights_1, weights;
+    TensorBSpline<2>::Factors factors;
+    Eigen::MatrixXd values;
+    Eigen::VectorXd contributions;
+    std::vector<PetscInt> indices;
+    std::int32_t element = 0;
+
+    // Every rank integrates its own elements. Loop over the elements e_1
+    for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
+        const double a_1 = t_1[knots_1.element_span(e_1)];
+        const double b_1 = t_1[knots_1.element_span(e_1) + 1];
+
+        // Loop over the elements e_0 of direction 0
+        for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
+            const double a_0 = t_0[knots_0.element_span(e_0)];
+            const double b_0 = t_0[knots_0.element_span(e_0) + 1];
+
+            quadrature_0.map_to({a_0}, {b_0}, points_0, weights_0);
+            quadrature_1.map_to({a_1}, {b_1}, points_1, weights_1);
+            quadrature.map_to({a_0, a_1}, {b_0, b_1}, points, weights);
+
+            const std::span<const double> u_0(points_0.data(), 2);
+            const std::span<const double> u_1(points_1.data(), 2);
+
+            basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors, values);
+
+            // Integral over the element of each function active on it
+            contributions.noalias() = values * weights;
+
+            // The elements of the rank are numbered in this order. Some of
+            // their functions belong to other ranks, which receive them
+            const std::span<const std::int32_t> dofs = dof_map.dofs_on(element);
+            ++element;
+
+            indices.assign(dofs.begin(), dofs.end());
+
+            check(VecSetValuesLocal(load.vec(), std::ssize(indices),
+                                    indices.data(), contributions.data(),
+                                    ADD_VALUES));
+        }
+    }
+
+    check(VecAssemblyBegin(load.vec()));
+    check(VecAssemblyEnd(load.vec()));
+
+    // Functions that the rank owns, in the order of their global indices: in
+    // each direction, from the first one active on its first element to the
+    // first one of the next range of elements
+    std::array<int, 2> begin;
+    std::array<int, 2> end;
+
+    for (int k = 0; k < 2; ++k) {
+        const KnotVector& knots = (k == 0) ? knots_0 : knots_1;
+        const bool last_range = last[k] == knots.num_elements();
+
+        begin[k] = knots.first_active(first[k]);
+        end[k] =
+            last_range ? knots.num_functions() : knots.first_active(last[k]);
+    }
+
+    // Every value is the integral of its function, the product of those of
+    // its directions
+    const std::vector<double> integrals_0 = integrals(knots_0);
+    const std::vector<double> integrals_1 = integrals(knots_1);
+
+    const PetscScalar* owned = nullptr;
+    check(VecGetArrayRead(load.vec(), &owned));
+
+    double error = 0.0;
+    std::size_t n = 0;
+
+    // Loop over the functions i_1 of direction 1 that the rank owns
+    for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+        // Loop over the functions i_0 of direction 0 that the rank owns
+        for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+            const double exact = integrals_0[i_0] * integrals_1[i_1];
+
+            error = std::max(error, std::abs(owned[n] - exact));
+            ++n;
+        }
+    }
+
+    check(VecRestoreArrayRead(load.vec(), &owned));
+
+    MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    REQUIRE(error < tolerance);
+}

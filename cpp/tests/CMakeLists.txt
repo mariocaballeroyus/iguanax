@@ -8,6 +8,7 @@ add_executable(iguanax_tests
     grid/test_cartesian_partition.cpp
     grid/test_knot_vector.cpp
     linalg/test_matrix.cpp
+    linalg/test_vector.cpp
     quadrature/test_gauss_legendre.cpp
     quadrature/test_quadrature.cpp
     tensor/test_global_index.cpp
