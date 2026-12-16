@@ -6,9 +6,9 @@
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/dofs/dof_map.hpp>
-#include <iguanax/dofs/index_map.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/linalg/vector.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,14 +21,14 @@
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
 #include <mpi.h>
-#include <petscsf.h>
+#include <petscvec.h>
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
 using iguanax::DofMap;
-using iguanax::IndexMap;
 using iguanax::KnotVector;
 using iguanax::TensorBSpline;
+using iguanax::Vector;
 
 namespace
 {
@@ -49,19 +49,6 @@ int num_ranks()
 void check(PetscErrorCode code)
 {
     PetscCallAbort(MPI_COMM_WORLD, code);
-}
-
-/// @brief Indices as PETSc takes them, which may be narrower
-template<typename Index>
-std::vector<PetscInt> to_petsc(std::span<const Index> indices)
-{
-    std::vector<PetscInt> converted(indices.size());
-
-    for (std::size_t n = 0; n < indices.size(); ++n) {
-        check(PetscIntCast(indices[n], &converted[n]));
-    }
-
-    return converted;
 }
 
 /// @brief Knot vectors of one of three spaces on the same 5 x 3 elements of
@@ -108,46 +95,6 @@ std::vector<double> greville(const KnotVector& knot_vector)
     }
 
     return abscissae;
-}
-
-/// @brief Values of the local indices of the calling rank, owned and ghost,
-///        from the values that every rank owns: a ghost update
-std::vector<PetscScalar> update_ghosts(const IndexMap& map,
-                                       const std::vector<PetscScalar>& owned)
-{
-    PetscInt num_owned = 0;
-    PetscInt num_global = 0;
-    PetscInt num_local = 0;
-    check(PetscIntCast(map.num_owned(), &num_owned));
-    check(PetscIntCast(map.num_global(), &num_global));
-    check(PetscIntCast(map.num_local(), &num_local));
-
-    // The owners, one block of global indices per rank
-    PetscLayout layout = nullptr;
-    check(PetscLayoutCreate(map.comm(), &layout));
-    check(PetscLayoutSetLocalSize(layout, num_owned));
-    check(PetscLayoutSetSize(layout, num_global));
-    check(PetscLayoutSetUp(layout));
-
-    // Every local index points at its owner through its global index
-    const std::span<const std::int64_t> global = map.local_to_global();
-    const std::vector<PetscInt> remote = to_petsc(global);
-
-    PetscSF star_forest = nullptr;
-    check(PetscSFCreate(map.comm(), &star_forest));
-    check(PetscSFSetGraphLayout(star_forest, layout, num_local, nullptr,
-                                PETSC_COPY_VALUES, remote.data()));
-
-    std::vector<PetscScalar> local(map.num_local(), -1.0);
-    check(PetscSFBcastBegin(star_forest, MPIU_SCALAR, owned.data(),
-                            local.data(), MPI_REPLACE));
-    check(PetscSFBcastEnd(star_forest, MPIU_SCALAR, owned.data(), local.data(),
-                          MPI_REPLACE));
-
-    check(PetscSFDestroy(&star_forest));
-    check(PetscLayoutDestroy(&layout));
-
-    return local;
 }
 
 /// @brief Functions that the calling rank owns: in each direction, from
@@ -330,18 +277,28 @@ TEST_CASE("A spline is evaluated on every element from local values",
     // their global indices
     const std::vector<double> greville_0 = greville(knots_0);
     const std::vector<double> greville_1 = greville(knots_1);
-    std::vector<PetscScalar> owned;
+    Vector coefficients(dof_map.index_map());
 
     const auto [begin, end] = owned_functions<2>({knots_0, knots_1}, elements);
 
+    PetscScalar* owned = nullptr;
+    check(VecGetArray(coefficients.vec(), &owned));
+
+    std::size_t n = 0;
+
     for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
         for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
-            owned.push_back(greville_0[i_0] + 2.0 * greville_1[i_1]);
+            owned[n] = greville_0[i_0] + 2.0 * greville_1[i_1];
+            ++n;
         }
     }
 
-    const std::vector<PetscScalar> local =
-        update_ghosts(dof_map.index_map(), owned);
+    check(VecRestoreArray(coefficients.vec(), &owned));
+
+    // Every rank receives the coefficients of its ghosts
+    coefficients.update_ghosts();
+
+    const std::span<const double> local = coefficients.local_values();
 
     // Every rank evaluates the spline on its own elements, at two points
     // per direction, from its local values alone

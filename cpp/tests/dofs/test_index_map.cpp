@@ -5,6 +5,7 @@
 
 #include <iguanax/dofs/index_map.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/linalg/vector.hpp>
 
 #include <algorithm>
 #include <array>
@@ -15,10 +16,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mpi.h>
-#include <petscsf.h>
+#include <petscvec.h>
 
 using iguanax::CartesianPartition;
 using iguanax::IndexMap;
+using iguanax::Vector;
 
 namespace
 {
@@ -48,70 +50,32 @@ bool blocks_add_up(const IndexMap& map)
     return total == map.num_global();
 }
 
-/// @brief Values of the local indices of the calling rank, owned and ghost,
-///        from the values that every rank owns: a ghost update
-std::vector<PetscScalar> update_ghosts(const IndexMap& map,
-                                       const std::vector<PetscScalar>& owned)
-{
-    PetscInt num_owned = 0;
-    PetscInt num_global = 0;
-    PetscInt num_local = 0;
-    check(PetscIntCast(map.num_owned(), &num_owned));
-    check(PetscIntCast(map.num_global(), &num_global));
-    check(PetscIntCast(map.num_local(), &num_local));
-
-    // The owners, one block of global indices per rank
-    PetscLayout layout = nullptr;
-    check(PetscLayoutCreate(map.comm(), &layout));
-    check(PetscLayoutSetLocalSize(layout, num_owned));
-    check(PetscLayoutSetSize(layout, num_global));
-    check(PetscLayoutSetUp(layout));
-
-    // Every local index points at its owner through its global index, as
-    // PETSc takes it, which may be narrower
-    const std::span<const std::int64_t> global = map.local_to_global();
-    std::vector<PetscInt> remote(global.size());
-
-    for (std::size_t l = 0; l < global.size(); ++l) {
-        check(PetscIntCast(global[l], &remote[l]));
-    }
-
-    PetscSF star_forest = nullptr;
-    check(PetscSFCreate(map.comm(), &star_forest));
-    check(PetscSFSetGraphLayout(star_forest, layout, num_local, nullptr,
-                                PETSC_COPY_VALUES, remote.data()));
-
-    std::vector<PetscScalar> local(map.num_local(), -1.0);
-    check(PetscSFBcastBegin(star_forest, MPIU_SCALAR, owned.data(),
-                            local.data(), MPI_REPLACE));
-    check(PetscSFBcastEnd(star_forest, MPIU_SCALAR, owned.data(), local.data(),
-                          MPI_REPLACE));
-
-    check(PetscSFDestroy(&star_forest));
-    check(PetscLayoutDestroy(&layout));
-
-    return local;
-}
-
 /// @brief Whether every local index of the calling rank receives, in a
 ///        ghost update, the global index its map gives it
 bool ghosts_match_owners(const IndexMap& map)
 {
     // Every rank fills the indices it owns with their global indices
     const std::array<std::int64_t, 2> range = map.owned_range();
-    std::vector<PetscScalar> owned(map.num_owned());
+    Vector vector(map);
 
-    for (std::size_t n = 0; n < owned.size(); ++n) {
-        owned[n] = static_cast<PetscScalar>(range[0] + std::int64_t(n));
+    PetscScalar* owned = nullptr;
+    check(VecGetArray(vector.vec(), &owned));
+
+    for (std::int32_t n = 0; n < map.num_owned(); ++n) {
+        owned[n] = static_cast<PetscScalar>(range[0] + n);
     }
 
-    const std::vector<PetscScalar> local = update_ghosts(map, owned);
+    check(VecRestoreArray(vector.vec(), &owned));
+
+    vector.update_ghosts();
+
+    const std::span<const double> local = vector.local_values();
     const std::span<const std::int64_t> global = map.local_to_global();
 
-    bool match = true;
+    bool match = local.size() == global.size();
 
     for (std::size_t l = 0; match && l < global.size(); ++l) {
-        match = local[l] == static_cast<PetscScalar>(global[l]);
+        match = local[l] == static_cast<double>(global[l]);
     }
 
     return match;
