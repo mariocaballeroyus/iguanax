@@ -65,10 +65,36 @@ Vector::Vector(const IndexMap& index_map)
                                                 global.data()));
 }
 
+Vector::Vector(MPI_Comm comm,
+               Vec vec,
+               PetscSF star_forest,
+               std::size_t num_local)
+    : comm_(comm),
+      vec_(vec),
+      star_forest_(star_forest),
+      local_values_(num_local, 0.0)
+{
+}
+
 Vector::~Vector()
 {
     PetscCallAbort(comm_, PetscSFDestroy(&star_forest_));
     PetscCallAbort(comm_, VecDestroy(&vec_));
+}
+
+Vector Vector::duplicate() const
+{
+    // A PETSc vector with the layout and the local-to-global mapping of
+    // this one
+    Vec vec = nullptr;
+    PetscCallAbort(comm_, VecDuplicate(vec_, &vec));
+    PetscCallAbort(comm_, VecZeroEntries(vec));
+
+    // One more reference to the star forest, for the new vector to destroy
+    PetscCallAbort(comm_, PetscObjectReference(
+                              reinterpret_cast<PetscObject>(star_forest_)));
+
+    return Vector(comm_, vec, star_forest_, local_values_.size());
 }
 
 void Vector::update_ghosts()

@@ -6,6 +6,7 @@
 #ifndef IGUANAX_LINALG_VECTOR_HPP
 #define IGUANAX_LINALG_VECTOR_HPP
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -63,6 +64,20 @@ public:
      */
     ~Vector();
 
+    /**
+     * @brief Creates another vector of the same index map, with every value
+     *        zero
+     *
+     * The two vectors share the star forest and the local-to-global
+     * mapping, which PETSc destroys with the last vector that holds them,
+     * so neither is built again
+     *
+     * @return Vector with values of its own
+     *
+     * @note Collective
+     */
+    Vector duplicate() const;
+
     /// @brief PETSc handle of the vector of the owned values, which stays
     ///        owned by it
     Vec vec() const noexcept { return vec_; }
@@ -86,6 +101,10 @@ public:
     }
 
 private:
+    /// @brief Takes a PETSc vector and a star forest, which it then owns,
+    ///        with the local values zero
+    Vector(MPI_Comm comm, Vec vec, PetscSF star_forest, std::size_t num_local);
+
     /// @brief Communicator among whose ranks the vector is distributed
     MPI_Comm comm_;
 
@@ -93,7 +112,8 @@ private:
     Vec vec_;
 
     /// @brief Star forest whose leaves are the local indices of every rank
-    ///        and whose roots are the values that their owners hold
+    ///        and whose roots are the values that their owners hold, shared
+    ///        with the duplicates of the vector
     PetscSF star_forest_;
 
     /// @brief Values of the local indices of the calling rank
