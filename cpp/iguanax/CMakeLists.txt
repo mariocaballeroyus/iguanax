@@ -11,7 +11,8 @@ add_library(iguanax
     quadrature/gauss_legendre.cpp
     quadrature/quadrature.cpp
     tensor/global_index.cpp
-    tensor/kronecker_product.cpp)
+    tensor/kronecker_product.cpp
+    tensor/sum_factorization.cpp)
 
 add_library(IGUANAx::iguanax ALIAS iguanax)
 

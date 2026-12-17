@@ -20,6 +20,7 @@
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/tensor/global_index.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
+#include "iguanax/tensor/sum_factorization.hpp"
 
 /**
  * @brief Isogeometric boundary-unfitted analysis with MPI parallelism
