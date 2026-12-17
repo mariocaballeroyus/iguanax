@@ -134,6 +134,43 @@ TEST_CASE("A Kronecker product matches the one of Eigen", "[kronecker_product]")
     REQUIRE(product == expected_3);
 }
 
+TEST_CASE("A Kronecker product matches the one of Eigen for every number of "
+          "rows",
+          "[kronecker_product]")
+{
+    // Every factor is a block of a larger matrix, with its own number of
+    // columns
+    const Eigen::MatrixXd larger = Eigen::MatrixXd::Random(8, 9);
+    const auto factor_2 = larger.block(2, 4, 3, 4);
+
+    Eigen::MatrixXd product;
+
+    // Loop over the numbers of rows a_0 of factor 0
+    for (int a_0 = 1; a_0 <= 6; ++a_0) {
+        // Loop over the numbers of rows a_1 of factor 1
+        for (int a_1 = 1; a_1 <= 6; ++a_1) {
+            const auto factor_0 = larger.block(1, 0, a_0, 3);
+            const auto factor_1 = larger.block(0, 2, a_1, 2);
+
+            CAPTURE(a_0, a_1);
+
+            kronecker_product<2>({factor_0, factor_1}, product);
+            const Eigen::MatrixXd expected_2 =
+                Eigen::kroneckerProduct(factor_1, factor_0);
+            REQUIRE(product.rows() == expected_2.rows());
+            REQUIRE(product.cols() == expected_2.cols());
+            REQUIRE(product == expected_2);
+
+            kronecker_product<3>({factor_0, factor_1, factor_2}, product);
+            const Eigen::MatrixXd expected_3 = Eigen::kroneckerProduct(
+                factor_2, Eigen::kroneckerProduct(factor_1, factor_0).eval());
+            REQUIRE(product.rows() == expected_3.rows());
+            REQUIRE(product.cols() == expected_3.cols());
+            REQUIRE(product == expected_3);
+        }
+    }
+}
+
 TEST_CASE("A Kronecker product takes factors of the largest B-spline degree",
           "[kronecker_product]")
 {
