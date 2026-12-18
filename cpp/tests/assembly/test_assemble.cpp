@@ -1,0 +1,640 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <iguanax/assembly/assemble.hpp>
+#include <iguanax/basis/bspline.hpp>
+#include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/dofs/dof_map.hpp>
+#include <iguanax/dofs/function_partition.hpp>
+#include <iguanax/forms/separable_bilinear_form.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/linalg/matrix.hpp>
+#include <iguanax/quadrature/gauss_legendre.hpp>
+#include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/tensor/global_index.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include <Eigen/Core>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <mpi.h>
+#include <petscmat.h>
+#include <petscvec.h>
+
+using Catch::Matchers::WithinRel;
+using iguanax::assemble;
+using iguanax::BilinearTerm;
+using iguanax::BSpline;
+using iguanax::CartesianPartition;
+using iguanax::DofMap;
+using iguanax::FunctionPartition;
+using iguanax::GaussLegendre;
+using iguanax::global_index;
+using iguanax::KnotVector;
+using iguanax::Matrix;
+using iguanax::Quadrature;
+using iguanax::SeparableBilinearForm;
+using iguanax::TensorBSpline;
+
+namespace
+{
+
+/// @brief Round-off allowed in an entry, relative to the largest one
+constexpr double tolerance = 1e-13;
+
+/// @brief Number of points of the rule of every direction
+constexpr int num_points = 4;
+
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    return size;
+}
+
+/// @brief Stops every rank when a PETSc call fails
+void check(PetscErrorCode code)
+{
+    PetscCallAbort(MPI_COMM_WORLD, code);
+}
+
+/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
+const std::vector<CartesianPartition<2>::MultiIndex> grids_2d{
+    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+/// @brief A grid of ranks on 5 x 3 x 2 elements for 1 to 4 ranks
+const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
+    {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+
+/// @brief Basis of a degree over given breakpoints, each interior one
+///        repeated a number of times
+BSpline basis_over(int degree,
+                   std::span<const double> breakpoints,
+                   int multiplicity)
+{
+    std::vector<double> knots(degree + 1, breakpoints.front());
+
+    for (std::size_t b = 1; b + 1 < breakpoints.size(); ++b) {
+        knots.insert(knots.end(), multiplicity, breakpoints[b]);
+    }
+
+    knots.insert(knots.end(), degree + 1, breakpoints.back());
+
+    return BSpline(KnotVector(degree, knots));
+}
+
+/// @brief Breakpoints of each direction: 8, 3 and 2 elements of unequal
+///        lengths, or 5, 3 and 2 when the first direction is shortened
+std::array<std::vector<double>, 3> breakpoints(bool shortened)
+{
+    return {shortened ? std::vector<double>{0.0, 1.0, 1.5, 3.0, 4.0, 5.0}
+                      : std::vector<double>{0.0, 0.5, 1.5, 2.0, 3.0, 3.25, 4.0,
+                                            6.0, 7.0},
+            std::vector<double>{-1.0, 0.0, 0.25, 2.0},
+            std::vector<double>{0.0, 0.5, 1.5}};
+}
+
+/// @brief Test bases of degrees 2, 1 and 1, the first with double knots
+std::array<BSpline, 3> test_bases(bool shortened)
+{
+    const std::array<std::vector<double>, 3> points = breakpoints(shortened);
+
+    return {basis_over(2, points[0], 2), basis_over(1, points[1], 1),
+            basis_over(1, points[2], 1)};
+}
+
+/// @brief Trial bases on the same elements, of degrees 3, 2 and 1 and other
+///        continuity
+std::array<BSpline, 3> trial_bases(bool shortened)
+{
+    const std::array<std::vector<double>, 3> points = breakpoints(shortened);
+
+    return {basis_over(3, points[0], 1), basis_over(2, points[1], 2),
+            basis_over(1, points[2], 1)};
+}
+
+/// @brief Mass form: one term of orders zero
+template<int d> std::vector<BilinearTerm<d>> mass_terms()
+{
+    return {BilinearTerm<d>{{}, {}, 1.0}};
+}
+
+/// @brief A form that is not symmetric: a diffusion of coefficient 0.5, a
+///        reaction and an advection along direction 0
+template<int d> std::vector<BilinearTerm<d>> general_terms()
+{
+    std::vector<BilinearTerm<d>> terms;
+
+    for (int k = 0; k < d; ++k) {
+        BilinearTerm<d> diffusion{{}, {}, 0.5};
+        diffusion.test_orders[k] = 1;
+        diffusion.trial_orders[k] = 1;
+        terms.push_back(diffusion);
+    }
+
+    terms.push_back({{}, {}, 2.0});
+
+    BilinearTerm<d> advection{{}, {}, -3.0};
+    advection.trial_orders[0] = 1;
+    terms.push_back(advection);
+
+    return terms;
+}
+
+/// @brief Largest of a value over the ranks
+double largest_on_any_rank(double value)
+{
+    MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    return value;
+}
+
+/// @brief Global matrix of a term in one direction: the integrals of every
+///        test function by every trial function, each element added to the
+///        rows and columns of the functions active on it
+Eigen::MatrixXd univariate_matrix(const BSpline& test,
+                                  const BSpline& trial,
+                                  int test_order,
+                                  int trial_order)
+{
+    const KnotVector& test_knots = test.knot_vector();
+    const KnotVector& trial_knots = trial.knot_vector();
+    const int num_elements = test_knots.num_elements();
+
+    const SeparableBilinearForm<1> form(
+        TensorBSpline<1>({test}), TensorBSpline<1>({trial}), {0},
+        {num_elements}, Quadrature<1>({GaussLegendre(num_points)}),
+        {{{test_order}, {trial_order}, 1.0}});
+
+    Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(test_knots.num_functions(),
+                                                   trial_knots.num_functions());
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd of_element;
+
+    for (int e = 0; e < num_elements; ++e) {
+        form.matrix_on({e}, workspace, of_element);
+
+        matrix.block(test_knots.first_active(e), trial_knots.first_active(e),
+                     of_element.rows(), of_element.cols()) += of_element;
+    }
+
+    return matrix;
+}
+
+/// @brief First function of each range of functions of each direction,
+///        followed by the number of functions of the direction: the cuts
+///        that number the functions of a space, which start a range at the
+///        first function active on the first element of a range of elements
+template<int d>
+std::array<std::vector<int>, d> function_cuts(
+    const std::array<KnotVector, d>& knots,
+    const CartesianPartition<d>& elements)
+{
+    std::array<std::vector<int>, d> cuts;
+
+    // Rank of the second range of direction k: the ranks are numbered with
+    // direction 0 fastest
+    int stride = 1;
+
+    for (int k = 0; k < d; ++k) {
+        for (int range = 0; range < elements.num_ranks(k); ++range) {
+            const int first_element = elements.box_of(range * stride).begin[k];
+
+            cuts[k].push_back(knots[k].first_active(first_element));
+        }
+
+        cuts[k].push_back(knots[k].num_functions());
+        stride *= elements.num_ranks(k);
+    }
+
+    return cuts;
+}
+
+/// @brief Index in each direction of every function of a space, by its
+///        global index
+template<int d>
+std::vector<std::array<int, d>> functions_by_global_index(
+    const std::array<KnotVector, d>& knots,
+    const CartesianPartition<d>& elements)
+{
+    const std::array<std::vector<int>, d> cuts =
+        function_cuts<d>(knots, elements);
+    std::size_t num_functions = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_functions *= knots[k].num_functions();
+    }
+
+    std::vector<std::array<int, d>> functions(num_functions);
+
+    // Loop over the functions n in their natural order, direction 0 fastest
+    for (std::size_t n = 0; n < num_functions; ++n) {
+        std::array<int, d> function;
+        std::size_t rest = n;
+
+        for (int k = 0; k < d; ++k) {
+            function[k] = static_cast<int>(rest % knots[k].num_functions());
+            rest /= knots[k].num_functions();
+        }
+
+        functions[global_index<d>(cuts, function)] = function;
+    }
+
+    return functions;
+}
+
+/// @brief A form assembled on the elements of every rank: the partitions of
+///        its two spaces, their maps, the form on the box of the rank and
+///        the matrix
+template<int d> struct Assembly
+{
+    Assembly(const std::array<BSpline, d>& test,
+             const std::array<BSpline, d>& trial,
+             const std::array<KnotVector, d>& test_knots,
+             const std::array<KnotVector, d>& trial_knots,
+             const std::array<GaussLegendre, d>& rules,
+             const CartesianPartition<d>& elements)
+        : test_space(test),
+          trial_space(trial),
+          quadrature(rules),
+          test_dofs(test_knots, elements),
+          trial_dofs(trial_knots, elements),
+          matrix(FunctionPartition<d>(test_knots, elements),
+                 FunctionPartition<d>(trial_knots, elements))
+    {
+    }
+
+    /// @brief Adds a form to the matrix, on the elements of the rank
+    void add(const CartesianPartition<d>& elements,
+             std::vector<BilinearTerm<d>> terms)
+    {
+        const auto [begin, end] = elements.owned_box();
+        const SeparableBilinearForm<d> form(test_space, trial_space, begin, end,
+                                            quadrature, std::move(terms));
+
+        assemble(form, elements, test_dofs, trial_dofs, matrix);
+    }
+
+    /// @brief Space of the test functions, the rows
+    TensorBSpline<d> test_space;
+
+    /// @brief Space of the trial functions, the columns
+    TensorBSpline<d> trial_space;
+
+    /// @brief Rule of the elements
+    Quadrature<d> quadrature;
+
+    /// @brief Unknowns of the test space on the elements of the rank
+    DofMap<d> test_dofs;
+
+    /// @brief Unknowns of the trial space on the elements of the rank
+    DofMap<d> trial_dofs;
+
+    /// @brief Matrix of the two spaces
+    Matrix matrix;
+};
+
+/// @brief Largest difference, over the rows of every rank, between an
+///        assembled form and the sum over its terms of the products of
+///        their global univariate matrices, relative to the largest entry
+///        when it exceeds one
+template<int d>
+double assembly_error(const std::array<BSpline, d>& test,
+                      const std::array<BSpline, d>& trial,
+                      const std::array<KnotVector, d>& test_knots,
+                      const std::array<KnotVector, d>& trial_knots,
+                      const std::array<GaussLegendre, d>& rules,
+                      const CartesianPartition<d>& elements,
+                      const std::vector<BilinearTerm<d>>& terms)
+{
+    Assembly<d> assembly(test, trial, test_knots, trial_knots, rules, elements);
+
+    assembly.add(elements, terms);
+    assembly.matrix.finalize();
+
+    // Global matrix of each term in each direction
+    std::vector<std::array<Eigen::MatrixXd, d>> factors(terms.size());
+
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        for (int k = 0; k < d; ++k) {
+            factors[t][k] =
+                univariate_matrix(test[k], trial[k], terms[t].test_orders[k],
+                                  terms[t].trial_orders[k]);
+        }
+    }
+
+    // Functions of the rows that the rank owns, in global order: in each
+    // direction, from the first one active on its first element to the
+    // first one of the next range of elements. And every function of the
+    // columns
+    const auto [begin, end] = elements.owned_box();
+    std::array<int, d> first_owned;
+    std::array<int, d> num_owned;
+
+    for (int k = 0; k < d; ++k) {
+        const bool last_range = end[k] == test_knots[k].num_elements();
+        const int owned_end = last_range ? test_knots[k].num_functions()
+                                         : test_knots[k].first_active(end[k]);
+
+        first_owned[k] = test_knots[k].first_active(begin[k]);
+        num_owned[k] = owned_end - first_owned[k];
+    }
+
+    const std::vector<std::array<int, d>> columns =
+        functions_by_global_index<d>(trial_knots, elements);
+
+    const Mat mat = assembly.matrix.mat();
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(mat, &first_row, &last_row));
+
+    double error = 0.0;
+    double scale = 1.0;
+
+    // Loop over the rows that the rank owns
+    for (PetscInt row = first_row; row < last_row; ++row) {
+        // Index in each direction of the function of the row, from its place
+        // in the box that the rank owns, with direction 0 fastest
+        std::array<int, d> i;
+        PetscInt rest = row - first_row;
+
+        for (int k = 0; k < d; ++k) {
+            i[k] = first_owned[k] + static_cast<int>(rest % num_owned[k]);
+            rest /= num_owned[k];
+        }
+
+        PetscInt num_columns = 0;
+        const PetscInt* column_indices = nullptr;
+        const PetscScalar* values = nullptr;
+        check(MatGetRow(mat, row, &num_columns, &column_indices, &values));
+
+        // Loop over the nonzeros c of the row
+        for (PetscInt c = 0; c < num_columns; ++c) {
+            const std::array<int, d>& j = columns[column_indices[c]];
+
+            // sum_{t} c_t prod_{k} G_k[i_k, j_k]
+            double expected = 0.0;
+
+            for (std::size_t t = 0; t < terms.size(); ++t) {
+                double product = terms[t].coefficient;
+
+                for (int k = 0; k < d; ++k) {
+                    product *= factors[t][k](i[k], j[k]);
+                }
+
+                expected += product;
+            }
+
+            error = std::max(error, std::abs(values[c] - expected));
+            scale = std::max(scale, std::abs(expected));
+        }
+
+        check(MatRestoreRow(mat, row, &num_columns, &column_indices, &values));
+    }
+
+    return largest_on_any_rank(error) / largest_on_any_rank(scale);
+}
+
+} // namespace
+
+TEST_CASE("An assembled form is the sum of the Kronecker products of its "
+          "global univariate matrices",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        // 8 elements, which 3 ranks do not split evenly
+        const std::array<BSpline, 3> test = test_bases(false);
+        const std::array<BSpline, 3> trial = trial_bases(false);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(assembly_error<1>(
+                    {test[0]}, {trial[0]}, {test[0].knot_vector()},
+                    {trial[0].knot_vector()}, {rule}, elements, mass_terms<1>())
+                <= tolerance);
+        REQUIRE(assembly_error<1>({test[0]}, {trial[0]},
+                                  {test[0].knot_vector()},
+                                  {trial[0].knot_vector()}, {rule}, elements,
+                                  general_terms<1>())
+                <= tolerance);
+    }
+
+    SECTION("In two directions")
+    {
+        // 5 x 3 elements
+        const std::array<BSpline, 3> test = test_bases(true);
+        const std::array<BSpline, 3> trial = trial_bases(true);
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d[size - 1]);
+
+        REQUIRE(
+            assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
+                              {test[0].knot_vector(), test[1].knot_vector()},
+                              {trial[0].knot_vector(), trial[1].knot_vector()},
+                              {rule, rule}, elements, mass_terms<2>())
+            <= tolerance);
+        REQUIRE(
+            assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
+                              {test[0].knot_vector(), test[1].knot_vector()},
+                              {trial[0].knot_vector(), trial[1].knot_vector()},
+                              {rule, rule}, elements, general_terms<2>())
+            <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        // 5 x 3 x 2 elements
+        const std::array<BSpline, 3> test = test_bases(true);
+        const std::array<BSpline, 3> trial = trial_bases(true);
+        const std::array<KnotVector, 3> test_knots{test[0].knot_vector(),
+                                                   test[1].knot_vector(),
+                                                   test[2].knot_vector()};
+        const std::array<KnotVector, 3> trial_knots{trial[0].knot_vector(),
+                                                    trial[1].knot_vector(),
+                                                    trial[2].knot_vector()};
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d[size - 1]);
+
+        REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
+                                  {rule, rule, rule}, elements, mass_terms<3>())
+                <= tolerance);
+        REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
+                                  {rule, rule, rule}, elements,
+                                  general_terms<3>())
+                <= tolerance);
+    }
+}
+
+TEST_CASE("The mass matrix adds up to the size of the domain, and the "
+          "Laplacian annihilates the constants",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // The same space for both functions, on 5 x 3 x 2 elements of the box
+    // [0, 5] x [-1, 2] x [0, 1.5]
+    const std::array<BSpline, 3> bases = test_bases(true);
+    const std::array<KnotVector, 3> knots{
+        bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d[size - 1]);
+
+    Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
+    Assembly<3> laplacian(bases, bases, knots, knots, {rule, rule, rule},
+                          elements);
+
+    mass.add(elements, mass_terms<3>());
+    laplacian.add(elements, {{{1, 0, 0}, {1, 0, 0}, 1.0},
+                             {{0, 1, 0}, {0, 1, 0}, 1.0},
+                             {{0, 0, 1}, {0, 0, 1}, 1.0}});
+
+    mass.matrix.finalize();
+    laplacian.matrix.finalize();
+
+    Vec ones = nullptr;
+    Vec product = nullptr;
+    check(MatCreateVecs(mass.matrix.mat(), &ones, &product));
+    check(VecSet(ones, 1.0));
+
+    // The functions add up to one, so the entries of the mass matrix add up
+    // to the integral of one
+    PetscScalar sum = 0.0;
+    check(MatMult(mass.matrix.mat(), ones, product));
+    check(VecSum(product, &sum));
+
+    // A constant has no gradient
+    PetscReal residual = 0.0;
+    PetscReal norm = 0.0;
+    check(MatMult(laplacian.matrix.mat(), ones, product));
+    check(VecNorm(product, NORM_INFINITY, &residual));
+    check(MatNorm(laplacian.matrix.mat(), NORM_INFINITY, &norm));
+
+    // Both matrices are symmetric
+    PetscBool mass_is_symmetric = PETSC_FALSE;
+    PetscBool laplacian_is_symmetric = PETSC_FALSE;
+    check(MatIsSymmetric(mass.matrix.mat(), tolerance, &mass_is_symmetric));
+    check(MatIsSymmetric(laplacian.matrix.mat(), tolerance * norm,
+                         &laplacian_is_symmetric));
+
+    // Destroying PETSc objects is collective: every rank does it here, and
+    // the matrices destroy their own at the end of the test
+    check(VecDestroy(&ones));
+    check(VecDestroy(&product));
+
+    REQUIRE_THAT(sum, WithinRel(5.0 * 3.0 * 1.5, tolerance));
+    REQUIRE(residual <= tolerance * norm);
+    REQUIRE(mass_is_symmetric == PETSC_TRUE);
+    REQUIRE(laplacian_is_symmetric == PETSC_TRUE);
+}
+
+TEST_CASE("Assembling two forms gives the form of all their terms, and "
+          "assembling twice doubles",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Different spaces for the two functions, on 5 x 3 elements
+    const std::array<BSpline, 3> test = test_bases(true);
+    const std::array<BSpline, 3> trial = trial_bases(true);
+    const std::array<KnotVector, 2> test_knots{test[0].knot_vector(),
+                                               test[1].knot_vector()};
+    const std::array<KnotVector, 2> trial_knots{trial[0].knot_vector(),
+                                                trial[1].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d[size - 1]);
+
+    std::vector<BilinearTerm<2>> all_terms = mass_terms<2>();
+
+    for (const BilinearTerm<2>& term : general_terms<2>()) {
+        all_terms.push_back(term);
+    }
+
+    // The form of all the terms, as the reference
+    Assembly<2> whole({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
+                      trial_knots, {rule, rule}, elements);
+
+    whole.add(elements, all_terms);
+    whole.matrix.finalize();
+
+    // The two forms, one after the other, before the rows of other ranks
+    // are sent
+    Assembly<2> separate({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
+                         trial_knots, {rule, rule}, elements);
+
+    separate.add(elements, mass_terms<2>());
+    separate.add(elements, general_terms<2>());
+    separate.matrix.finalize();
+
+    // The whole form twice, and once more after the matrix was finalized
+    Assembly<2> twice({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
+                      trial_knots, {rule, rule}, elements);
+
+    twice.add(elements, all_terms);
+    twice.add(elements, all_terms);
+    twice.matrix.finalize();
+
+    Assembly<2> again({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
+                      trial_knots, {rule, rule}, elements);
+
+    again.add(elements, all_terms);
+    again.matrix.finalize();
+    again.add(elements, all_terms);
+    again.matrix.finalize();
+
+    // No nonzero was allocated beyond those of the pattern
+    MatInfo info;
+    check(MatGetInfo(again.matrix.mat(), MAT_GLOBAL_SUM, &info));
+
+    // Differences with the reference, which every rank computes alike
+    PetscReal norm = 0.0;
+    PetscReal separate_error = 0.0;
+    PetscReal twice_error = 0.0;
+    PetscReal again_error = 0.0;
+    check(MatNorm(whole.matrix.mat(), NORM_FROBENIUS, &norm));
+    check(MatAXPY(separate.matrix.mat(), -1.0, whole.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatAXPY(twice.matrix.mat(), -2.0, whole.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatAXPY(again.matrix.mat(), -2.0, whole.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(separate.matrix.mat(), NORM_FROBENIUS, &separate_error));
+    check(MatNorm(twice.matrix.mat(), NORM_FROBENIUS, &twice_error));
+    check(MatNorm(again.matrix.mat(), NORM_FROBENIUS, &again_error));
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(separate_error <= tolerance * norm);
+    REQUIRE(twice_error <= tolerance * norm);
+    REQUIRE(again_error <= tolerance * norm);
+    REQUIRE(info.nz_allocated == info.nz_used);
+    REQUIRE(info.mallocs == 0.0);
+}

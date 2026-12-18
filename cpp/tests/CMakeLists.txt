@@ -1,5 +1,6 @@
 add_executable(iguanax_tests
     main.cpp
+    assembly/test_assemble.cpp
     basis/test_bspline.cpp
     basis/test_bspline_table.cpp
     basis/test_tensor_bspline.cpp
