@@ -1,4 +1,5 @@
 add_library(iguanax
+    assembly/assemble.cpp
     basis/bspline.cpp
     basis/bspline_table.cpp
     basis/tensor_bspline.cpp
