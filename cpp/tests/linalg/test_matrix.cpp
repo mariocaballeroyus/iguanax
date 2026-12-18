@@ -12,12 +12,14 @@
 #include <iguanax/linalg/matrix.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/tensor/global_index.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <utility>
 #include <vector>
@@ -34,6 +36,7 @@ using iguanax::CartesianPartition;
 using iguanax::DofMap;
 using iguanax::FunctionPartition;
 using iguanax::GaussLegendre;
+using iguanax::global_index;
 using iguanax::KnotVector;
 using iguanax::Matrix;
 using iguanax::Quadrature;
@@ -58,19 +61,6 @@ int num_ranks()
 void check(PetscErrorCode code)
 {
     PetscCallAbort(MPI_COMM_WORLD, code);
-}
-
-/// @brief Indices as PETSc takes them, which may be narrower
-template<typename Index>
-std::vector<PetscInt> to_petsc(std::span<const Index> indices)
-{
-    std::vector<PetscInt> converted(indices.size());
-
-    for (std::size_t n = 0; n < indices.size(); ++n) {
-        check(PetscIntCast(indices[n], &converted[n]));
-    }
-
-    return converted;
 }
 
 /// @brief Knot vectors of one of three spaces on the same 5 x 3 elements of
@@ -148,18 +138,81 @@ bool on_every_rank(bool condition)
     return holds == 1;
 }
 
+/// @brief First function of each range of functions of each direction,
+///        followed by the number of functions of the direction: the cuts
+///        that number the functions of a space, which start a range at the
+///        first function active on the first element of a range of elements
+template<int d>
+std::array<std::vector<int>, d> function_cuts(
+    const std::array<KnotVector, d>& knots,
+    const CartesianPartition<d>& elements)
+{
+    std::array<std::vector<int>, d> cuts;
+
+    // Rank of the second range of direction k: the ranks are numbered with
+    // direction 0 fastest
+    int stride = 1;
+
+    for (int k = 0; k < d; ++k) {
+        for (int range = 0; range < elements.num_ranks(k); ++range) {
+            const int first_element = elements.box_of(range * stride).begin[k];
+
+            cuts[k].push_back(knots[k].first_active(first_element));
+        }
+
+        cuts[k].push_back(knots[k].num_functions());
+        stride *= elements.num_ranks(k);
+    }
+
+    return cuts;
+}
+
+/// @brief Index in each direction of every function of a space, by its
+///        global index
+template<int d>
+std::vector<std::array<int, d>> functions_by_global_index(
+    const std::array<KnotVector, d>& knots,
+    const CartesianPartition<d>& elements)
+{
+    const std::array<std::vector<int>, d> cuts =
+        function_cuts<d>(knots, elements);
+    std::size_t num_functions = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_functions *= knots[k].num_functions();
+    }
+
+    std::vector<std::array<int, d>> functions(num_functions);
+
+    // Loop over the functions n in their natural order, direction 0 fastest
+    for (std::size_t n = 0; n < num_functions; ++n) {
+        std::array<int, d> function;
+        std::size_t rest = n;
+
+        for (int k = 0; k < d; ++k) {
+            function[k] = static_cast<int>(rest % knots[k].num_functions());
+            rest /= knots[k].num_functions();
+        }
+
+        functions[global_index<d>(cuts, function)] = function;
+    }
+
+    return functions;
+}
+
 /// @brief Whether the matrix of two spaces on the same elements has a nonzero
 ///        in every pair of functions that share an element, and in no other:
-///        one is added in every pair that an element couples, through the
-///        lists of the degree-of-freedom maps. A pair without a nonzero
-///        aborts, and a nonzero without a pair stays at zero
+///        every rank adds one in every pair that each of its elements
+///        couples, through the lists of the degree-of-freedom maps, so that
+///        every nonzero must count the elements that its two functions
+///        share, at least one. A pair without a nonzero aborts
 template<int d>
 bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
                       const std::array<KnotVector, d>& column_knots,
                       const CartesianPartition<d>& elements)
 {
-    const Matrix matrix(FunctionPartition<d>(row_knots, elements),
-                        FunctionPartition<d>(column_knots, elements));
+    Matrix matrix(FunctionPartition<d>(row_knots, elements),
+                  FunctionPartition<d>(column_knots, elements));
     const DofMap<d> row_map(row_knots, elements);
     const DofMap<d> column_map(column_knots, elements);
 
@@ -169,22 +222,25 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
 
     bool exact = info.nz_allocated == info.nz_used;
 
-    std::vector<PetscScalar> ones;
-
     // Loop over the elements e of the rank
     for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
-        const std::vector<PetscInt> rows = to_petsc(row_map.dofs_on(e));
-        const std::vector<PetscInt> columns = to_petsc(column_map.dofs_on(e));
+        const std::span<const std::int32_t> rows = row_map.dofs_on(e);
+        const std::span<const std::int32_t> columns = column_map.dofs_on(e);
 
-        ones.assign(rows.size() * columns.size(), 1.0);
-
-        check(MatSetValuesLocal(matrix.mat(), std::ssize(rows), rows.data(),
-                                std::ssize(columns), columns.data(),
-                                ones.data(), ADD_VALUES));
+        matrix.add(
+            rows, columns,
+            Eigen::MatrixXd::Ones(std::ssize(rows), std::ssize(columns)));
     }
 
-    check(MatAssemblyBegin(matrix.mat(), MAT_FINAL_ASSEMBLY));
-    check(MatAssemblyEnd(matrix.mat(), MAT_FINAL_ASSEMBLY));
+    // The ones added to the rows of other ranks reach them here
+    matrix.finalize();
+
+    // Functions of the rows that the rank owns, in global order, and every
+    // function of the columns
+    const typename CartesianPartition<d>::Box owned_rows =
+        owned_functions<d>(row_knots, elements);
+    const std::vector<std::array<int, d>> column_functions =
+        functions_by_global_index<d>(column_knots, elements);
 
     PetscInt first_row = 0;
     PetscInt last_row = 0;
@@ -192,16 +248,46 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
 
     // Loop over the rows that the rank owns
     for (PetscInt row = first_row; row < last_row; ++row) {
+        // Index in each direction of the function of the row, from its place
+        // in the box that the rank owns, with direction 0 fastest
+        std::array<int, d> i;
+        PetscInt rest = row - first_row;
+
+        for (int k = 0; k < d; ++k) {
+            const int width = owned_rows.end[k] - owned_rows.begin[k];
+
+            i[k] = owned_rows.begin[k] + static_cast<int>(rest % width);
+            rest /= width;
+        }
+
         PetscInt num_columns = 0;
+        const PetscInt* columns = nullptr;
         const PetscScalar* values = nullptr;
-        check(MatGetRow(matrix.mat(), row, &num_columns, nullptr, &values));
+        check(MatGetRow(matrix.mat(), row, &num_columns, &columns, &values));
 
         // Loop over the nonzeros c of the row
         for (PetscInt c = 0; c < num_columns; ++c) {
-            exact = exact && values[c] >= 1.0;
+            const std::array<int, d>& j = column_functions[columns[c]];
+
+            // Elements that the two functions share: in each direction,
+            // from the later of their first elements to the earlier of
+            // their last ones
+            int shared = 1;
+
+            for (int k = 0; k < d; ++k) {
+                const int first = std::max(row_knots[k].first_element(i[k]),
+                                           column_knots[k].first_element(j[k]));
+                const int last = std::min(row_knots[k].last_element(i[k]),
+                                          column_knots[k].last_element(j[k]));
+
+                shared *= std::max(0, last - first + 1);
+            }
+
+            exact = exact && shared >= 1 && values[c] == shared;
         }
 
-        check(MatRestoreRow(matrix.mat(), row, &num_columns, nullptr, &values));
+        check(
+            MatRestoreRow(matrix.mat(), row, &num_columns, &columns, &values));
     }
 
     return on_every_rank(exact);
@@ -318,7 +404,7 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 
     // The matrix takes values only in the nonzeros of its pattern: any
     // other would abort
-    const Matrix matrix(
+    Matrix matrix(
         FunctionPartition<2>({row_knots_0, row_knots_1}, elements),
         FunctionPartition<2>({column_knots_0, column_knots_1}, elements));
     const Mat mat = matrix.mat();
@@ -359,10 +445,10 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
             column_basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors,
                                      column_values);
 
-            // Block of the element, column by column: PETSc reads it row
-            // by row, so this is its transpose
-            scaled.noalias() = column_values * weights.asDiagonal();
-            block.noalias() = scaled * row_values.transpose();
+            // Block of the element, with a row per function of the rows
+            // and a column per function of the columns
+            scaled.noalias() = row_values * weights.asDiagonal();
+            block.noalias() = scaled * column_values.transpose();
 
             // The elements of the rank are numbered in this order
             const std::span<const std::int32_t> row_dofs =
@@ -371,15 +457,12 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
                 column_map.dofs_on(element);
             ++element;
 
-            check(MatSetValuesLocal(
-                mat, std::ssize(row_dofs), to_petsc(row_dofs).data(),
-                std::ssize(column_dofs), to_petsc(column_dofs).data(),
-                block.data(), ADD_VALUES));
+            matrix.add(row_dofs, column_dofs, block);
         }
     }
 
-    check(MatAssemblyBegin(mat, MAT_FINAL_ASSEMBLY));
-    check(MatAssemblyEnd(mat, MAT_FINAL_ASSEMBLY));
+    // The values added to the rows of other ranks reach them here
+    matrix.finalize();
 
     // The matrix times a vector of ones integrates every row function,
     // since the column functions add up to one, and its transpose every
