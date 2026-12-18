@@ -1,0 +1,724 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <iguanax/basis/bspline.hpp>
+#include <iguanax/basis/bspline_table.hpp>
+#include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/forms/separable_bilinear_form.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/quadrature/gauss_legendre.hpp>
+#include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/tensor/kronecker_product.hpp>
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include <Eigen/Core>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <mpi.h>
+
+using Catch::Matchers::WithinRel;
+using iguanax::BilinearTerm;
+using iguanax::BSpline;
+using iguanax::BSplineTable;
+using iguanax::CartesianPartition;
+using iguanax::GaussLegendre;
+using iguanax::KnotVector;
+using iguanax::kronecker_product;
+using iguanax::Quadrature;
+using iguanax::SeparableBilinearForm;
+using iguanax::TensorBSpline;
+
+namespace
+{
+
+/// @brief Round-off allowed in an entry, relative to the largest one
+constexpr double tolerance = 1e-13;
+
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    return size;
+}
+
+/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
+const std::vector<CartesianPartition<2>::MultiIndex> grids{
+    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+
+/// @brief Binomial coefficient C(n,k)
+double binomial(int n, int k)
+{
+    double coefficient = 1.0;
+
+    for (int j = 1; j <= k; ++j) {
+        coefficient *= static_cast<double>(n - k + j) / j;
+    }
+
+    return coefficient;
+}
+
+/// @brief Basis of a degree over given breakpoints, each interior one
+///        repeated a number of times
+BSpline basis_over(int degree,
+                   std::span<const double> breakpoints,
+                   int multiplicity)
+{
+    std::vector<double> knots(degree + 1, breakpoints.front());
+
+    for (std::size_t b = 1; b + 1 < breakpoints.size(); ++b) {
+        knots.insert(knots.end(), multiplicity, breakpoints[b]);
+    }
+
+    knots.insert(knots.end(), degree + 1, breakpoints.back());
+
+    return BSpline(KnotVector(degree, knots));
+}
+
+/// @brief Pairs of a test and a trial basis with the same elements, of
+///        unequal lengths, and different degrees and continuity
+std::vector<std::array<BSpline, 2>> univariate_pairs()
+{
+    const std::vector<double> breakpoints{0.0, 0.2, 0.7, 1.0, 2.5};
+
+    return {
+        // Quadratic by cubic with double interior knots
+        {basis_over(2, breakpoints, 1), basis_over(3, breakpoints, 2)},
+        // Quartic with triple interior knots by linear
+        {basis_over(4, breakpoints, 3), basis_over(1, breakpoints, 1)},
+        // Cubic by itself
+        {basis_over(3, breakpoints, 1), basis_over(3, breakpoints, 1)},
+    };
+}
+
+/// @brief Number of points that integrates exactly the products of the
+///        functions of two bases
+int num_exact_points(const BSpline& test, const BSpline& trial)
+{
+    return std::max(test.knot_vector().degree(), trial.knot_vector().degree())
+           + 1;
+}
+
+/// @brief Form in one direction on a range of elements
+SeparableBilinearForm<1> univariate_form(const BSpline& test,
+                                         const BSpline& trial,
+                                         int begin,
+                                         int end,
+                                         int num_points,
+                                         std::vector<BilinearTerm<1>> terms)
+{
+    return {TensorBSpline<1>({test}),
+            TensorBSpline<1>({trial}),
+            {begin},
+            {end},
+            Quadrature<1>({GaussLegendre(num_points)}),
+            std::move(terms)};
+}
+
+/// @brief Integrals over an element of the derivatives of one order of the
+///        functions of a basis by those of another order of another: the
+///        matrix of the form of that single term in one direction
+Eigen::MatrixXd integrals_on(const BSpline& test,
+                             const BSpline& trial,
+                             int element,
+                             int num_points,
+                             int alpha,
+                             int beta)
+{
+    const SeparableBilinearForm<1> form =
+        univariate_form(test, trial, 0, test.knot_vector().num_elements(),
+                        num_points, {{{alpha}, {beta}, 1.0}});
+
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd matrix;
+    form.matrix_on({element}, workspace, matrix);
+
+    return matrix;
+}
+
+/// @brief Test bases of three directions, of degrees 2, 3 and 1, with
+///        elements of unequal lengths
+std::array<BSpline, 3> test_bases()
+{
+    return {basis_over(2, std::vector<double>{0.0, 0.5, 1.5, 2.0}, 1),
+            basis_over(3, std::vector<double>{1.0, 1.25, 2.0}, 2),
+            basis_over(1, std::vector<double>{0.0, 0.4, 1.0, 3.0}, 1)};
+}
+
+/// @brief Trial bases with the elements of the test bases, of degrees 3, 2
+///        and 2 and other continuity
+std::array<BSpline, 3> trial_bases()
+{
+    return {basis_over(3, std::vector<double>{0.0, 0.5, 1.5, 2.0}, 2),
+            basis_over(2, std::vector<double>{1.0, 1.25, 2.0}, 1),
+            basis_over(2, std::vector<double>{0.0, 0.4, 1.0, 3.0}, 2)};
+}
+
+/// @brief Form in three directions on all the elements of its bases, with
+///        four points per direction, which integrate exactly the products
+///        of the tests
+SeparableBilinearForm<3> form_of(const std::array<BSpline, 3>& test,
+                                 const std::array<BSpline, 3>& trial,
+                                 std::vector<BilinearTerm<3>> terms)
+{
+    return {
+        TensorBSpline<3>(test),
+        TensorBSpline<3>(trial),
+        {0, 0, 0},
+        {test[0].knot_vector().num_elements(),
+         test[1].knot_vector().num_elements(),
+         test[2].knot_vector().num_elements()},
+        Quadrature<3>({GaussLegendre(4), GaussLegendre(4), GaussLegendre(4)}),
+        std::move(terms)};
+}
+
+/// @brief Table of a basis at the points of a rule on all its elements, with
+///        three orders
+BSplineTable values_of(const BSpline& basis, int num_points)
+{
+    return {basis, 0, basis.knot_vector().num_elements(),
+            GaussLegendre(num_points).points(), 3};
+}
+
+/// @brief Length of an element of a knot vector
+double length_of(const KnotVector& knot_vector, int element)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int s = knot_vector.element_span(element);
+
+    return knots[s + 1] - knots[s];
+}
+
+/// @brief Weights of the points of a rule on an element, as a column
+Eigen::MatrixXd weights_on(const KnotVector& knot_vector,
+                           int element,
+                           int num_points)
+{
+    const GaussLegendre rule(num_points);
+    Eigen::MatrixXd weights(rule.num_points(), 1);
+
+    for (int q = 0; q < rule.num_points(); ++q) {
+        weights(q, 0) = length_of(knot_vector, element) * rule.weights()[q];
+    }
+
+    return weights;
+}
+
+/// @brief Greville abscissae of the functions active on an element of a
+///        knot vector of degree p >= 1, measured from the first of them, as
+///        a column: with them as coefficients, the functions add up to the
+///        parameter less a constant
+Eigen::MatrixXd greville_on(const KnotVector& knot_vector, int element)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    const int first = knot_vector.first_active(element);
+
+    Eigen::MatrixXd abscissae = Eigen::MatrixXd::Zero(degree + 1, 1);
+
+    for (int r = 0; r <= degree; ++r) {
+        for (int j = 1; j <= degree; ++j) {
+            abscissae(r, 0) +=
+                (knots[first + r + j] - knots[first + j]) / degree;
+        }
+    }
+
+    return abscissae;
+}
+
+/// @brief Largest difference between two matrices, relative to the largest
+///        entry of the second when it exceeds one, and infinite when their
+///        sizes differ
+double difference(const Eigen::Ref<const Eigen::MatrixXd>& computed,
+                  const Eigen::Ref<const Eigen::MatrixXd>& expected)
+{
+    if (computed.rows() != expected.rows()
+        || computed.cols() != expected.cols()) {
+        return std::numeric_limits<double>::infinity();
+    }
+
+    const double scale = std::max(1.0, expected.cwiseAbs().maxCoeff());
+
+    return (computed - expected).cwiseAbs().maxCoeff() / scale;
+}
+
+} // namespace
+
+TEST_CASE("A form in one direction is exact for Bernstein bases",
+          "[separable_bilinear_form]")
+{
+    // One element, which starts at a with length h
+    const double a = 2.0;
+    const double h = 0.5;
+
+    for (int p = 0; p <= 4; ++p) {
+        std::vector<double> knots(p + 1, a);
+        knots.insert(knots.end(), p + 1, a + h);
+
+        const BSpline bernstein(KnotVector(p, knots));
+
+        // int B_r B_s du = h C(p,r) C(p,s) / ((2p + 1) C(2p,r+s))
+        Eigen::MatrixXd mass(p + 1, p + 1);
+
+        // Loop over the test functions r
+        for (int r = 0; r <= p; ++r) {
+            // Loop over the trial functions s
+            for (int s = 0; s <= p; ++s) {
+                mass(r, s) = h * binomial(p, r) * binomial(p, s)
+                             / ((2 * p + 1) * binomial(2 * p, r + s));
+            }
+        }
+
+        CAPTURE(p);
+        REQUIRE(
+            difference(integrals_on(bernstein, bernstein, 0, p + 1, 0, 0), mass)
+            <= tolerance);
+    }
+
+    // The linear element: N_0 = 1 - x and N_1 = x, with x = (u - a) / h
+    const BSpline linear(KnotVector(1, {a, a, a + h, a + h}));
+
+    Eigen::MatrixXd mass(2, 2);
+    mass << 2.0, 1.0, 1.0, 2.0;
+    mass *= h / 6.0;
+
+    // int N_r D M_s du, with D M_0 = -1 / h and D M_1 = 1 / h
+    Eigen::MatrixXd advection(2, 2);
+    advection << -0.5, 0.5, -0.5, 0.5;
+
+    Eigen::MatrixXd stiffness(2, 2);
+    stiffness << 1.0, -1.0, -1.0, 1.0;
+    stiffness /= h;
+
+    REQUIRE(difference(integrals_on(linear, linear, 0, 2, 0, 0), mass)
+            <= tolerance);
+    REQUIRE(difference(integrals_on(linear, linear, 0, 2, 0, 1), advection)
+            <= tolerance);
+    REQUIRE(difference(integrals_on(linear, linear, 0, 2, 1, 0),
+                       advection.transpose())
+            <= tolerance);
+    REQUIRE(difference(integrals_on(linear, linear, 0, 2, 1, 1), stiffness)
+            <= tolerance);
+}
+
+TEST_CASE("The form of the derivative of a product gives its jump between "
+          "the ends of the element",
+          "[separable_bilinear_form]")
+{
+    const std::array<double, 2> ends{0.0, 1.0};
+
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const int num_elements = test.knot_vector().num_elements();
+
+        // D(N M) = D N M + N D M, as two terms
+        const SeparableBilinearForm<1> form = univariate_form(
+            test, trial, 0, num_elements, num_exact_points(test, trial),
+            {{{1}, {0}, 1.0}, {{0}, {1}, 1.0}});
+
+        const BSplineTable test_ends(test, 0, num_elements, ends, 1);
+        const BSplineTable trial_ends(trial, 0, num_elements, ends, 1);
+
+        Eigen::MatrixXd workspace;
+        Eigen::MatrixXd integral;
+
+        for (int e = 0; e < num_elements; ++e) {
+            // Values at the start, in column 0, and at the end, in column 1
+            const auto test_values = test_ends.factor_on(e, 0);
+            const auto trial_values = trial_ends.factor_on(e, 0);
+
+            // int D(N_r M_s) du = N_r M_s at the end, less N_r M_s at the
+            // start
+            const Eigen::MatrixXd jump =
+                test_values.col(1) * trial_values.col(1).transpose()
+                - test_values.col(0) * trial_values.col(0).transpose();
+
+            form.matrix_on({e}, workspace, integral);
+
+            CAPTURE(test.knot_vector().degree(), e);
+            REQUIRE(difference(integral, jump) <= tolerance);
+        }
+    }
+}
+
+TEST_CASE("Exchanging the bases and the orders transposes the matrix",
+          "[separable_bilinear_form]")
+{
+    // Three orders, of which the last vanishes for a linear basis
+    const int num_orders = 3;
+
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const int num_elements = test.knot_vector().num_elements();
+        const int num_points = num_exact_points(test, trial);
+
+        for (int e = 0; e < num_elements; ++e) {
+            // Loop over the orders alpha of the test functions
+            for (int alpha = 0; alpha < num_orders; ++alpha) {
+                // Loop over the orders beta of the trial functions
+                for (int beta = 0; beta < num_orders; ++beta) {
+                    CAPTURE(test.knot_vector().degree(), e, alpha, beta);
+                    REQUIRE(difference(integrals_on(test, trial, e, num_points,
+                                                    alpha, beta),
+                                       integrals_on(trial, test, e, num_points,
+                                                    beta, alpha)
+                                           .transpose())
+                            <= tolerance);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("The matrix does not depend on the rule once it is exact",
+          "[separable_bilinear_form]")
+{
+    const int num_orders = 3;
+
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const int num_elements = test.knot_vector().num_elements();
+        const int num_points = num_exact_points(test, trial);
+
+        for (int e = 0; e < num_elements; ++e) {
+            // Loop over the orders alpha of the test functions
+            for (int alpha = 0; alpha < num_orders; ++alpha) {
+                // Loop over the orders beta of the trial functions
+                for (int beta = 0; beta < num_orders; ++beta) {
+                    CAPTURE(test.knot_vector().degree(), e, alpha, beta);
+                    REQUIRE(
+                        difference(integrals_on(test, trial, e, num_points,
+                                                alpha, beta),
+                                   integrals_on(test, trial, e, num_points + 2,
+                                                alpha, beta))
+                        <= tolerance);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("The form of a box of elements gives the matrices of the whole",
+          "[separable_bilinear_form]")
+{
+    // A stiffness and an advection, of other orders for the two functions
+    const std::vector<BilinearTerm<1>> terms{{{1}, {1}, 1.0}, {{0}, {1}, 2.0}};
+
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const int num_elements = test.knot_vector().num_elements();
+        const int num_points = num_exact_points(test, trial);
+
+        const SeparableBilinearForm<1> whole =
+            univariate_form(test, trial, 0, num_elements, num_points, terms);
+
+        Eigen::MatrixXd workspace;
+        Eigen::MatrixXd of_part;
+        Eigen::MatrixXd of_whole;
+
+        // Loop over the ranges of elements, the empty ones of a rank with no
+        // elements included
+        for (int begin = 0; begin <= num_elements; ++begin) {
+            for (int end = begin; end <= num_elements; ++end) {
+                const SeparableBilinearForm<1> part =
+                    univariate_form(test, trial, begin, end, num_points, terms);
+
+                for (int e = begin; e < end; ++e) {
+                    part.matrix_on({e}, workspace, of_part);
+                    whole.matrix_on({e}, workspace, of_whole);
+
+                    CAPTURE(begin, end, e);
+                    REQUIRE(of_part == of_whole);
+                }
+            }
+        }
+    }
+
+    // In three directions, a box that starts at another element in each
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+    const std::vector<BilinearTerm<3>> terms_3d{{{1, 0, 0}, {0, 1, 0}, 1.0},
+                                                {{0, 0, 1}, {0, 0, 0}, -1.0}};
+
+    const SeparableBilinearForm<3> whole = form_of(test, trial, terms_3d);
+    const SeparableBilinearForm<3> part(
+        TensorBSpline<3>(test), TensorBSpline<3>(trial), {2, 1, 0}, {3, 2, 2},
+        Quadrature<3>({GaussLegendre(4), GaussLegendre(4), GaussLegendre(4)}),
+        terms_3d);
+
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd of_part;
+    Eigen::MatrixXd of_whole;
+
+    // Loop over the elements e_2 of the box along direction 2
+    for (int e_2 = 0; e_2 < 2; ++e_2) {
+        part.matrix_on({2, 1, e_2}, workspace, of_part);
+        whole.matrix_on({2, 1, e_2}, workspace, of_whole);
+
+        CAPTURE(e_2);
+        REQUIRE(of_part == of_whole);
+    }
+}
+
+TEST_CASE("The matrix of a term equals its quadrature with the formed "
+          "functions",
+          "[separable_bilinear_form]")
+{
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+
+    // An element with a different index in each direction
+    const std::array<int, 3> e{2, 1, 0};
+
+    // A different rule in each direction. That of direction 1 is not exact:
+    // the matrix is the quadrature, whatever the rule
+    const std::array<int, 3> n{4, 2, 3};
+    const std::array<GaussLegendre, 3> rules{
+        GaussLegendre(n[0]), GaussLegendre(n[1]), GaussLegendre(n[2])};
+
+    // Derivatives of the functions of each direction at its points, and the
+    // weights of those points
+    const std::array<BSplineTable, 3> rows{values_of(test[0], n[0]),
+                                           values_of(test[1], n[1]),
+                                           values_of(test[2], n[2])};
+    const std::array<BSplineTable, 3> columns{values_of(trial[0], n[0]),
+                                              values_of(trial[1], n[1]),
+                                              values_of(trial[2], n[2])};
+    const std::array<Eigen::MatrixXd, 3> weights{
+        weights_on(test[0].knot_vector(), e[0], n[0]),
+        weights_on(test[1].knot_vector(), e[1], n[1]),
+        weights_on(test[2].knot_vector(), e[2], n[2])};
+
+    // Orders below the degrees, different for the two functions and for
+    // each direction
+    const std::vector<BilinearTerm<3>> terms{{{0, 0, 0}, {0, 0, 0}, 1.0},
+                                             {{1, 2, 0}, {2, 0, 1}, -2.5},
+                                             {{0, 1, 1}, {1, 1, 0}, 0.75}};
+
+    Eigen::MatrixXd test_values;
+    Eigen::MatrixXd trial_values;
+    Eigen::MatrixXd all_weights;
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd matrix;
+
+    // Loop over the terms t, each a form of its own, whose matrix is
+    //     A[r, s] = c sum_{q} v_q D^alpha N_r(u_q) D^beta M_s(u_q)
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        const std::array<int, 3>& alpha = terms[t].test_orders;
+        const std::array<int, 3>& beta = terms[t].trial_orders;
+        const double c = terms[t].coefficient;
+
+        CAPTURE(t);
+
+        // In one direction
+        const SeparableBilinearForm<1> form_1d = univariate_form(
+            test[0], trial[0], 0, 3, n[0], {{{alpha[0]}, {beta[0]}, c}});
+
+        form_1d.matrix_on({e[0]}, workspace, matrix);
+
+        const Eigen::MatrixXd expected_1d =
+            c * rows[0].factor_on(e[0], alpha[0])
+            * weights[0].col(0).asDiagonal()
+            * columns[0].factor_on(e[0], beta[0]).transpose();
+
+        REQUIRE(difference(matrix, expected_1d) <= tolerance);
+
+        // In two directions
+        const SeparableBilinearForm<2> form_2d(
+            TensorBSpline<2>({test[0], test[1]}),
+            TensorBSpline<2>({trial[0], trial[1]}), {0, 0}, {3, 2},
+            Quadrature<2>({rules[0], rules[1]}),
+            {{{alpha[0], alpha[1]}, {beta[0], beta[1]}, c}});
+
+        form_2d.matrix_on({e[0], e[1]}, workspace, matrix);
+
+        kronecker_product<2>({rows[0].factor_on(e[0], alpha[0]),
+                              rows[1].factor_on(e[1], alpha[1])},
+                             test_values);
+        kronecker_product<2>({columns[0].factor_on(e[0], beta[0]),
+                              columns[1].factor_on(e[1], beta[1])},
+                             trial_values);
+        kronecker_product<2>({weights[0], weights[1]}, all_weights);
+
+        const Eigen::MatrixXd expected_2d = c * test_values
+                                            * all_weights.col(0).asDiagonal()
+                                            * trial_values.transpose();
+
+        REQUIRE(difference(matrix, expected_2d) <= tolerance);
+
+        // In three directions
+        const SeparableBilinearForm<3> form_3d(
+            TensorBSpline<3>(test), TensorBSpline<3>(trial), {0, 0, 0},
+            {3, 2, 3}, Quadrature<3>(rules), {terms[t]});
+
+        form_3d.matrix_on(e, workspace, matrix);
+
+        kronecker_product<3>({rows[0].factor_on(e[0], alpha[0]),
+                              rows[1].factor_on(e[1], alpha[1]),
+                              rows[2].factor_on(e[2], alpha[2])},
+                             test_values);
+        kronecker_product<3>({columns[0].factor_on(e[0], beta[0]),
+                              columns[1].factor_on(e[1], beta[1]),
+                              columns[2].factor_on(e[2], beta[2])},
+                             trial_values);
+        kronecker_product<3>({weights[0], weights[1], weights[2]}, all_weights);
+
+        const Eigen::MatrixXd expected_3d = c * test_values
+                                            * all_weights.col(0).asDiagonal()
+                                            * trial_values.transpose();
+
+        REQUIRE(difference(matrix, expected_3d) <= tolerance);
+    }
+}
+
+TEST_CASE("The matrix of several terms is the sum of theirs",
+          "[separable_bilinear_form]")
+{
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+    const std::array<int, 3> e{2, 0, 1};
+
+    // A reaction first, so that the terms after it need higher orders: a
+    // diffusion of coefficient 0.5, an advection along direction 1 and a
+    // second derivative along direction 0
+    const std::vector<BilinearTerm<3>> terms{
+        {{0, 0, 0}, {0, 0, 0}, 2.0},  {{1, 0, 0}, {1, 0, 0}, 0.5},
+        {{0, 1, 0}, {0, 1, 0}, 0.5},  {{0, 0, 1}, {0, 0, 1}, 0.5},
+        {{0, 0, 0}, {0, 1, 0}, -3.0}, {{0, 0, 0}, {2, 0, 0}, 1.5}};
+
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd matrix;
+    Eigen::MatrixXd of_term;
+
+    form_of(test, trial, terms).matrix_on(e, workspace, matrix);
+
+    Eigen::MatrixXd expected =
+        Eigen::MatrixXd::Zero(matrix.rows(), matrix.cols());
+
+    // Loop over the terms t, each a form of its own
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        form_of(test, trial, {terms[t]}).matrix_on(e, workspace, of_term);
+        expected += of_term;
+    }
+
+    REQUIRE(matrix.rows() == 3 * 4 * 2);
+    REQUIRE(matrix.cols() == 4 * 3 * 3);
+    REQUIRE(difference(matrix, expected) <= tolerance);
+}
+
+TEST_CASE("The mass of an element adds up to its size, and its Laplacian "
+          "gives a coordinate the energy of that size",
+          "[separable_bilinear_form]")
+{
+    // The same basis for both functions
+    const std::array<BSpline, 3> bases = test_bases();
+    const std::array<int, 3> e{1, 0, 2};
+
+    double size = 1.0;
+
+    for (int k = 0; k < 3; ++k) {
+        size *= length_of(bases[k].knot_vector(), e[k]);
+    }
+
+    const SeparableBilinearForm<3> mass_form =
+        form_of(bases, bases, {{{0, 0, 0}, {0, 0, 0}, 1.0}});
+    const SeparableBilinearForm<3> laplacian_form =
+        form_of(bases, bases,
+                {{{1, 0, 0}, {1, 0, 0}, 1.0},
+                 {{0, 1, 0}, {0, 1, 0}, 1.0},
+                 {{0, 0, 1}, {0, 0, 1}, 1.0}});
+
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd mass;
+    Eigen::MatrixXd laplacian;
+
+    mass_form.matrix_on(e, workspace, mass);
+    laplacian_form.matrix_on(e, workspace, laplacian);
+
+    // The functions add up to one, so their mass to the size of the element
+    REQUIRE_THAT(mass.sum(), WithinRel(size, tolerance));
+
+    // A constant has no gradient
+    const Eigen::VectorXd ones = Eigen::VectorXd::Ones(laplacian.cols());
+    REQUIRE((laplacian * ones).cwiseAbs().maxCoeff()
+            <= tolerance * laplacian.cwiseAbs().maxCoeff());
+
+    // The coordinate u_k, less a constant, has the Greville abscissae of
+    // direction k as coefficients along it, and a unit gradient
+    const std::array<Eigen::MatrixXd, 3> greville{
+        greville_on(bases[0].knot_vector(), e[0]),
+        greville_on(bases[1].knot_vector(), e[1]),
+        greville_on(bases[2].knot_vector(), e[2])};
+    const std::array<Eigen::MatrixXd, 3> constant{
+        Eigen::MatrixXd::Ones(greville[0].rows(), 1),
+        Eigen::MatrixXd::Ones(greville[1].rows(), 1),
+        Eigen::MatrixXd::Ones(greville[2].rows(), 1)};
+
+    Eigen::MatrixXd coordinate;
+
+    kronecker_product<3>({greville[0], constant[1], constant[2]}, coordinate);
+    REQUIRE_THAT(coordinate.col(0).dot(laplacian * coordinate.col(0)),
+                 WithinRel(size, tolerance));
+
+    kronecker_product<3>({constant[0], greville[1], constant[2]}, coordinate);
+    REQUIRE_THAT(coordinate.col(0).dot(laplacian * coordinate.col(0)),
+                 WithinRel(size, tolerance));
+
+    kronecker_product<3>({constant[0], constant[1], greville[2]}, coordinate);
+    REQUIRE_THAT(coordinate.col(0).dot(laplacian * coordinate.col(0)),
+                 WithinRel(size, tolerance));
+}
+
+TEST_CASE("The masses of the elements of every rank add up to the size of "
+          "the domain",
+          "[separable_bilinear_form]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // 5 x 3 elements of unequal lengths on [0, 4] x [1, 3]
+    const std::vector<double> breakpoints_0{0.0, 0.5, 1.5, 2.0, 3.5, 4.0};
+    const std::vector<double> breakpoints_1{1.0, 1.25, 2.0, 3.0};
+    const TensorBSpline<2> test(
+        {basis_over(2, breakpoints_0, 1), basis_over(3, breakpoints_1, 2)});
+    const TensorBSpline<2> trial(
+        {basis_over(3, breakpoints_0, 2), basis_over(1, breakpoints_1, 1)});
+
+    // Each rank integrates on the elements of its box, and on no other
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+    const CartesianPartition<2>::Box box = elements.owned_box();
+    const SeparableBilinearForm<2> mass_form(
+        test, trial, box.begin, box.end,
+        Quadrature<2>({GaussLegendre(4), GaussLegendre(4)}),
+        {{{0, 0}, {0, 0}, 1.0}});
+
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd mass;
+    double owned_size = 0.0;
+
+    // Loop over the elements e_1 of the box along direction 1
+    for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
+        // Loop over the elements e_0 of the box along direction 0
+        for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
+            mass_form.matrix_on({e_0, e_1}, workspace, mass);
+            owned_size += mass.sum();
+        }
+    }
+
+    // Reduced across the ranks before asserting, so that all agree
+    double domain_size = 0.0;
+    MPI_Allreduce(&owned_size, &domain_size, 1, MPI_DOUBLE, MPI_SUM,
+                  MPI_COMM_WORLD);
+
+    REQUIRE_THAT(domain_size, WithinRel(4.0 * 2.0, tolerance));
+}

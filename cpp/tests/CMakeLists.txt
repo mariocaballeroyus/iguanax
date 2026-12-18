@@ -6,6 +6,7 @@ add_executable(iguanax_tests
     dofs/test_dof_map.cpp
     dofs/test_function_partition.cpp
     dofs/test_index_map.cpp
+    forms/test_separable_bilinear_form.cpp
     grid/test_cartesian_partition.cpp
     grid/test_knot_vector.cpp
     linalg/test_matrix.cpp
