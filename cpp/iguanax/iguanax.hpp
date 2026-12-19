@@ -6,6 +6,7 @@
 #ifndef IGUANAX_IGUANAX_HPP
 #define IGUANAX_IGUANAX_HPP
 
+#include "iguanax/assembly/assemble.hpp"
 #include "iguanax/basis/bspline.hpp"
 #include "iguanax/basis/bspline_table.hpp"
 #include "iguanax/basis/tensor_bspline.hpp"

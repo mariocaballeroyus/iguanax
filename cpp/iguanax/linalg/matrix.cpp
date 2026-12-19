@@ -5,11 +5,16 @@
 
 #include "iguanax/linalg/matrix.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <vector>
+
+#include <Eigen/Core>
 
 #include "iguanax/dofs/index_map.hpp"
 
@@ -139,6 +144,9 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
     PetscCallAbort(
         comm_, MatSetOption(mat_, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE));
 
+    // Blocks of values are read column by column, as Eigen stores them
+    PetscCallAbort(comm_, MatSetOption(mat_, MAT_ROW_ORIENTED, PETSC_FALSE));
+
     // The matrix keeps its own references to the mappings
     PetscCallAbort(comm_, ISLocalToGlobalMappingDestroy(&row_mapping));
     PetscCallAbort(comm_, ISLocalToGlobalMappingDestroy(&column_mapping));
@@ -147,6 +155,34 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
 Matrix::~Matrix()
 {
     PetscCallAbort(comm_, MatDestroy(&mat_));
+}
+
+void Matrix::add(std::span<const std::int32_t> rows,
+                 std::span<const std::int32_t> columns,
+                 const Eigen::MatrixXd& values)
+{
+    assert(values.rows() == std::ssize(rows));
+    assert(values.cols() == std::ssize(columns));
+
+    // Local indices as PETSc takes them, the rows and then the columns
+    indices_.resize(rows.size() + columns.size());
+    std::ranges::copy(rows, indices_.begin());
+    std::ranges::copy(columns, indices_.begin() + std::ssize(rows));
+
+    const PetscInt num_rows = static_cast<PetscInt>(rows.size());
+    const PetscInt num_columns = static_cast<PetscInt>(columns.size());
+
+    // PETSc adds to the rows that the rank owns and keeps the others
+    PetscCallAbort(comm_,
+                   MatSetValuesLocal(mat_, num_rows, indices_.data(),
+                                     num_columns, indices_.data() + num_rows,
+                                     values.data(), ADD_VALUES));
+}
+
+void Matrix::finalize()
+{
+    PetscCallAbort(comm_, MatAssemblyBegin(mat_, MAT_FINAL_ASSEMBLY));
+    PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 }
 
 template Matrix::Matrix(const FunctionPartition<1>&,

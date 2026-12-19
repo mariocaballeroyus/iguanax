@@ -1,0 +1,48 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef IGUANAX_ASSEMBLY_ASSEMBLE_HPP
+#define IGUANAX_ASSEMBLY_ASSEMBLE_HPP
+
+#include "iguanax/dofs/dof_map.hpp"
+#include "iguanax/forms/separable_bilinear_form.hpp"
+#include "iguanax/grid/cartesian_partition.hpp"
+#include "iguanax/linalg/matrix.hpp"
+
+namespace iguanax
+{
+
+/**
+ * @brief Adds to a matrix the element matrices of a form, on the elements
+ *        of the calling rank
+ *
+ * Every rank adds the matrix of each element it owns to the rows and the
+ * columns of the unknowns of that element. It does not communicate: the
+ * rows of the unknowns that other ranks own are kept by the matrix, and
+ * Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ * @param elements Partition of the elements among the ranks
+ * @param test_dofs Unknowns of the test space on the elements of the rank
+ * @param trial_dofs Unknowns of the trial space on the elements of the rank
+ * @param matrix Matrix of the two spaces, with the test functions as rows
+ *
+ * @pre The maps and the matrix were built on @p elements, from the knot
+ *      vectors of the two spaces of @p form
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SeparableBilinearForm<d>& form,
+              const CartesianPartition<d>& elements,
+              const DofMap<d>& test_dofs,
+              const DofMap<d>& trial_dofs,
+              Matrix& matrix);
+
+} // namespace iguanax
+
+#endif // IGUANAX_ASSEMBLY_ASSEMBLE_HPP
