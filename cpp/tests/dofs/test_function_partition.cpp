@@ -350,6 +350,26 @@ TEST_CASE("Each function belongs to the rank of the last element of its "
 
     REQUIRE(on_every_rank(consistent));
 
+    // The functions that the rank owns are a box, numbered in order from
+    // the first index of its block
+    const auto [owned_begin, owned_end] =
+        FunctionPartition<2>(knots, elements).owned_box();
+
+    bool owned =
+        map.num_owned()
+        == (owned_end[0] - owned_begin[0]) * (owned_end[1] - owned_begin[1]);
+    std::int64_t n = range[0];
+
+    // Loop over the functions of the box, with direction 0 fastest
+    for (int i_1 = owned_begin[1]; i_1 < owned_end[1]; ++i_1) {
+        for (int i_0 = owned_begin[0]; i_0 < owned_end[0]; ++i_0) {
+            owned = owned && expected[i_0 + n_0 * i_1] == n;
+            ++n;
+        }
+    }
+
+    REQUIRE(on_every_rank(owned));
+
     // A PETSc vector with these local sizes has these ownership ranges
     PetscInt num_owned = 0;
     PetscInt num_global = 0;
@@ -450,6 +470,29 @@ TEST_CASE("In three directions, the functions are numbered by the same rule",
     }
 
     REQUIRE(on_every_rank(numbered));
+
+    // The functions that the rank owns are a box, numbered in order from
+    // the first index of its block
+    const auto [owned_begin, owned_end] =
+        FunctionPartition<3>(knots, elements).owned_box();
+
+    bool owned = map.num_owned()
+                 == (owned_end[0] - owned_begin[0])
+                        * (owned_end[1] - owned_begin[1])
+                        * (owned_end[2] - owned_begin[2]);
+    std::int64_t n = range[0];
+
+    // Loop over the functions of the box, with direction 0 fastest
+    for (int i_2 = owned_begin[2]; i_2 < owned_end[2]; ++i_2) {
+        for (int i_1 = owned_begin[1]; i_1 < owned_end[1]; ++i_1) {
+            for (int i_0 = owned_begin[0]; i_0 < owned_end[0]; ++i_0) {
+                owned = owned && expected[i_0 + n_0 * (i_1 + n_1 * i_2)] == n;
+                ++n;
+            }
+        }
+    }
+
+    REQUIRE(on_every_rank(owned));
 }
 
 TEST_CASE("The ghost functions of a rank receive the values of their owners",
