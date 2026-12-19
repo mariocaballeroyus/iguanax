@@ -63,27 +63,46 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
         const BSpline& test_k = test.bspline(k);
         const BSpline& trial_k = trial.bspline(k);
         const KnotVector& knot_vector = test_k.knot_vector();
+        const KnotVector& trial_knot_vector = trial_k.knot_vector();
         const std::span<const double> knots = knot_vector.knots();
         const GaussLegendre& rule = quadrature.rule(k);
         const std::span<const double> weights = rule.weights();
 
-        assert(trial_k.knot_vector().num_elements()
-               == knot_vector.num_elements());
+        assert(trial_knot_vector.num_elements() == knot_vector.num_elements());
         assert(0 <= begin[k] && begin[k] <= end[k]
                && end[k] <= knot_vector.num_elements());
 
         num_test_[k] = knot_vector.num_active();
-        num_trial_[k] = trial_k.knot_vector().num_active();
+        num_trial_[k] = trial_knot_vector.num_active();
+
+        // Test functions active on the box, from the first one active on
+        // its first element to the last one active on its last element, and
+        // the elements of their supports, which are the ones integrated. An
+        // empty box has no functions
+        int first_function = 0;
+        int end_function = 0;
+        int first_element = begin[k];
+        int end_element = end[k];
+
+        if (begin[k] < end[k]) {
+            first_function = knot_vector.first_active(begin[k]);
+            end_function = knot_vector.element_span(end[k] - 1) + 1;
+            first_element = knot_vector.first_element(first_function);
+            end_element = knot_vector.last_element(end_function - 1) + 1;
+        }
+
+        begin_[k] = first_element;
+        first_function_[k] = first_function;
 
         // Derivatives of both bases at the points of the rule on each
         // element
-        const BSplineTable test_table(test_k, begin[k], end[k], rule.points(),
-                                      num_orders_);
-        const BSplineTable trial_table(trial_k, begin[k], end[k], rule.points(),
-                                       num_orders_);
+        const BSplineTable test_table(test_k, first_element, end_element,
+                                      rule.points(), num_orders_);
+        const BSplineTable trial_table(trial_k, first_element, end_element,
+                                       rule.points(), num_orders_);
 
         const std::size_t num_elements =
-            static_cast<std::size_t>(end[k] - begin[k]);
+            static_cast<std::size_t>(end_element - first_element);
         const std::size_t matrix_size =
             static_cast<std::size_t>(num_test_[k] * num_trial_[k]);
 
@@ -94,8 +113,8 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
 
         double* matrix = integrals_[k].data();
 
-        // Loop over the elements e of the direction
-        for (int e = begin[k]; e < end[k]; ++e) {
+        // Loop over the elements e integrated
+        for (int e = first_element; e < end_element; ++e) {
             // The element has the length h = t_{s+1} - t_s
             const int span = knot_vector.element_span(e);
             const double h = knots[span + 1] - knots[span];
@@ -122,6 +141,70 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
                 }
             }
         }
+
+        // Stencil of each test function active on the box: the trial
+        // functions from the first one active on the first element of its
+        // support to the last one active on its last element
+        const std::size_t num_functions =
+            static_cast<std::size_t>(end_function - first_function);
+
+        stencil_width_[k].resize(num_functions);
+        max_width_[k] = 0;
+
+        for (int i = first_function; i < end_function; ++i) {
+            const int first =
+                trial_knot_vector.first_active(knot_vector.first_element(i));
+            const int last =
+                trial_knot_vector.element_span(knot_vector.last_element(i));
+
+            stencil_width_[k][i - first_function] = last - first + 1;
+            max_width_[k] = std::max(max_width_[k], last - first + 1);
+        }
+
+        const std::size_t max_width = static_cast<std::size_t>(max_width_[k]);
+
+        row_integrals_[k].assign(num_functions * num_pairs * max_width, 0.0);
+
+        double* row = row_integrals_[k].data();
+
+        // Loop over the test functions i active on the box
+        for (int i = first_function; i < end_function; ++i) {
+            const int first_of_support = knot_vector.first_element(i);
+            const int last_of_support = knot_vector.last_element(i);
+            const int first_column =
+                trial_knot_vector.first_active(first_of_support);
+
+            // Loop over the elements e of the support of the function
+            for (int e = first_of_support; e <= last_of_support; ++e) {
+                // Row of the function in the integrals of the element, and
+                // place in its stencil of the first trial function active
+                // on the element
+                const int r = i - knot_vector.first_active(e);
+                const int first_s =
+                    trial_knot_vector.first_active(e) - first_column;
+
+                double* of_pair = row;
+
+                // Loop over the orders alpha of the test function
+                for (int alpha = 0; alpha < num_orders_; ++alpha) {
+                    // Loop over the orders beta of the trial functions
+                    for (int beta = 0; beta < num_orders_; ++beta) {
+                        const Eigen::Map<const Eigen::MatrixXd> on_element =
+                            integrals_on(k, e, alpha, beta);
+
+                        // Loop over the trial functions s active on the
+                        // element: G_k[i, j] = sum_{e} A_k[r, s]
+                        for (int s = 0; s < num_trial_[k]; ++s) {
+                            of_pair[first_s + s] += on_element(r, s);
+                        }
+
+                        of_pair += max_width;
+                    }
+                }
+            }
+
+            row += num_pairs * max_width;
+        }
     }
 }
 
@@ -141,6 +224,22 @@ Eigen::Map<const Eigen::MatrixXd> SeparableBilinearForm<d>::integrals_on(
 
     return {integrals_[direction].data() + matrix * size, num_test_[direction],
             num_trial_[direction]};
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+const double* SeparableBilinearForm<d>::row_integrals_of(
+    int direction, int function, int test_order, int trial_order) const noexcept
+{
+    // The integrals follow one another: the trial orders of a test order,
+    // the test orders of a function, then those of the next function
+    const std::size_t pair =
+        static_cast<std::size_t>(test_order) * num_orders_ + trial_order;
+    const std::size_t row =
+        static_cast<std::size_t>(function - first_function_[direction])
+            * num_orders_ * num_orders_
+        + pair;
+
+    return row_integrals_[direction].data() + row * max_width_[direction];
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -186,6 +285,107 @@ void SeparableBilinearForm<d>::matrix_on(const MultiIndex& element,
 
         if (t != 0) {
             matrix += workspace;
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SeparableBilinearForm<d>::row_of(const MultiIndex& function,
+                                      std::vector<double>& values) const
+{
+    // Number w_k of trial functions of the stencil in each direction
+    std::array<int, d> width;
+    std::size_t size = 1;
+
+    for (int k = 0; k < d; ++k) {
+        width[k] = stencil_width_[k][function[k] - first_function_[k]];
+        size *= width[k];
+    }
+
+    values.resize(size);
+
+    // Loop over the terms t of the form
+    for (std::size_t t = 0; t < terms_.size(); ++t) {
+        const std::array<int, d>& alpha = terms_[t].test_orders;
+        const std::array<int, d>& beta = terms_[t].trial_orders;
+        const double c = terms_[t].coefficient;
+
+        // Integrals G_0[i_0, .] of direction 0 over the support, by the
+        // trial functions of the stencil
+        const double* const g_0 =
+            row_integrals_of(0, function[0], alpha[0], beta[0]);
+
+        // The first term is written to the row and the others are added
+        double* value = values.data();
+
+        if constexpr (d == 1) {
+            // Loop over the trial functions s_0 of the stencil
+            if (t == 0) {
+                for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                    value[s_0] = c * g_0[s_0];
+                }
+            }
+            else {
+                for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                    value[s_0] += c * g_0[s_0];
+                }
+            }
+        }
+        else if constexpr (d == 2) {
+            const double* const g_1 =
+                row_integrals_of(1, function[1], alpha[1], beta[1]);
+
+            // Loop over the trial functions s_1 of the stencil in direction 1
+            for (int s_1 = 0; s_1 < width[1]; ++s_1) {
+                const double c_1 = c * g_1[s_1];
+
+                // Loop over the trial functions s_0 of the stencil in
+                // direction 0
+                if (t == 0) {
+                    for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                        value[s_0] = c_1 * g_0[s_0];
+                    }
+                }
+                else {
+                    for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                        value[s_0] += c_1 * g_0[s_0];
+                    }
+                }
+
+                value += width[0];
+            }
+        }
+        else {
+            const double* const g_1 =
+                row_integrals_of(1, function[1], alpha[1], beta[1]);
+            const double* const g_2 =
+                row_integrals_of(2, function[2], alpha[2], beta[2]);
+
+            // Loop over the trial functions s_2 of the stencil in direction 2
+            for (int s_2 = 0; s_2 < width[2]; ++s_2) {
+                const double c_2 = c * g_2[s_2];
+
+                // Loop over the trial functions s_1 of the stencil in
+                // direction 1
+                for (int s_1 = 0; s_1 < width[1]; ++s_1) {
+                    const double c_1 = c_2 * g_1[s_1];
+
+                    // Loop over the trial functions s_0 of the stencil in
+                    // direction 0
+                    if (t == 0) {
+                        for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                            value[s_0] = c_1 * g_0[s_0];
+                        }
+                    }
+                    else {
+                        for (int s_0 = 0; s_0 < width[0]; ++s_0) {
+                            value[s_0] += c_1 * g_0[s_0];
+                        }
+                    }
+
+                    value += width[0];
+                }
+            }
         }
     }
 }
