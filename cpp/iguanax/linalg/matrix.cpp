@@ -24,7 +24,12 @@ namespace iguanax
 template<int d> requires(d >= 1 && d <= 3)
 Matrix::Matrix(const FunctionPartition<d>& rows,
                const FunctionPartition<d>& columns)
-    : comm_(MPI_COMM_NULL), mat_(nullptr)
+    : comm_(MPI_COMM_NULL),
+      mat_(nullptr),
+      diagonal_(nullptr),
+      off_diagonal_(nullptr),
+      diagonal_values_(nullptr),
+      off_diagonal_values_(nullptr)
 {
     const IndexMap row_map = rows.index_map();
     const IndexMap column_map = columns.index_map();
@@ -122,6 +127,8 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
     for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
         rows.stencil_of(r, columns, stencil);
 
+        assert(off_diagonal[r] > 0 || std::ranges::is_sorted(stencil));
+
         columns_of_row.resize(stencil.size());
         zeros.assign(stencil.size(), 0.0);
 
@@ -150,10 +157,181 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
     // The matrix keeps its own references to the mappings
     PetscCallAbort(comm_, ISLocalToGlobalMappingDestroy(&row_mapping));
     PetscCallAbort(comm_, ISLocalToGlobalMappingDestroy(&column_mapping));
+
+    // Whole rows are written to the two blocks of an AIJ matrix, which on a
+    // single rank is its own diagonal block
+    PetscBool is_sequential = PETSC_FALSE;
+    PetscBool is_distributed = PETSC_FALSE;
+    const PetscInt* ghost_columns = nullptr;
+    PetscInt num_ghost_columns = 0;
+    PetscCallAbort(comm_,
+                   PetscObjectTypeCompare(reinterpret_cast<PetscObject>(mat_),
+                                          MATSEQAIJ, &is_sequential));
+    PetscCallAbort(comm_,
+                   PetscObjectTypeCompare(reinterpret_cast<PetscObject>(mat_),
+                                          MATMPIAIJ, &is_distributed));
+
+    if (is_sequential) {
+        diagonal_ = mat_;
+    }
+    else if (is_distributed) {
+        PetscCallAbort(comm_,
+                       MatMPIAIJGetSeqAIJ(mat_, &diagonal_, &off_diagonal_,
+                                          &ghost_columns));
+        PetscCallAbort(comm_,
+                       MatGetSize(off_diagonal_, nullptr, &num_ghost_columns));
+    }
+
+    places_begin_.resize(row_map.num_owned() + 1);
+
+    // Nonzeros of every row, and of the rows that have some in the columns
+    // of other ranks
+    std::size_t num_nonzeros = 0;
+    std::size_t num_places = 0;
+
+    for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
+        num_nonzeros += diagonal[r] + off_diagonal[r];
+
+        if (off_diagonal[r] > 0) {
+            num_places += diagonal[r] + off_diagonal[r];
+        }
+    }
+
+    if (diagonal_ == nullptr) {
+        // A matrix of another type takes its rows through PETSc, which
+        // needs their global columns
+        columns_.reserve(num_nonzeros);
+
+        for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
+            rows.stencil_of(r, columns, stencil);
+
+            places_begin_[r] = std::ssize(columns_);
+
+            for (const std::int64_t column : stencil) {
+                columns_.push_back(static_cast<PetscInt>(column));
+            }
+        }
+
+        places_begin_[row_map.num_owned()] = std::ssize(columns_);
+    }
+    else {
+        // First nonzero of every row and column of every nonzero, in each
+        // block
+        PetscInt num_block_rows = 0;
+        PetscBool done = PETSC_FALSE;
+        const PetscInt* diagonal_starts = nullptr;
+        const PetscInt* diagonal_columns = nullptr;
+        const PetscInt* off_diagonal_starts = nullptr;
+        const PetscInt* off_diagonal_columns = nullptr;
+        PetscCallAbort(comm_,
+                       MatGetRowIJ(diagonal_, 0, PETSC_FALSE, PETSC_FALSE,
+                                   &num_block_rows, &diagonal_starts,
+                                   &diagonal_columns, &done));
+
+        if (off_diagonal_ != nullptr) {
+            PetscCallAbort(comm_, MatGetRowIJ(off_diagonal_, 0, PETSC_FALSE,
+                                              PETSC_FALSE, &num_block_rows,
+                                              &off_diagonal_starts,
+                                              &off_diagonal_columns, &done));
+        }
+
+        diagonal_begin_.assign(diagonal_starts,
+                               diagonal_starts + row_map.num_owned() + 1);
+        places_.reserve(num_places);
+
+        // PETSc sorts the columns of a row in each block, and the columns
+        // of a stencil that one rank owns increase along it. So a row whose
+        // columns the rank owns lies in the diagonal block in the order of
+        // its stencil, and the others need the place of each nonzero
+
+        // Loop over the rows r that the rank owns
+        for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
+            assert(diagonal_starts[r + 1] - diagonal_starts[r] == diagonal[r]);
+
+            places_begin_[r] = std::ssize(places_);
+
+            if (off_diagonal[r] > 0) {
+                rows.stencil_of(r, columns, stencil);
+
+                // Columns of the row in each block. Those of the diagonal
+                // one are met in order, and those of the off-diagonal one
+                // mostly: the place after the last one found is tried
+                // before searching
+                const PetscInt* const first_ghost =
+                    off_diagonal_columns + off_diagonal_starts[r];
+                const PetscInt* const last_ghost =
+                    off_diagonal_columns + off_diagonal_starts[r + 1];
+                const PetscInt* place = diagonal_columns + diagonal_starts[r];
+                const PetscInt* ghost_place = first_ghost;
+
+                // Loop over the columns of the stencil
+                for (const std::int64_t column : stencil) {
+                    if (column >= owned_columns[0]
+                        && column < owned_columns[1]) {
+                        // The diagonal block numbers its columns from the
+                        // first one that the rank owns
+                        assert(*place == column - owned_columns[0]);
+
+                        places_.push_back(
+                            static_cast<PetscInt>(place - diagonal_columns));
+                        ++place;
+                    }
+                    else {
+                        // The off-diagonal block numbers the columns it
+                        // holds in increasing order of their global indices
+                        if (ghost_place == last_ghost
+                            || ghost_columns[*ghost_place] != column) {
+                            const PetscInt* const ghost = std::lower_bound(
+                                ghost_columns,
+                                ghost_columns + num_ghost_columns, column);
+
+                            ghost_place = std::lower_bound(
+                                first_ghost, last_ghost, ghost - ghost_columns);
+                        }
+
+                        assert(ghost_place != last_ghost
+                               && ghost_columns[*ghost_place] == column);
+
+                        places_.push_back(
+                            -static_cast<PetscInt>(ghost_place
+                                                   - off_diagonal_columns)
+                            - 1);
+                        ++ghost_place;
+                    }
+                }
+            }
+        }
+
+        places_begin_[row_map.num_owned()] = std::ssize(places_);
+
+        if (off_diagonal_ != nullptr) {
+            PetscCallAbort(comm_,
+                           MatRestoreRowIJ(off_diagonal_, 0, PETSC_FALSE,
+                                           PETSC_FALSE, &num_block_rows,
+                                           &off_diagonal_starts,
+                                           &off_diagonal_columns, &done));
+        }
+
+        PetscCallAbort(comm_,
+                       MatRestoreRowIJ(diagonal_, 0, PETSC_FALSE, PETSC_FALSE,
+                                       &num_block_rows, &diagonal_starts,
+                                       &diagonal_columns, &done));
+    }
 }
 
 Matrix::~Matrix()
 {
+    // The values that add_row() holds go back to PETSc
+    if (diagonal_values_ != nullptr) {
+        PetscCallAbort(comm_,
+                       MatSeqAIJRestoreArray(diagonal_, &diagonal_values_));
+
+        if (off_diagonal_ != nullptr) {
+            PetscCallAbort(comm_, MatSeqAIJRestoreArray(off_diagonal_,
+                                                        &off_diagonal_values_));
+        }
+    }
+
     PetscCallAbort(comm_, MatDestroy(&mat_));
 }
 
@@ -179,8 +357,83 @@ void Matrix::add(std::span<const std::int32_t> rows,
                                      values.data(), ADD_VALUES));
 }
 
+void Matrix::add_row(std::int32_t row, std::span<const double> values)
+{
+    const std::size_t r = static_cast<std::size_t>(row);
+    const std::int64_t first_place = places_begin_[r];
+
+    if (diagonal_ == nullptr) {
+        // A matrix of another type takes the row through PETSc, with the
+        // global columns of its stencil
+        assert(std::ssize(values) == places_begin_[r + 1] - first_place);
+
+        PetscInt first_row = 0;
+        PetscCallAbort(comm_, MatGetOwnershipRange(mat_, &first_row, nullptr));
+
+        const PetscInt global_row = first_row + row;
+        const PetscInt num_columns = static_cast<PetscInt>(values.size());
+
+        PetscCallAbort(comm_, MatSetValues(mat_, 1, &global_row, num_columns,
+                                           columns_.data() + first_place,
+                                           values.data(), ADD_VALUES));
+
+        return;
+    }
+
+    // The values of the two blocks are taken from PETSc at the first row
+    // added, and go back to it in finalize()
+    if (diagonal_values_ == nullptr) {
+        PetscCallAbort(comm_, MatSeqAIJGetArray(diagonal_, &diagonal_values_));
+
+        if (off_diagonal_ != nullptr) {
+            PetscCallAbort(
+                comm_, MatSeqAIJGetArray(off_diagonal_, &off_diagonal_values_));
+        }
+    }
+
+    if (first_place == places_begin_[r + 1]) {
+        // The nonzeros of the row follow one another in the diagonal block,
+        // in the order of its stencil
+        assert(std::ssize(values)
+               == diagonal_begin_[r + 1] - diagonal_begin_[r]);
+
+        PetscScalar* const nonzeros = diagonal_values_ + diagonal_begin_[r];
+
+        for (std::size_t c = 0; c < values.size(); ++c) {
+            nonzeros[c] += values[c];
+        }
+    }
+    else {
+        assert(std::ssize(values) == places_begin_[r + 1] - first_place);
+
+        const PetscInt* const places = places_.data() + first_place;
+
+        // Loop over the columns c of the stencil, each with the place of
+        // its nonzero in one of the two blocks
+        for (std::size_t c = 0; c < values.size(); ++c) {
+            if (places[c] >= 0) {
+                diagonal_values_[places[c]] += values[c];
+            }
+            else {
+                off_diagonal_values_[-(places[c] + 1)] += values[c];
+            }
+        }
+    }
+}
+
 void Matrix::finalize()
 {
+    // The values that add_row() holds go back to PETSc
+    if (diagonal_values_ != nullptr) {
+        PetscCallAbort(comm_,
+                       MatSeqAIJRestoreArray(diagonal_, &diagonal_values_));
+
+        if (off_diagonal_ != nullptr) {
+            PetscCallAbort(comm_, MatSeqAIJRestoreArray(off_diagonal_,
+                                                        &off_diagonal_values_));
+        }
+    }
+
     PetscCallAbort(comm_, MatAssemblyBegin(mat_, MAT_FINAL_ASSEMBLY));
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 }
