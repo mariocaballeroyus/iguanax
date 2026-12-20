@@ -5,11 +5,16 @@
 
 #include "iguanax/linalg/vector.hpp"
 
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <type_traits>
 #include <vector>
+
+#include <Eigen/Core>
 
 namespace iguanax
 {
@@ -95,6 +100,39 @@ Vector Vector::duplicate() const
                               reinterpret_cast<PetscObject>(star_forest_)));
 
     return Vector(comm_, vec, star_forest_, local_values_.size());
+}
+
+void Vector::add(std::span<const std::int32_t> indices,
+                 const Eigen::VectorXd& values)
+{
+    assert(values.size() == std::ssize(indices));
+
+    added_.resize(local_values_.size(), 0.0);
+
+    for (std::size_t n = 0; n < indices.size(); ++n) {
+        added_[static_cast<std::size_t>(indices[n])] +=
+            values[static_cast<Eigen::Index>(n)];
+    }
+}
+
+void Vector::finalize()
+{
+    // A rank that added nothing still takes part, with zeros
+    added_.resize(local_values_.size(), 0.0);
+
+    // Every local index is a leaf of the value that its owner holds: the
+    // owner adds up what its own index and its ghosts on other ranks took
+    PetscScalar* owned = nullptr;
+    PetscCallAbort(comm_, VecGetArray(vec_, &owned));
+
+    PetscCallAbort(comm_, PetscSFReduceBegin(star_forest_, MPIU_SCALAR,
+                                             added_.data(), owned, MPIU_SUM));
+    PetscCallAbort(comm_, PetscSFReduceEnd(star_forest_, MPIU_SCALAR,
+                                           added_.data(), owned, MPIU_SUM));
+
+    PetscCallAbort(comm_, VecRestoreArray(vec_, &owned));
+
+    std::ranges::fill(added_, 0.0);
 }
 
 void Vector::update_ghosts()
