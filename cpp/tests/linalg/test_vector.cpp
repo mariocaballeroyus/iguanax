@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <span>
 #include <vector>
 
@@ -131,6 +132,42 @@ bool ghosts_match_owners(Vector& vector,
     return match;
 }
 
+/// @brief Whether every function that the calling rank owns holds a
+///        multiple of the number of elements of its support, the product of
+///        those of its directions
+bool counts_elements(const Vector& vector,
+                     const FunctionPartition<2>& functions,
+                     const std::array<KnotVector, 2>& knots,
+                     double multiple)
+{
+    const auto [begin, end] = functions.owned_box();
+
+    const PetscScalar* owned = nullptr;
+    check(VecGetArrayRead(vector.vec(), &owned));
+
+    bool match = true;
+    std::size_t n = 0;
+
+    // Loop over the functions i_1 of direction 1 that the rank owns
+    for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+        const int num_1 =
+            knots[1].last_element(i_1) - knots[1].first_element(i_1) + 1;
+
+        // Loop over the functions i_0 of direction 0 that the rank owns
+        for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+            const int num_0 =
+                knots[0].last_element(i_0) - knots[0].first_element(i_0) + 1;
+
+            match = match && owned[n] == multiple * (num_0 * num_1);
+            ++n;
+        }
+    }
+
+    check(VecRestoreArrayRead(vector.vec(), &owned));
+
+    return match;
+}
+
 } // namespace
 
 TEST_CASE("The ghosts of a vector receive the values of their owners",
@@ -220,7 +257,6 @@ TEST_CASE("A vector is assembled from the contributions of the elements",
     TensorBSpline<2>::Factors factors;
     Eigen::MatrixXd values;
     Eigen::VectorXd contributions;
-    std::vector<PetscInt> indices;
     std::int32_t element = 0;
 
     // Every rank integrates its own elements. Loop over the elements e_1
@@ -246,20 +282,14 @@ TEST_CASE("A vector is assembled from the contributions of the elements",
             contributions.noalias() = values * weights;
 
             // The elements of the rank are numbered in this order. Some of
-            // their functions belong to other ranks, which receive them
-            const std::span<const std::int32_t> dofs = dof_map.dofs_on(element);
+            // their functions belong to other ranks
+            load.add(dof_map.dofs_on(element), contributions);
             ++element;
-
-            indices.assign(dofs.begin(), dofs.end());
-
-            check(VecSetValuesLocal(load.vec(), std::ssize(indices),
-                                    indices.data(), contributions.data(),
-                                    ADD_VALUES));
         }
     }
 
-    check(VecAssemblyBegin(load.vec()));
-    check(VecAssemblyEnd(load.vec()));
+    // The values added to the functions of other ranks reach them here
+    load.finalize();
 
     // Functions that the rank owns, in the order of their global indices: in
     // each direction, from the first one active on its first element to the
@@ -303,4 +333,71 @@ TEST_CASE("A vector is assembled from the contributions of the elements",
     MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
     REQUIRE(error < tolerance);
+}
+
+TEST_CASE("Ones added on every element count the elements of each function",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    const std::array<KnotVector, 2> knots = space();
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+    const DofMap<2> dof_map(knots, elements);
+    const FunctionPartition<2> functions(knots, elements);
+
+    Vector counts(dof_map.index_map());
+
+    const auto [first, last] = elements.owned_box();
+    const std::int32_t num_elements =
+        (last[0] - first[0]) * (last[1] - first[1]);
+
+    Eigen::VectorXd ones;
+
+    // Every rank adds one to each function of each of its elements, some
+    // of which belong to other ranks
+    for (std::int32_t e = 0; e < num_elements; ++e) {
+        const std::span<const std::int32_t> dofs = dof_map.dofs_on(e);
+
+        ones.setOnes(std::ssize(dofs));
+        counts.add(dofs, ones);
+    }
+
+    // Nothing reaches the PETSc vector before it is finalized
+    PetscReal largest = 0.0;
+    check(VecNorm(counts.vec(), NORM_INFINITY, &largest));
+
+    REQUIRE(largest == 0.0);
+
+    counts.finalize();
+
+    REQUIRE(on_every_rank(counts_elements(counts, functions, knots, 1.0)));
+
+    // Added once more, the ones add to what the vector holds
+    for (std::int32_t e = 0; e < num_elements; ++e) {
+        const std::span<const std::int32_t> dofs = dof_map.dofs_on(e);
+
+        ones.setOnes(std::ssize(dofs));
+        counts.add(dofs, ones);
+    }
+
+    counts.finalize();
+
+    REQUIRE(on_every_rank(counts_elements(counts, functions, knots, 2.0)));
+
+    // Nothing is kept from one time to the next
+    counts.finalize();
+
+    REQUIRE(on_every_rank(counts_elements(counts, functions, knots, 2.0)));
+
+    // A vector to which no rank added stays zero
+    Vector untouched = counts.duplicate();
+    untouched.finalize();
+    check(VecNorm(untouched.vec(), NORM_INFINITY, &largest));
+
+    REQUIRE(largest == 0.0);
 }
