@@ -6,6 +6,7 @@
 #include "iguanax/assembly/assemble.hpp"
 
 #include <cstdint>
+#include <vector>
 
 #include <Eigen/Core>
 
@@ -67,6 +68,56 @@ void assemble(const SeparableBilinearForm<d>& form,
     }
 }
 
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SeparableBilinearForm<d>& form,
+              const FunctionPartition<d>& test_functions,
+              Matrix& matrix)
+{
+    const auto [begin, end] = test_functions.owned_box();
+
+    // Values of a row, reused by every one
+    std::vector<double> values;
+
+    // Number of the row among those of the rank, which follow the order of
+    // its box of functions, with direction 0 fastest
+    std::int32_t row = 0;
+
+    if constexpr (d == 1) {
+        // Loop over the test functions i_0 of the rank
+        for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+            form.row_of({i_0}, values);
+            matrix.add_row(row, values);
+            ++row;
+        }
+    }
+    else if constexpr (d == 2) {
+        // Loop over the test functions i_1 of the rank along direction 1
+        for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+            // Loop over the test functions i_0 of the rank along direction 0
+            for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+                form.row_of({i_0, i_1}, values);
+                matrix.add_row(row, values);
+                ++row;
+            }
+        }
+    }
+    else {
+        // Loop over the test functions i_2 of the rank along direction 2
+        for (int i_2 = begin[2]; i_2 < end[2]; ++i_2) {
+            // Loop over the test functions i_1 of the rank along direction 1
+            for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+                // Loop over the test functions i_0 of the rank along
+                // direction 0
+                for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+                    form.row_of({i_0, i_1, i_2}, values);
+                    matrix.add_row(row, values);
+                    ++row;
+                }
+            }
+        }
+    }
+}
+
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const CartesianPartition<1>&,
                           const DofMap<1>&,
@@ -81,6 +132,15 @@ template void assemble<3>(const SeparableBilinearForm<3>&,
                           const CartesianPartition<3>&,
                           const DofMap<3>&,
                           const DofMap<3>&,
+                          Matrix&);
+template void assemble<1>(const SeparableBilinearForm<1>&,
+                          const FunctionPartition<1>&,
+                          Matrix&);
+template void assemble<2>(const SeparableBilinearForm<2>&,
+                          const FunctionPartition<2>&,
+                          Matrix&);
+template void assemble<3>(const SeparableBilinearForm<3>&,
+                          const FunctionPartition<3>&,
                           Matrix&);
 
 } // namespace iguanax

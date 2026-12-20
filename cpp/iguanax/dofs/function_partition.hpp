@@ -40,6 +40,19 @@ template<int d> requires(d >= 1 && d <= 3)
 class FunctionPartition
 {
 public:
+    /// @brief Index in each direction of a function
+    using MultiIndex = std::array<int, d>;
+
+    /// @brief Box of functions, with begin[k] <= i_k < end[k] in direction k
+    struct Box
+    {
+        /// @brief First function in each direction
+        MultiIndex begin;
+
+        /// @brief One past the last function in each direction
+        MultiIndex end;
+    };
+
     /**
      * @brief Partitions the functions of a space after its elements
      *
@@ -60,6 +73,10 @@ public:
      */
     FunctionPartition(const std::array<KnotVector, d>& knot_vectors,
                       const CartesianPartition<d>& elements);
+
+    /// @brief Box of the functions that the calling rank owns, which
+    ///        global_index() numbers in order, with direction 0 fastest
+    Box owned_box() const noexcept { return {begin_, owned_end_}; }
 
     /**
      * @brief Index map of the functions of the calling rank
@@ -99,9 +116,6 @@ public:
                     std::vector<std::int64_t>& stencil) const;
 
 private:
-    /// @brief Index in each direction of a function
-    using MultiIndex = std::array<int, d>;
-
     /// @brief Communicator among whose ranks the functions are partitioned
     MPI_Comm comm_;
 

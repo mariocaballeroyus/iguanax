@@ -26,6 +26,7 @@
 
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <mpi.h>
 #include <petscmat.h>
@@ -255,9 +256,8 @@ std::vector<std::array<int, d>> functions_by_global_index(
     return functions;
 }
 
-/// @brief A form assembled on the elements of every rank: the partitions of
-///        its two spaces, their maps, the form on the box of the rank and
-///        the matrix
+/// @brief A form assembled by every rank: the partitions of its two spaces,
+///        their maps, the form on the box of the rank and the matrix
 template<int d> struct Assembly
 {
     Assembly(const std::array<BSpline, d>& test,
@@ -271,20 +271,28 @@ template<int d> struct Assembly
           quadrature(rules),
           test_dofs(test_knots, elements),
           trial_dofs(trial_knots, elements),
-          matrix(FunctionPartition<d>(test_knots, elements),
-                 FunctionPartition<d>(trial_knots, elements))
+          test_functions(test_knots, elements),
+          matrix(test_functions, FunctionPartition<d>(trial_knots, elements))
     {
     }
 
-    /// @brief Adds a form to the matrix, on the elements of the rank
+    /// @brief Adds a form to the matrix: its element matrices on the
+    ///        elements of the rank, or the rows of the test functions that
+    ///        the rank owns
     void add(const CartesianPartition<d>& elements,
-             std::vector<BilinearTerm<d>> terms)
+             std::vector<BilinearTerm<d>> terms,
+             bool by_rows)
     {
         const auto [begin, end] = elements.owned_box();
         const SeparableBilinearForm<d> form(test_space, trial_space, begin, end,
                                             quadrature, std::move(terms));
 
-        assemble(form, elements, test_dofs, trial_dofs, matrix);
+        if (by_rows) {
+            assemble(form, test_functions, matrix);
+        }
+        else {
+            assemble(form, elements, test_dofs, trial_dofs, matrix);
+        }
     }
 
     /// @brief Space of the test functions, the rows
@@ -302,14 +310,17 @@ template<int d> struct Assembly
     /// @brief Unknowns of the trial space on the elements of the rank
     DofMap<d> trial_dofs;
 
+    /// @brief Partition of the test functions among the ranks
+    FunctionPartition<d> test_functions;
+
     /// @brief Matrix of the two spaces
     Matrix matrix;
 };
 
-/// @brief Largest difference, over the rows of every rank, between an
-///        assembled form and the sum over its terms of the products of
-///        their global univariate matrices, relative to the largest entry
-///        when it exceeds one
+/// @brief Largest difference, over the rows of every rank, between a form
+///        assembled by elements or by rows and the sum over its terms of
+///        the products of their global univariate matrices, relative to the
+///        largest entry when it exceeds one
 template<int d>
 double assembly_error(const std::array<BSpline, d>& test,
                       const std::array<BSpline, d>& trial,
@@ -317,11 +328,12 @@ double assembly_error(const std::array<BSpline, d>& test,
                       const std::array<KnotVector, d>& trial_knots,
                       const std::array<GaussLegendre, d>& rules,
                       const CartesianPartition<d>& elements,
-                      const std::vector<BilinearTerm<d>>& terms)
+                      const std::vector<BilinearTerm<d>>& terms,
+                      bool by_rows)
 {
     Assembly<d> assembly(test, trial, test_knots, trial_knots, rules, elements);
 
-    assembly.add(elements, terms);
+    assembly.add(elements, terms, by_rows);
     assembly.matrix.finalize();
 
     // Global matrix of each term in each direction
@@ -421,6 +433,10 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
 
     const GaussLegendre rule(num_points);
 
+    // By the matrices of the elements, and by the rows of the functions
+    const bool by_rows = GENERATE(false, true);
+    CAPTURE(by_rows);
+
     SECTION("In one direction")
     {
         // 8 elements, which 3 ranks do not split evenly
@@ -428,14 +444,15 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
         const std::array<BSpline, 3> trial = trial_bases(false);
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
 
-        REQUIRE(assembly_error<1>(
-                    {test[0]}, {trial[0]}, {test[0].knot_vector()},
-                    {trial[0].knot_vector()}, {rule}, elements, mass_terms<1>())
+        REQUIRE(assembly_error<1>({test[0]}, {trial[0]},
+                                  {test[0].knot_vector()},
+                                  {trial[0].knot_vector()}, {rule}, elements,
+                                  mass_terms<1>(), by_rows)
                 <= tolerance);
         REQUIRE(assembly_error<1>({test[0]}, {trial[0]},
                                   {test[0].knot_vector()},
                                   {trial[0].knot_vector()}, {rule}, elements,
-                                  general_terms<1>())
+                                  general_terms<1>(), by_rows)
                 <= tolerance);
     }
 
@@ -451,14 +468,14 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
             assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
                               {test[0].knot_vector(), test[1].knot_vector()},
                               {trial[0].knot_vector(), trial[1].knot_vector()},
-                              {rule, rule}, elements, mass_terms<2>())
+                              {rule, rule}, elements, mass_terms<2>(), by_rows)
             <= tolerance);
-        REQUIRE(
-            assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
-                              {test[0].knot_vector(), test[1].knot_vector()},
-                              {trial[0].knot_vector(), trial[1].knot_vector()},
-                              {rule, rule}, elements, general_terms<2>())
-            <= tolerance);
+        REQUIRE(assembly_error<2>(
+                    {test[0], test[1]}, {trial[0], trial[1]},
+                    {test[0].knot_vector(), test[1].knot_vector()},
+                    {trial[0].knot_vector(), trial[1].knot_vector()},
+                    {rule, rule}, elements, general_terms<2>(), by_rows)
+                <= tolerance);
     }
 
     SECTION("In three directions")
@@ -476,11 +493,12 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
                                              grids_3d[size - 1]);
 
         REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
-                                  {rule, rule, rule}, elements, mass_terms<3>())
+                                  {rule, rule, rule}, elements, mass_terms<3>(),
+                                  by_rows)
                 <= tolerance);
         REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
                                   {rule, rule, rule}, elements,
-                                  general_terms<3>())
+                                  general_terms<3>(), by_rows)
                 <= tolerance);
     }
 }
@@ -504,14 +522,20 @@ TEST_CASE("The mass matrix adds up to the size of the domain, and the "
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
                                          grids_3d[size - 1]);
 
+    // By the matrices of the elements, and by the rows of the functions
+    const bool by_rows = GENERATE(false, true);
+    CAPTURE(by_rows);
+
     Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
     Assembly<3> laplacian(bases, bases, knots, knots, {rule, rule, rule},
                           elements);
 
-    mass.add(elements, mass_terms<3>());
-    laplacian.add(elements, {{{1, 0, 0}, {1, 0, 0}, 1.0},
-                             {{0, 1, 0}, {0, 1, 0}, 1.0},
-                             {{0, 0, 1}, {0, 0, 1}, 1.0}});
+    mass.add(elements, mass_terms<3>(), by_rows);
+    laplacian.add(elements,
+                  {{{1, 0, 0}, {1, 0, 0}, 1.0},
+                   {{0, 1, 0}, {0, 1, 0}, 1.0},
+                   {{0, 0, 1}, {0, 0, 1}, 1.0}},
+                  by_rows);
 
     mass.matrix.finalize();
     laplacian.matrix.finalize();
@@ -579,36 +603,41 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
         all_terms.push_back(term);
     }
 
-    // The form of all the terms, as the reference
+    // The form of all the terms by its element matrices, as the reference
     Assembly<2> whole({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    whole.add(elements, all_terms);
+    whole.add(elements, all_terms, false);
     whole.matrix.finalize();
+
+    // The first form by its element matrices, and the second by them or by
+    // its rows
+    const bool by_rows = GENERATE(false, true);
+    CAPTURE(by_rows);
 
     // The two forms, one after the other, before the rows of other ranks
     // are sent
     Assembly<2> separate({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                          trial_knots, {rule, rule}, elements);
 
-    separate.add(elements, mass_terms<2>());
-    separate.add(elements, general_terms<2>());
+    separate.add(elements, mass_terms<2>(), false);
+    separate.add(elements, general_terms<2>(), by_rows);
     separate.matrix.finalize();
 
     // The whole form twice, and once more after the matrix was finalized
     Assembly<2> twice({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    twice.add(elements, all_terms);
-    twice.add(elements, all_terms);
+    twice.add(elements, all_terms, by_rows);
+    twice.add(elements, all_terms, by_rows);
     twice.matrix.finalize();
 
     Assembly<2> again({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    again.add(elements, all_terms);
+    again.add(elements, all_terms, by_rows);
     again.matrix.finalize();
-    again.add(elements, all_terms);
+    again.add(elements, all_terms, by_rows);
     again.matrix.finalize();
 
     // No nonzero was allocated beyond those of the pattern
@@ -637,4 +666,74 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
     REQUIRE(again_error <= tolerance * norm);
     REQUIRE(info.nz_allocated == info.nz_used);
     REQUIRE(info.mallocs == 0.0);
+}
+
+TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
+          "PETSc inserts none",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Different spaces for the two functions, on 5 x 3 x 2 elements
+    const std::array<BSpline, 3> test = test_bases(true);
+    const std::array<BSpline, 3> trial = trial_bases(true);
+    const std::array<KnotVector, 3> test_knots{
+        test[0].knot_vector(), test[1].knot_vector(), test[2].knot_vector()};
+    const std::array<KnotVector, 3> trial_knots{
+        trial[0].knot_vector(), trial[1].knot_vector(), trial[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d[size - 1]);
+
+    Assembly<3> by_elements(test, trial, test_knots, trial_knots,
+                            {rule, rule, rule}, elements);
+    Assembly<3> by_rows(test, trial, test_knots, trial_knots,
+                        {rule, rule, rule}, elements);
+
+    by_elements.add(elements, general_terms<3>(), false);
+    by_rows.add(elements, general_terms<3>(), true);
+
+    // Values that each rank keeps for the rows of other ranks, before they
+    // are sent
+    PetscInt kept_by_elements = 0;
+    PetscInt kept_by_rows = 0;
+    check(MatStashGetInfo(by_elements.matrix.mat(), &kept_by_elements, nullptr,
+                          nullptr, nullptr));
+    check(MatStashGetInfo(by_rows.matrix.mat(), &kept_by_rows, nullptr, nullptr,
+                          nullptr));
+
+    // A matrix stays assembled until PETSc inserts a value into it, which
+    // the rows written to its storage do not need
+    PetscBool rows_bypass_petsc = PETSC_FALSE;
+    check(MatAssembled(by_rows.matrix.mat(), &rows_bypass_petsc));
+
+    by_elements.matrix.finalize();
+    by_rows.matrix.finalize();
+
+    // Both give the same matrix
+    PetscReal norm = 0.0;
+    PetscReal error = 0.0;
+    check(MatNorm(by_elements.matrix.mat(), NORM_FROBENIUS, &norm));
+    check(MatAXPY(by_rows.matrix.mat(), -1.0, by_elements.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(by_rows.matrix.mat(), NORM_FROBENIUS, &error));
+
+    // Reduced across the ranks before asserting, so that all agree
+    double most_kept_by_elements = static_cast<double>(kept_by_elements);
+    double most_kept_by_rows = static_cast<double>(kept_by_rows);
+    double inserted_by_petsc = rows_bypass_petsc == PETSC_TRUE ? 0.0 : 1.0;
+
+    most_kept_by_elements = largest_on_any_rank(most_kept_by_elements);
+    most_kept_by_rows = largest_on_any_rank(most_kept_by_rows);
+    inserted_by_petsc = largest_on_any_rank(inserted_by_petsc);
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(error <= tolerance * norm);
+    REQUIRE(most_kept_by_rows == 0.0);
+    REQUIRE((most_kept_by_elements > 0.0) == (size > 1));
+    REQUIRE(inserted_by_petsc == 0.0);
 }

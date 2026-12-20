@@ -32,6 +32,12 @@ namespace iguanax
  * and finalize() then brings them to the ranks that own them. PETSc reads a
  * block of values column by column, also in calls on mat()
  *
+ * A rank adds a whole row that it owns with add_row(), which writes to the
+ * storage of PETSc when the type of the matrix is AIJ. PETSc holds the rows
+ * of a rank in two blocks, the diagonal one with the columns that the rank
+ * owns and the off-diagonal one with the others, each row with its columns
+ * in increasing order
+ *
  * A PETSc call that fails aborts every rank, since its error is known to
  * the calling rank alone
  *
@@ -49,6 +55,10 @@ public:
      * indices of its rows and columns are those of the index maps of the
      * two partitions. Its type is AIJ unless the PETSc options choose
      * another
+     *
+     * For add_row(), the place of each nonzero is kept for the rows with
+     * nonzeros in the columns of other ranks, which PETSc does not hold in
+     * the order of their stencils
      *
      * @tparam d Number of parametric directions, from 1 to 3
      *
@@ -98,6 +108,27 @@ public:
              const Eigen::MatrixXd& values);
 
     /**
+     * @brief Adds a value to every nonzero of a row that the calling rank
+     *        owns
+     *
+     * A row whose columns all belong to the rank has its nonzeros in the
+     * diagonal block of PETSc in the order of its stencil, and takes its
+     * values in one pass. Any other row takes each value at the place of
+     * its nonzero, which the matrix found at construction. A matrix of a
+     * type other than AIJ takes the row through PETSc
+     *
+     * @param row Number of the row among those that the calling rank owns,
+     *        in the order of their global indices
+     * @param values Value for each column of the stencil of the row, in the
+     *        order of FunctionPartition::stencil_of()
+     *
+     * @pre @p row lies in [0, number of rows that the calling rank owns)
+     * @pre @p values has the size of the stencil of the row
+     * @pre finalize() is called before the matrix is used
+     */
+    void add_row(std::int32_t row, std::span<const double> values);
+
+    /**
      * @brief Sends the values added to the rows of other ranks to their
      *        owners, which add them, and leaves the matrix ready for use
      *
@@ -118,6 +149,42 @@ private:
     /// @brief Rows and then columns of the block being added, as PETSc
     ///        takes them, kept between calls
     std::vector<PetscInt> indices_;
+
+    /// @brief Diagonal block of PETSc, which stays owned by its matrix. It
+    ///        is null when the type of the matrix is not AIJ
+    Mat diagonal_;
+
+    /// @brief Off-diagonal block of PETSc, which stays owned by its matrix.
+    ///        It is null when the type is not AIJ, and on a single rank
+    Mat off_diagonal_;
+
+    /// @brief Values of the diagonal block, held from the first row added
+    ///        until finalize()
+    PetscScalar* diagonal_values_;
+
+    /// @brief Values of the off-diagonal block, held as those of the
+    ///        diagonal one
+    PetscScalar* off_diagonal_values_;
+
+    /// @brief Place among the values of the diagonal block of the first
+    ///        nonzero of each row that the rank owns, followed by their
+    ///        number
+    std::vector<PetscInt> diagonal_begin_;
+
+    /// @brief First index in places_, or in columns_, of each row that the
+    ///        rank owns, followed by their number. A row whose columns all
+    ///        belong to the rank has no places
+    std::vector<std::int64_t> places_begin_;
+
+    /// @brief Place of each nonzero of the rows with columns of other
+    ///        ranks, in the order of the stencil: p >= 0 among the values
+    ///        of the diagonal block, and -(p + 1) for the place p among
+    ///        those of the off-diagonal one
+    std::vector<PetscInt> places_;
+
+    /// @brief Global column of each nonzero of every row, in the order of
+    ///        the stencil, when the type of the matrix is not AIJ
+    std::vector<PetscInt> columns_;
 };
 
 } // namespace iguanax

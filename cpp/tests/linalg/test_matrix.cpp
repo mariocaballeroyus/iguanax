@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -293,6 +294,98 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
     return on_every_rank(exact);
 }
 
+/// @brief Whether adding whole rows to a matrix of a type is the same as
+///        adding their values through PETSc, at the global columns of their
+///        stencils. Every rank adds to each row it owns a value that tells
+///        the row and the column, to the matrix as a whole row and to a
+///        reference through PETSc: before and after blocks of ones on its
+///        elements, some in rows of other ranks, and once more when the
+///        matrices are finalized
+template<int d>
+bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
+                      const std::array<KnotVector, d>& column_knots,
+                      const CartesianPartition<d>& elements,
+                      const std::string& type)
+{
+    const FunctionPartition<d> rows(row_knots, elements);
+    const FunctionPartition<d> columns(column_knots, elements);
+    const DofMap<d> row_map(row_knots, elements);
+    const DofMap<d> column_map(column_knots, elements);
+
+    // A matrix reads its type from the options of PETSc when it is created
+    check(PetscOptionsSetValue(nullptr, "-mat_type", type.c_str()));
+
+    Matrix matrix(rows, columns);
+    Matrix reference(rows, columns);
+
+    check(PetscOptionsClearValue(nullptr, "-mat_type"));
+
+    MatType created = nullptr;
+    check(MatGetType(matrix.mat(), &created));
+
+    const bool has_type = (num_ranks() == 1 ? "seq" : "mpi") + type == created;
+
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    std::vector<std::int64_t> stencil;
+    std::vector<PetscInt> stencil_columns;
+    std::vector<double> values;
+
+    // Loop over three passes of rows
+    for (int pass = 0; pass < 3; ++pass) {
+        // Loop over the rows that the rank owns
+        for (PetscInt row = first_row; row < last_row; ++row) {
+            rows.stencil_of(row - first_row, columns, stencil);
+
+            const PetscInt num_columns = static_cast<PetscInt>(stencil.size());
+
+            stencil_columns.resize(stencil.size());
+            values.resize(stencil.size());
+
+            // Loop over the columns c of the stencil
+            for (std::size_t c = 0; c < stencil.size(); ++c) {
+                stencil_columns[c] = static_cast<PetscInt>(stencil[c]);
+                values[c] = (pass + 1.0)
+                            * (1024.0 * (row + 1.0)
+                               + static_cast<double>(stencil[c] + 1));
+            }
+
+            matrix.add_row(row - first_row, values);
+            check(MatSetValues(reference.mat(), 1, &row, num_columns,
+                               stencil_columns.data(), values.data(),
+                               ADD_VALUES));
+        }
+
+        if (pass == 0) {
+            // Loop over the elements e of the rank
+            for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+                const std::span<const std::int32_t> row_dofs =
+                    row_map.dofs_on(e);
+                const std::span<const std::int32_t> column_dofs =
+                    column_map.dofs_on(e);
+                const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
+                    std::ssize(row_dofs), std::ssize(column_dofs));
+
+                matrix.add(row_dofs, column_dofs, ones);
+                reference.add(row_dofs, column_dofs, ones);
+            }
+        }
+        else {
+            matrix.finalize();
+            reference.finalize();
+        }
+    }
+
+    PetscBool equal = PETSC_FALSE;
+    PetscReal norm = 0.0;
+    check(MatEqual(matrix.mat(), reference.mat(), &equal));
+    check(MatNorm(matrix.mat(), NORM_INFINITY, &norm));
+
+    return on_every_rank(has_type) && equal == PETSC_TRUE && norm > 0.0;
+}
+
 } // namespace
 
 TEST_CASE("A row has a nonzero for every function that shares an element "
@@ -365,6 +458,94 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
         REQUIRE(pattern_is_exact<3>(mixed, mixed, elements));
         REQUIRE(pattern_is_exact<3>(mixed, linear, elements));
     }
+}
+
+TEST_CASE("A row added whole gives its values to the columns of its stencil",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    SECTION("In one direction")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degrees 1 and 3 on the same 8 elements, the second with a double
+        // knot
+        const KnotVector linear(
+            1, {0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0});
+        const KnotVector cubic(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+                                   5.0, 6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(rows_match_petsc<1>({cubic}, {cubic}, elements, "aij"));
+        REQUIRE(rows_match_petsc<1>({linear}, {cubic}, elements, "aij"));
+        REQUIRE(rows_match_petsc<1>({cubic}, {linear}, elements, "aij"));
+    }
+
+    SECTION("In two directions")
+    {
+        if (size > 4) {
+            SKIP("Written for 1 to 4 ranks");
+        }
+
+        // A space with itself, a velocity component with the pressure, and
+        // two spaces of different continuity, whose functions the ranks cut
+        // at different places
+        const auto [row_space, column_space] =
+            GENERATE(std::pair<int, int>{0, 0}, std::pair<int, int>{1, 0},
+                     std::pair<int, int>{1, 2}, std::pair<int, int>{2, 1});
+        CAPTURE(row_space, column_space);
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids[size - 1]);
+
+        REQUIRE(rows_match_petsc<2>(space(row_space), space(column_space),
+                                    elements, "aij"));
+    }
+
+    SECTION("In three directions")
+    {
+        if (size > 4) {
+            SKIP("Written for 1 to 4 ranks");
+        }
+
+        // Degrees 2, 1 and 2 on 4 x 3 x 2 elements, with a double knot, and
+        // degrees 1, 2 and 1 on the same elements, with another
+        const std::array<KnotVector, 3> rows{
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 3.0}),
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0})};
+        const std::array<KnotVector, 3> columns{
+            KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0}),
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {0.0, 0.0, 1.0, 2.0, 2.0})};
+        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d[size - 1]);
+
+        REQUIRE(rows_match_petsc<3>(rows, rows, elements, "aij"));
+        REQUIRE(rows_match_petsc<3>(rows, columns, elements, "aij"));
+    }
+}
+
+TEST_CASE("A matrix of another type takes whole rows through PETSc", "[matrix]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Two spaces of different continuity, whose functions the ranks cut at
+    // different places
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+
+    REQUIRE(rows_match_petsc<2>(space(1), space(2), elements, "baij"));
 }
 
 TEST_CASE("Matrices are assembled into the pattern", "[matrix]")

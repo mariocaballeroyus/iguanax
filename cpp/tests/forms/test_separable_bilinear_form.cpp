@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <limits>
 #include <span>
 #include <utility>
@@ -234,6 +236,157 @@ Eigen::MatrixXd greville_on(const KnotVector& knot_vector, int element)
     }
 
     return abscissae;
+}
+
+/// @brief Integral of a function of a knot vector of degree p,
+///        (t_{i+p+1} - t_i) / (p + 1)
+double integral_of(const KnotVector& knot_vector, int function)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+
+    return (knots[function + degree + 1] - knots[function]) / (degree + 1);
+}
+
+/// @brief Index in each direction of an entry of a grid, from its index with
+///        direction 0 fastest
+template<int d>
+std::array<int, d> multi_index(int index, const std::array<int, d>& sizes)
+{
+    std::array<int, d> entry;
+
+    for (int k = 0; k < d; ++k) {
+        entry[k] = index % sizes[k];
+        index /= sizes[k];
+    }
+
+    return entry;
+}
+
+/// @brief Row of a test function, entry by entry from the matrices of the
+///        elements of its support: each adds its row of the function to the
+///        trial functions active on it, placed in the stencil, which runs in
+///        each direction from the first trial function active on the first
+///        element of the support to the last one active on its last element
+template<int d>
+std::vector<double> row_from_elements(const SeparableBilinearForm<d>& form,
+                                      const std::array<BSpline, d>& test,
+                                      const std::array<BSpline, d>& trial,
+                                      const std::array<int, d>& function)
+{
+    // Elements of the support, and trial functions of the stencil
+    std::array<int, d> first_element;
+    std::array<int, d> num_elements;
+    std::array<int, d> first_column;
+    std::array<int, d> width;
+    std::array<int, d> num_test;
+    std::array<int, d> num_trial;
+    int support_size = 1;
+    int stencil_size = 1;
+    int num_columns = 1;
+
+    for (int k = 0; k < d; ++k) {
+        const KnotVector& test_knots = test[k].knot_vector();
+        const KnotVector& trial_knots = trial[k].knot_vector();
+        const int last_element = test_knots.last_element(function[k]);
+
+        first_element[k] = test_knots.first_element(function[k]);
+        num_elements[k] = last_element - first_element[k] + 1;
+        first_column[k] = trial_knots.first_active(first_element[k]);
+        width[k] = trial_knots.element_span(last_element) + 1 - first_column[k];
+        num_test[k] = test_knots.num_active();
+        num_trial[k] = trial_knots.num_active();
+
+        support_size *= num_elements[k];
+        stencil_size *= width[k];
+        num_columns *= num_trial[k];
+    }
+
+    std::vector<double> row(stencil_size, 0.0);
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd matrix;
+
+    // Loop over the elements n of the support
+    for (int n = 0; n < support_size; ++n) {
+        std::array<int, d> element = multi_index<d>(n, num_elements);
+
+        // Row of the function in the matrix of the element, and its strides
+        int r = 0;
+        int stride = 1;
+
+        for (int k = 0; k < d; ++k) {
+            element[k] += first_element[k];
+            r += stride
+                 * (function[k]
+                    - test[k].knot_vector().first_active(element[k]));
+            stride *= num_test[k];
+        }
+
+        form.matrix_on(element, workspace, matrix);
+
+        // Loop over the trial functions s active on the element
+        for (int s = 0; s < num_columns; ++s) {
+            const std::array<int, d> column = multi_index<d>(s, num_trial);
+
+            // Place of the trial function in the stencil
+            int place = 0;
+            int stencil_stride = 1;
+
+            for (int k = 0; k < d; ++k) {
+                const int j =
+                    trial[k].knot_vector().first_active(element[k]) + column[k];
+
+                place += stencil_stride * (j - first_column[k]);
+                stencil_stride *= width[k];
+            }
+
+            row[place] += matrix(r, s);
+        }
+    }
+
+    return row;
+}
+
+/// @brief Largest difference, over every function of a test space, between
+///        its row and the one that the matrices of the elements of its
+///        support add up to, relative to the largest entry when it exceeds
+///        one, and infinite when their sizes differ
+template<int d>
+double row_error(const SeparableBilinearForm<d>& form,
+                 const std::array<BSpline, d>& test,
+                 const std::array<BSpline, d>& trial)
+{
+    std::array<int, d> num_functions;
+    int num_rows = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_functions[k] = test[k].knot_vector().num_functions();
+        num_rows *= num_functions[k];
+    }
+
+    std::vector<double> row;
+    double error = 0.0;
+    double scale = 1.0;
+
+    // Loop over the test functions i of the space
+    for (int i = 0; i < num_rows; ++i) {
+        const std::array<int, d> function = multi_index<d>(i, num_functions);
+        const std::vector<double> expected =
+            row_from_elements<d>(form, test, trial, function);
+
+        form.row_of(function, row);
+
+        if (row.size() != expected.size()) {
+            return std::numeric_limits<double>::infinity();
+        }
+
+        for (std::size_t c = 0; c < row.size(); ++c) {
+            error = std::max(error, std::abs(row[c] - expected[c]));
+            scale = std::max(scale, std::abs(expected[c]));
+        }
+    }
+
+    return error / scale;
 }
 
 /// @brief Largest difference between two matrices, relative to the largest
@@ -673,6 +826,186 @@ TEST_CASE("The mass of an element adds up to its size, and its Laplacian "
     kronecker_product<3>({constant[0], constant[1], greville[2]}, coordinate);
     REQUIRE_THAT(coordinate.col(0).dot(laplacian * coordinate.col(0)),
                  WithinRel(size, tolerance));
+}
+
+TEST_CASE("The row of a function adds up its rows in the matrices of the "
+          "elements of its support",
+          "[separable_bilinear_form]")
+{
+    // In one direction, a stiffness, an advection and a second derivative,
+    // of other orders for the two functions
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const SeparableBilinearForm<1> form = univariate_form(
+            test, trial, 0, test.knot_vector().num_elements(),
+            num_exact_points(test, trial),
+            {{{1}, {1}, 1.0}, {{0}, {1}, 2.0}, {{1}, {0}, -0.5}});
+
+        REQUIRE(row_error<1>(form, {test}, {trial}) <= tolerance);
+    }
+
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+
+    // In two directions, with a different rule in each
+    const SeparableBilinearForm<2> form_2d(
+        TensorBSpline<2>({test[0], test[1]}),
+        TensorBSpline<2>({trial[0], trial[1]}), {0, 0}, {3, 2},
+        Quadrature<2>({GaussLegendre(4), GaussLegendre(3)}),
+        {{{0, 0}, {0, 0}, 2.0},
+         {{1, 0}, {0, 1}, -1.5},
+         {{0, 2}, {1, 0}, 0.25}});
+
+    REQUIRE(row_error<2>(form_2d, {test[0], test[1]}, {trial[0], trial[1]})
+            <= tolerance);
+
+    // In three directions, with orders that differ between the two functions
+    // and between the directions
+    const SeparableBilinearForm<3> form_3d =
+        form_of(test, trial,
+                {{{0, 0, 0}, {0, 0, 0}, 1.0},
+                 {{1, 2, 0}, {2, 0, 1}, -2.5},
+                 {{0, 1, 1}, {1, 1, 0}, 0.75}});
+
+    REQUIRE(row_error<3>(form_3d, test, trial) <= tolerance);
+}
+
+TEST_CASE("The form of a box of elements gives the rows of the whole",
+          "[separable_bilinear_form]")
+{
+    // A stiffness and an advection, of other orders for the two functions
+    const std::vector<BilinearTerm<1>> terms{{{1}, {1}, 1.0}, {{0}, {1}, 2.0}};
+
+    for (const auto& [test, trial] : univariate_pairs()) {
+        const KnotVector& knot_vector = test.knot_vector();
+        const int num_elements = knot_vector.num_elements();
+        const int num_points = num_exact_points(test, trial);
+
+        const SeparableBilinearForm<1> whole =
+            univariate_form(test, trial, 0, num_elements, num_points, terms);
+
+        std::vector<double> of_part;
+        std::vector<double> of_whole;
+
+        // Loop over the ranges of elements that are not empty
+        for (int begin = 0; begin < num_elements; ++begin) {
+            for (int end = begin + 1; end <= num_elements; ++end) {
+                const SeparableBilinearForm<1> part =
+                    univariate_form(test, trial, begin, end, num_points, terms);
+
+                // Loop over the functions i active on the range, whose
+                // supports leave it
+                const int last = knot_vector.element_span(end - 1);
+
+                for (int i = knot_vector.first_active(begin); i <= last; ++i) {
+                    part.row_of({i}, of_part);
+                    whole.row_of({i}, of_whole);
+
+                    CAPTURE(begin, end, i);
+                    REQUIRE(of_part == of_whole);
+                }
+            }
+        }
+    }
+
+    // In three directions, a box that starts at another element in each
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+    const std::vector<BilinearTerm<3>> terms_3d{{{1, 0, 0}, {0, 1, 0}, 1.0},
+                                                {{0, 0, 1}, {0, 0, 0}, -1.0}};
+    const std::array<int, 3> begin{2, 1, 0};
+    const std::array<int, 3> end{3, 2, 2};
+
+    const SeparableBilinearForm<3> whole = form_of(test, trial, terms_3d);
+    const SeparableBilinearForm<3> part(
+        TensorBSpline<3>(test), TensorBSpline<3>(trial), begin, end,
+        Quadrature<3>({GaussLegendre(4), GaussLegendre(4), GaussLegendre(4)}),
+        terms_3d);
+
+    // Functions active on the box in each direction
+    std::array<int, 3> first;
+    std::array<int, 3> last;
+
+    for (int k = 0; k < 3; ++k) {
+        first[k] = test[k].knot_vector().first_active(begin[k]);
+        last[k] = test[k].knot_vector().element_span(end[k] - 1);
+    }
+
+    std::vector<double> of_part;
+    std::vector<double> of_whole;
+
+    // Loop over the functions active on the box, direction 0 fastest
+    for (int i_2 = first[2]; i_2 <= last[2]; ++i_2) {
+        for (int i_1 = first[1]; i_1 <= last[1]; ++i_1) {
+            for (int i_0 = first[0]; i_0 <= last[0]; ++i_0) {
+                part.row_of({i_0, i_1, i_2}, of_part);
+                whole.row_of({i_0, i_1, i_2}, of_whole);
+
+                CAPTURE(i_0, i_1, i_2);
+                REQUIRE(of_part == of_whole);
+            }
+        }
+    }
+}
+
+TEST_CASE("The row of a function in the mass adds up to its integral, and in "
+          "the Laplacian to zero",
+          "[separable_bilinear_form]")
+{
+    // The same basis for both functions
+    const std::array<BSpline, 3> bases = test_bases();
+
+    const SeparableBilinearForm<3> mass_form =
+        form_of(bases, bases, {{{0, 0, 0}, {0, 0, 0}, 1.0}});
+    const SeparableBilinearForm<3> laplacian_form =
+        form_of(bases, bases,
+                {{{1, 0, 0}, {1, 0, 0}, 1.0},
+                 {{0, 1, 0}, {0, 1, 0}, 1.0},
+                 {{0, 0, 1}, {0, 0, 1}, 1.0}});
+
+    const std::array<int, 3> num_functions{
+        bases[0].knot_vector().num_functions(),
+        bases[1].knot_vector().num_functions(),
+        bases[2].knot_vector().num_functions()};
+
+    std::vector<double> mass;
+    std::vector<double> laplacian;
+    double mass_error = 0.0;
+    double laplacian_error = 0.0;
+
+    // Loop over the functions i of the space
+    for (int i = 0; i < num_functions[0] * num_functions[1] * num_functions[2];
+         ++i) {
+        const std::array<int, 3> function = multi_index<3>(i, num_functions);
+
+        mass_form.row_of(function, mass);
+        laplacian_form.row_of(function, laplacian);
+
+        // The functions add up to one, so the row of the mass adds up to
+        // the integral of its function, the product of one per direction,
+        // and a constant has no gradient
+        double integral = 1.0;
+        double mass_sum = 0.0;
+        double laplacian_sum = 0.0;
+        double largest = 0.0;
+
+        for (int k = 0; k < 3; ++k) {
+            integral *= integral_of(bases[k].knot_vector(), function[k]);
+        }
+
+        for (std::size_t c = 0; c < mass.size(); ++c) {
+            mass_sum += mass[c];
+            laplacian_sum += laplacian[c];
+            largest = std::max(largest, std::abs(laplacian[c]));
+        }
+
+        mass_error =
+            std::max(mass_error, std::abs(mass_sum - integral) / integral);
+        laplacian_error =
+            std::max(laplacian_error, std::abs(laplacian_sum) / largest);
+    }
+
+    REQUIRE(mass_error <= tolerance);
+    REQUIRE(laplacian_error <= tolerance);
 }
 
 TEST_CASE("The masses of the elements of every rank add up to the size of "

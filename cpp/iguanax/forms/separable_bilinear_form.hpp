@@ -68,6 +68,15 @@ struct BilinearTerm
  * one weight per direction, or when a coefficient or the geometry varies
  * inside the element
  *
+ * The same integrals, added over the elements e of the support of a test
+ * function N_i, give its row: the matrix of the form on a whole box is
+ * itself a sum of Kronecker products, of the matrices G_k of each direction,
+ *
+ *     G_k[i, j] = sum_{e} A_k[r, s]
+ *
+ * with r and s the places of N_i and M_j among the functions active on e.
+ * The rows of G_k are computed at construction as well
+ *
  * Rank-local: a rank builds it for a box of elements, such as its own,
  * without communicating
  *
@@ -77,12 +86,16 @@ template<int d> requires(d >= 1 && d <= 3)
 class SeparableBilinearForm
 {
 public:
-    /// @brief Index in each direction of an element
+    /// @brief Index in each direction of an element or of a function
     using MultiIndex = std::array<int, d>;
 
     /**
      * @brief Integrates the terms of a form in each direction, on a box of
      *        elements
+     *
+     * In each direction it integrates as well the elements of the supports
+     * of the test functions active on the box, at most p_k on each side of
+     * it, so that the rows of those functions are whole
      *
      * @param test Basis of the test functions, the rows
      * @param trial Basis of the trial functions, the columns
@@ -119,6 +132,29 @@ public:
                    Eigen::MatrixXd& workspace,
                    Eigen::MatrixXd& matrix) const;
 
+    /**
+     * @brief Row of a test function: its integrals, over the whole of its
+     *        support, by every trial function of its stencil
+     *
+     * In each direction the stencil of a test function is the trial
+     * functions that share an element with it, which are consecutive. The
+     * row is the sum over the terms of the products of the integrals of
+     * each direction over the support,
+     *
+     *     A[i, j] = sum_{t} c_t G_{d-1}[i_{d-1}, j_{d-1}] ... G_0[i_0, j_0]
+     *
+     * It is the row of the function in the matrix of the form when every
+     * element of its support is integrated, as on a whole box
+     *
+     * @param function Index of the test function in each direction
+     * @param values Integral by each trial function of the stencil, ordered
+     *        as their multi-indices with direction 0 fastest. It is resized
+     *        when needed
+     *
+     * @pre function[k] is active on an element of the box in direction k
+     */
+    void row_of(const MultiIndex& function, std::vector<double>& values) const;
+
 private:
     /**
      * @brief Integrals of a direction on one of its elements, for a pair of
@@ -138,10 +174,27 @@ private:
         int test_order,
         int trial_order) const noexcept;
 
+    /**
+     * @brief Integrals of a direction over the support of a test function,
+     *        for a pair of orders
+     *
+     * @param direction Direction index k
+     * @param function Index of the test function in that direction
+     * @param test_order Order alpha of the derivative of the test function
+     * @param trial_order Order beta of the derivative of the trial functions
+     * @return First of the integrals by the trial functions of the stencil
+     *         of the function, which follow one another
+     */
+    const double* row_integrals_of(int direction,
+                                   int function,
+                                   int test_order,
+                                   int trial_order) const noexcept;
+
     /// @brief Terms of the form
     std::vector<BilinearTerm<d>> terms_;
 
-    /// @brief First element of the box in each direction
+    /// @brief First element integrated in each direction: the first one of
+    ///        the supports of the test functions active on the box
     MultiIndex begin_;
 
     /// @brief Number of orders integrated for each basis, one more than the
@@ -160,6 +213,22 @@ private:
     ///        order after test order and trial order after trial order,
     ///        each a matrix of size (p_k+1,p'_k+1) stored by columns
     std::array<std::vector<double>, d> integrals_;
+
+    /// @brief First test function active on the box in each direction
+    MultiIndex first_function_;
+
+    /// @brief Number of trial functions in the stencil of each test function
+    ///        active on the box, in each direction
+    std::array<std::vector<int>, d> stencil_width_;
+
+    /// @brief Largest of those numbers in each direction
+    std::array<int, d> max_width_;
+
+    /// @brief Integrals of each direction over the supports: test function
+    ///        after test function, test order after test order and trial
+    ///        order after trial order, each max_width values, one per trial
+    ///        function of the stencil and then zeros
+    std::array<std::vector<double>, d> row_integrals_;
 };
 
 extern template class SeparableBilinearForm<1>;
