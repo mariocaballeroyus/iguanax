@@ -7,6 +7,7 @@
 #define IGUANAX_ASSEMBLY_ASSEMBLE_HPP
 
 #include "iguanax/dofs/dof_map.hpp"
+#include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/linalg/matrix.hpp"
@@ -41,6 +42,31 @@ void assemble(const SeparableBilinearForm<d>& form,
               const CartesianPartition<d>& elements,
               const DofMap<d>& test_dofs,
               const DofMap<d>& trial_dofs,
+              Matrix& matrix);
+
+/**
+ * @brief Adds to a matrix the rows of a form, for the test functions that
+ *        the calling rank owns
+ *
+ * Every rank adds the whole row of each test function it owns, integrated
+ * over the support of the function, also on the elements of other ranks. No
+ * element matrix is formed, and nothing is left for other ranks: it gives
+ * the matrix that the element matrices of every element add up to
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ * @param test_functions Partition of the functions of the test space
+ * @param matrix Matrix of the two spaces, with the test functions as rows
+ *
+ * @pre The partition and the matrix were built on the same partition of
+ *      the elements, from the knot vectors of the two spaces of @p form
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SeparableBilinearForm<d>& form,
+              const FunctionPartition<d>& test_functions,
               Matrix& matrix);
 
 } // namespace iguanax
