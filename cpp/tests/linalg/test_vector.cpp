@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -99,6 +100,25 @@ bool on_every_rank(bool condition)
     return holds == 1;
 }
 
+/// @brief Whether every local index of the calling rank holds the value
+///        scale g + shift of its global index g
+bool local_values_match(const Vector& vector,
+                        const IndexMap& map,
+                        double scale,
+                        double shift)
+{
+    const std::span<const std::int64_t> global = map.local_to_global();
+    const std::span<const double> local = vector.local_values();
+
+    bool match = local.size() == global.size();
+
+    for (std::size_t l = 0; match && l < global.size(); ++l) {
+        match = local[l] == scale * static_cast<double>(global[l]) + shift;
+    }
+
+    return match;
+}
+
 /// @brief Whether every local index of the calling rank holds the value of
 ///        its global index, after the owners set the value
 ///        scale g + shift at every global index g and the ghosts are updated
@@ -120,16 +140,7 @@ bool ghosts_match_owners(Vector& vector,
 
     vector.update_ghosts();
 
-    const std::span<const std::int64_t> global = map.local_to_global();
-    const std::span<const double> local = vector.local_values();
-
-    bool match = local.size() == global.size();
-
-    for (std::size_t l = 0; match && l < global.size(); ++l) {
-        match = local[l] == scale * static_cast<double>(global[l]) + shift;
-    }
-
-    return match;
+    return local_values_match(vector, map, scale, shift);
 }
 
 /// @brief Whether every function that the calling rank owns holds a
@@ -223,6 +234,71 @@ TEST_CASE("The ghosts of a vector receive the values of their owners",
         REQUIRE(on_every_rank(ghosts_match_owners(vector, map, 1.0, 0.0)));
         REQUIRE(on_every_rank(ghosts_match_owners(vector, map, -2.0, 0.5)));
     }
+}
+
+TEST_CASE("A duplicate has the layout of its vector and values of its own",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids[size - 1]);
+    const IndexMap map = FunctionPartition<2>(space(), elements).index_map();
+
+    auto original = std::make_unique<Vector>(map);
+
+    REQUIRE(on_every_rank(ghosts_match_owners(*original, map, 1.0, 0.0)));
+
+    // Zero, whatever the values of the original
+    Vector duplicate = original->duplicate();
+    duplicate.update_ghosts();
+
+    REQUIRE(on_every_rank(local_values_match(duplicate, map, 0.0, 0.0)));
+
+    // Values of its own, which leave those of the original as they were
+    REQUIRE(on_every_rank(ghosts_match_owners(duplicate, map, -2.0, 0.5)));
+
+    original->update_ghosts();
+
+    REQUIRE(on_every_rank(local_values_match(*original, map, 1.0, 0.0)));
+
+    // Both take values by local index. With a one added at every local
+    // index of every rank, each value counts the ranks that hold it
+    std::vector<std::int32_t> indices(map.num_local());
+    const Eigen::VectorXd ones = Eigen::VectorXd::Ones(map.num_local());
+
+    for (std::size_t l = 0; l < indices.size(); ++l) {
+        indices[l] = static_cast<std::int32_t>(l);
+    }
+
+    check(VecZeroEntries(original->vec()));
+    check(VecZeroEntries(duplicate.vec()));
+
+    original->add(indices, ones);
+    duplicate.add(indices, ones);
+    original->finalize();
+    duplicate.finalize();
+
+    PetscBool equal = PETSC_FALSE;
+    PetscScalar sum = 0.0;
+    check(VecEqual(original->vec(), duplicate.vec(), &equal));
+    check(VecSum(duplicate.vec(), &sum));
+
+    std::int64_t num_held = map.num_local();
+    MPI_Allreduce(MPI_IN_PLACE, &num_held, 1, MPI_INT64_T, MPI_SUM,
+                  MPI_COMM_WORLD);
+
+    REQUIRE(equal == PETSC_TRUE);
+    REQUIRE(sum == static_cast<double>(num_held));
+
+    // The duplicate outlives the original, whose star forest it holds
+    original.reset();
+
+    REQUIRE(on_every_rank(ghosts_match_owners(duplicate, map, 3.0, -1.0)));
 }
 
 TEST_CASE("A vector is assembled from the contributions of the elements",
