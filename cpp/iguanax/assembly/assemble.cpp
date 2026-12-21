@@ -5,6 +5,7 @@
 
 #include "iguanax/assembly/assemble.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -118,6 +119,71 @@ void assemble(const SeparableBilinearForm<d>& form,
     }
 }
 
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const LinearForm<d>& form,
+              const CartesianPartition<d>& elements,
+              const DofMap<d>& test_dofs,
+              const Source& source,
+              Vector& vector)
+{
+    const auto [begin, end] = elements.owned_box();
+
+    // Points, sources and vector of an element and scratch memory, reused
+    // by every element
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd values;
+    std::array<Eigen::VectorXd, 2> workspace;
+    Eigen::VectorXd element_vector;
+
+    // Number of the element among those of the rank, which the map numbers
+    // as their box, with direction 0 fastest
+    std::int32_t e = 0;
+
+    if constexpr (d == 1) {
+        // Loop over the elements e_0 of the rank
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            form.points_on({e_0}, points);
+            values.resize(points.cols(), form.num_terms());
+            source(points, values);
+            form.vector_on({e_0}, values, workspace, element_vector);
+            vector.add(test_dofs.dofs_on(e), element_vector);
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        // Loop over the elements e_1 of the rank along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Loop over the elements e_0 of the rank along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                form.points_on({e_0, e_1}, points);
+                values.resize(points.cols(), form.num_terms());
+                source(points, values);
+                form.vector_on({e_0, e_1}, values, workspace, element_vector);
+                vector.add(test_dofs.dofs_on(e), element_vector);
+                ++e;
+            }
+        }
+    }
+    else {
+        // Loop over the elements e_2 of the rank along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 of the rank along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Loop over the elements e_0 of the rank along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    form.points_on({e_0, e_1, e_2}, points);
+                    values.resize(points.cols(), form.num_terms());
+                    source(points, values);
+                    form.vector_on({e_0, e_1, e_2}, values, workspace,
+                                   element_vector);
+                    vector.add(test_dofs.dofs_on(e), element_vector);
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const CartesianPartition<1>&,
                           const DofMap<1>&,
@@ -142,5 +208,20 @@ template void assemble<2>(const SeparableBilinearForm<2>&,
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionPartition<3>&,
                           Matrix&);
+template void assemble<1>(const LinearForm<1>&,
+                          const CartesianPartition<1>&,
+                          const DofMap<1>&,
+                          const Source&,
+                          Vector&);
+template void assemble<2>(const LinearForm<2>&,
+                          const CartesianPartition<2>&,
+                          const DofMap<2>&,
+                          const Source&,
+                          Vector&);
+template void assemble<3>(const LinearForm<3>&,
+                          const CartesianPartition<3>&,
+                          const DofMap<3>&,
+                          const Source&,
+                          Vector&);
 
 } // namespace iguanax

@@ -6,14 +6,31 @@
 #ifndef IGUANAX_ASSEMBLY_ASSEMBLE_HPP
 #define IGUANAX_ASSEMBLY_ASSEMBLE_HPP
 
+#include <functional>
+
+#include <Eigen/Core>
+
 #include "iguanax/dofs/dof_map.hpp"
 #include "iguanax/dofs/function_partition.hpp"
+#include "iguanax/forms/linear_form.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/linalg/matrix.hpp"
+#include "iguanax/linalg/vector.hpp"
 
 namespace iguanax
 {
+
+/**
+ * @brief Sources of a linear form at the points of an element
+ *
+ * It is called once per element with the coordinates of all its points, of
+ * size (d,num_points) with one column per point, and fills the values of
+ * the sources there, of size (num_points,num_terms) with one column per
+ * term, which the caller has already sized
+ */
+using Source =
+    std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
 
 /**
  * @brief Adds to a matrix the element matrices of a form, on the elements
@@ -68,6 +85,35 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionPartition<d>& test_functions,
               Matrix& matrix);
+
+/**
+ * @brief Adds to a vector the element vectors of a form, on the elements of
+ *        the calling rank
+ *
+ * Every rank evaluates the sources at the points of each element it owns
+ * and adds the vector of the element to the unknowns of that element. It
+ * does not communicate: the values of the unknowns that other ranks own are
+ * kept by the vector, and Vector::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ * @param elements Partition of the elements among the ranks
+ * @param test_dofs Unknowns of the test space on the elements of the rank
+ * @param source Sources of the terms of the form at the points of an element
+ * @param vector Vector of the test space
+ *
+ * @pre The map and the vector were built on @p elements, from the knot
+ *      vectors of the space of @p form
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const LinearForm<d>& form,
+              const CartesianPartition<d>& elements,
+              const DofMap<d>& test_dofs,
+              const Source& source,
+              Vector& vector);
 
 } // namespace iguanax
 
