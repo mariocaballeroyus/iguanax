@@ -8,10 +8,12 @@
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/dofs/dof_map.hpp>
 #include <iguanax/dofs/function_partition.hpp>
+#include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
+#include <iguanax/linalg/vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
 #include <iguanax/tensor/global_index.hpp>
@@ -20,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -42,10 +45,13 @@ using iguanax::FunctionPartition;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
+using iguanax::LinearForm;
+using iguanax::LinearTerm;
 using iguanax::Matrix;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::TensorBSpline;
+using iguanax::Vector;
 
 namespace
 {
@@ -419,6 +425,140 @@ double assembly_error(const std::array<BSpline, d>& test,
     return largest_on_any_rank(error) / largest_on_any_rank(scale);
 }
 
+/// @brief Integral of every function of a knot vector of degree p,
+///        (t_{i+p+1} - t_i) / (p + 1)
+std::vector<double> integrals(const KnotVector& knot_vector)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    std::vector<double> values(knot_vector.num_functions());
+
+    for (int i = 0; i < knot_vector.num_functions(); ++i) {
+        values[i] = (knots[i + degree + 1] - knots[i]) / (degree + 1);
+    }
+
+    return values;
+}
+
+/// @brief Greville abscissa of every function of a knot vector of degree p,
+///        the mean of the knots t_{i+1} to t_{i+p}: the coefficients of the
+///        function u in the basis
+std::vector<double> greville(const KnotVector& knot_vector)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    std::vector<double> abscissae(knot_vector.num_functions());
+
+    for (int i = 0; i < knot_vector.num_functions(); ++i) {
+        double sum = 0.0;
+
+        for (int j = 1; j <= degree; ++j) {
+            sum += knots[i + j];
+        }
+
+        abscissae[i] = sum / degree;
+    }
+
+    return abscissae;
+}
+
+/// @brief Largest difference, over the functions of every rank, between the
+///        values of a vector and those expected for the functions
+double vector_error(
+    const Vector& vector,
+    const FunctionPartition<3>& functions,
+    const std::function<double(const std::array<int, 3>&)>& expected)
+{
+    const auto [begin, end] = functions.owned_box();
+
+    const PetscScalar* owned = nullptr;
+    check(VecGetArrayRead(vector.vec(), &owned));
+
+    double error = 0.0;
+    std::size_t n = 0;
+
+    // Loop over the functions that the rank owns, in the order of their
+    // global indices, with direction 0 fastest
+    for (int i_2 = begin[2]; i_2 < end[2]; ++i_2) {
+        for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+            for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+                error = std::max(
+                    error, std::abs(owned[n] - expected({i_0, i_1, i_2})));
+                ++n;
+            }
+        }
+    }
+
+    check(VecRestoreArrayRead(vector.vec(), &owned));
+
+    return largest_on_any_rank(error);
+}
+
+/// @brief Largest difference, over the functions of every rank, between the
+///        load vector of a source of one and the integrals of the functions,
+///        the products of those of their directions
+template<int d>
+double integral_error(const std::array<BSpline, d>& bases,
+                      const std::array<KnotVector, d>& knots,
+                      const Quadrature<d>& quadrature,
+                      const CartesianPartition<d>& elements)
+{
+    const TensorBSpline<d> space(bases);
+    const DofMap<d> dofs(knots, elements);
+    const FunctionPartition<d> functions(knots, elements);
+    const auto [begin, end] = elements.owned_box();
+
+    std::vector<LinearTerm<d>> terms(1);
+    terms[0].test_orders.fill(0);
+
+    const LinearForm<d> form(space, begin, end, quadrature, terms);
+
+    Vector load(dofs.index_map());
+
+    assemble(
+        form, elements, dofs,
+        [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+            values.setOnes();
+        },
+        load);
+    load.finalize();
+
+    std::array<std::vector<double>, d> integral;
+
+    for (int k = 0; k < d; ++k) {
+        integral[k] = integrals(knots[k]);
+    }
+
+    const auto [first, last] = functions.owned_box();
+
+    PetscInt num_owned = 0;
+    const PetscScalar* owned = nullptr;
+    check(VecGetLocalSize(load.vec(), &num_owned));
+    check(VecGetArrayRead(load.vec(), &owned));
+
+    double error = 0.0;
+
+    // Loop over the functions n that the rank owns, in the order of their
+    // global indices: their box with direction 0 fastest
+    for (PetscInt n = 0; n < num_owned; ++n) {
+        double exact = 1.0;
+        PetscInt rest = n;
+
+        for (int k = 0; k < d; ++k) {
+            const int width = last[k] - first[k];
+
+            exact *= integral[k][first[k] + rest % width];
+            rest /= width;
+        }
+
+        error = std::max(error, std::abs(owned[n] - exact));
+    }
+
+    check(VecRestoreArrayRead(load.vec(), &owned));
+
+    return largest_on_any_rank(error);
+}
+
 } // namespace
 
 TEST_CASE("An assembled form is the sum of the Kronecker products of its "
@@ -736,4 +876,311 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
     REQUIRE(most_kept_by_rows == 0.0);
     REQUIRE((most_kept_by_elements > 0.0) == (size > 1));
     REQUIRE(inserted_by_petsc == 0.0);
+}
+
+TEST_CASE("The load vector of a function of the space is its mass matrix "
+          "times its coefficients",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Degrees 2, 1 and 1 on 5 x 3 x 2 elements
+    const std::array<BSpline, 3> bases = test_bases(true);
+    const std::array<KnotVector, 3> knots{
+        bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d[size - 1]);
+
+    Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
+
+    mass.add(elements, mass_terms<3>(), true);
+    mass.matrix.finalize();
+
+    // The source f(u) = (1 + 2 u_0) (3 - u_1) (0.5 + u_2), linear in each
+    // coordinate, is a function of the space
+    const auto [begin, end] = elements.owned_box();
+    const LinearForm<3> form(mass.test_space, begin, end, mass.quadrature,
+                             {{{0, 0, 0}}});
+
+    Vector load(mass.test_dofs.index_map());
+
+    assemble(
+        form, elements, mass.test_dofs,
+        [](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                values(q, 0) = (1.0 + 2.0 * points(0, q)) * (3.0 - points(1, q))
+                               * (0.5 + points(2, q));
+            }
+        },
+        load);
+    load.finalize();
+
+    // Its coefficients are the products of the values of the three linear
+    // functions at the Greville abscissae of each direction
+    const std::vector<double> u_0 = greville(knots[0]);
+    const std::vector<double> u_1 = greville(knots[1]);
+    const std::vector<double> u_2 = greville(knots[2]);
+
+    Vec coefficients = nullptr;
+    Vec product = nullptr;
+    check(MatCreateVecs(mass.matrix.mat(), &coefficients, &product));
+
+    const auto [first, last] = mass.test_functions.owned_box();
+
+    PetscScalar* owned = nullptr;
+    check(VecGetArray(coefficients, &owned));
+
+    std::size_t n = 0;
+
+    // Loop over the functions that the rank owns, with direction 0 fastest
+    for (int i_2 = first[2]; i_2 < last[2]; ++i_2) {
+        for (int i_1 = first[1]; i_1 < last[1]; ++i_1) {
+            for (int i_0 = first[0]; i_0 < last[0]; ++i_0) {
+                owned[n] = (1.0 + 2.0 * u_0[i_0]) * (3.0 - u_1[i_1])
+                           * (0.5 + u_2[i_2]);
+                ++n;
+            }
+        }
+    }
+
+    check(VecRestoreArray(coefficients, &owned));
+
+    // The rule integrates the products of f by the functions exactly
+    PetscReal difference = 0.0;
+    PetscReal norm = 0.0;
+    check(MatMult(mass.matrix.mat(), coefficients, product));
+    check(VecAXPY(product, -1.0, load.vec()));
+    check(VecNorm(product, NORM_INFINITY, &difference));
+    check(VecNorm(load.vec(), NORM_INFINITY, &norm));
+
+    check(VecDestroy(&coefficients));
+    check(VecDestroy(&product));
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(difference <= tolerance * norm);
+}
+
+TEST_CASE("A source of one gives the integral of every function, in one and "
+          "two directions",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        // Degree 2 with double knots on 8 elements, which 3 ranks do not
+        // split evenly
+        const std::array<BSpline, 3> all = test_bases(false);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(integral_error<1>({all[0]}, {all[0].knot_vector()},
+                                  Quadrature<1>({rule}), elements)
+                <= tolerance);
+    }
+
+    SECTION("In two directions")
+    {
+        // Degrees 2 and 1 on 5 x 3 elements
+        const std::array<BSpline, 3> all = test_bases(true);
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d[size - 1]);
+
+        REQUIRE(integral_error<2>({all[0], all[1]},
+                                  {all[0].knot_vector(), all[1].knot_vector()},
+                                  Quadrature<2>({rule, rule}), elements)
+                <= tolerance);
+    }
+}
+
+TEST_CASE("A source of one gives the integral of every function, and a "
+          "constant vector by its gradient the values at the ends of the "
+          "domain",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Degrees 2, 1 and 1 on 5 x 3 x 2 elements of the box
+    // [0, 5] x [-1, 2] x [0, 1.5]
+    const std::array<BSpline, 3> bases = test_bases(true);
+    const std::array<KnotVector, 3> knots{
+        bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const TensorBSpline<3> space(bases);
+    const Quadrature<3> quadrature({rule, rule, rule});
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d[size - 1]);
+    const DofMap<3> dofs(knots, elements);
+    const FunctionPartition<3> functions(knots, elements);
+    const auto [begin, end] = elements.owned_box();
+
+    const LinearForm<3> load_form(space, begin, end, quadrature, {{{0, 0, 0}}});
+    const LinearForm<3> gradient_form(space, begin, end, quadrature,
+                                      {{{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}});
+
+    Vector load(dofs.index_map());
+    Vector flux = load.duplicate();
+
+    // The constant vector g, one component for each term
+    const std::array<double, 3> g{1.0, -2.0, 0.5};
+
+    assemble(
+        load_form, elements, dofs,
+        [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+            values.setOnes();
+        },
+        load);
+    assemble(
+        gradient_form, elements, dofs,
+        [&g](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+            for (Eigen::Index t = 0; t < 3; ++t) {
+                values.col(t).setConstant(g[static_cast<std::size_t>(t)]);
+            }
+        },
+        flux);
+
+    load.finalize();
+    flux.finalize();
+
+    // The integral of a function is the product of those of its directions
+    const std::array<std::vector<double>, 3> integral{
+        integrals(knots[0]), integrals(knots[1]), integrals(knots[2])};
+
+    const double load_error =
+        vector_error(load, functions, [&](const std::array<int, 3>& i) {
+            return integral[0][i[0]] * integral[1][i[1]] * integral[2][i[2]];
+        });
+
+    // The integral of a derivative along a direction is the difference of
+    // the function between its two ends: one for the last function of the
+    // direction, minus one for the first and zero for the others
+    const double flux_error =
+        vector_error(flux, functions, [&](const std::array<int, 3>& i) {
+            double value = 0.0;
+
+            for (int k = 0; k < 3; ++k) {
+                const int last = knots[k].num_functions() - 1;
+                double term = g[k] * ((i[k] == last) - (i[k] == 0));
+
+                for (int l = 0; l < 3; ++l) {
+                    if (l != k) {
+                        term *= integral[l][i[l]];
+                    }
+                }
+
+                value += term;
+            }
+
+            return value;
+        });
+
+    // The functions add up to one, and their gradients to zero
+    PetscScalar load_sum = 0.0;
+    PetscScalar flux_sum = 0.0;
+    check(VecSum(load.vec(), &load_sum));
+    check(VecSum(flux.vec(), &flux_sum));
+
+    REQUIRE(load_error <= tolerance);
+    REQUIRE(flux_error <= tolerance);
+    REQUIRE_THAT(load_sum, WithinRel(5.0 * 3.0 * 1.5, tolerance));
+    REQUIRE(std::abs(flux_sum) <= 10.0 * tolerance);
+}
+
+TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    // Degrees 2 and 1 on 5 x 3 elements
+    const std::array<BSpline, 3> all = test_bases(true);
+    const std::array<BSpline, 2> bases{all[0], all[1]};
+    const std::array<KnotVector, 2> knots{bases[0].knot_vector(),
+                                          bases[1].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const TensorBSpline<2> space(bases);
+    const Quadrature<2> quadrature({rule, rule});
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d[size - 1]);
+    const DofMap<2> dofs(knots, elements);
+    const auto [begin, end] = elements.owned_box();
+    const LinearForm<2> form(space, begin, end, quadrature, {{{0, 0}}});
+
+    const auto first = [](const Eigen::MatrixXd& points,
+                          Eigen::MatrixXd& values) {
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) = std::cos(points(0, q) + 2.0 * points(1, q));
+        }
+    };
+    const auto second = [](const Eigen::MatrixXd& points,
+                           Eigen::MatrixXd& values) {
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) = points(0, q) * points(1, q) - 1.0;
+        }
+    };
+    const auto both = [](const Eigen::MatrixXd& points,
+                         Eigen::MatrixXd& values) {
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) = std::cos(points(0, q) + 2.0 * points(1, q))
+                           + points(0, q) * points(1, q) - 1.0;
+        }
+    };
+
+    // The sum of the two sources, as the reference
+    Vector reference(dofs.index_map());
+    assemble(form, elements, dofs, both, reference);
+    reference.finalize();
+
+    // One source after the other, before the values of other ranks are sent
+    Vector separate = reference.duplicate();
+    assemble(form, elements, dofs, first, separate);
+    assemble(form, elements, dofs, second, separate);
+    separate.finalize();
+
+    // The sum twice, and once more after the vector was finalized
+    Vector twice = reference.duplicate();
+    assemble(form, elements, dofs, both, twice);
+    assemble(form, elements, dofs, both, twice);
+    twice.finalize();
+
+    Vector again = reference.duplicate();
+    assemble(form, elements, dofs, both, again);
+    again.finalize();
+    assemble(form, elements, dofs, both, again);
+    again.finalize();
+
+    // Differences with the reference, which every rank computes alike
+    PetscReal norm = 0.0;
+    PetscReal separate_error = 0.0;
+    PetscReal twice_error = 0.0;
+    PetscReal again_error = 0.0;
+    check(VecNorm(reference.vec(), NORM_INFINITY, &norm));
+    check(VecAXPY(separate.vec(), -1.0, reference.vec()));
+    check(VecAXPY(twice.vec(), -2.0, reference.vec()));
+    check(VecAXPY(again.vec(), -2.0, reference.vec()));
+    check(VecNorm(separate.vec(), NORM_INFINITY, &separate_error));
+    check(VecNorm(twice.vec(), NORM_INFINITY, &twice_error));
+    check(VecNorm(again.vec(), NORM_INFINITY, &again_error));
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(separate_error <= tolerance * norm);
+    REQUIRE(twice_error <= tolerance * norm);
+    REQUIRE(again_error <= tolerance * norm);
 }
