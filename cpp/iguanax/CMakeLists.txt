@@ -5,6 +5,7 @@ add_library(iguanax
     basis/tensor_bspline.cpp
     dofs/dof_map.cpp
     dofs/function_partition.cpp
+    forms/linear_form.cpp
     forms/separable_bilinear_form.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
