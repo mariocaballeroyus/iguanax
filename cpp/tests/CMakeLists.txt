@@ -11,6 +11,7 @@ add_executable(iguanax_tests
     forms/test_separable_bilinear_form.cpp
     grid/test_cartesian_partition.cpp
     grid/test_knot_vector.cpp
+    linalg/test_linear_solver.cpp
     linalg/test_matrix.cpp
     linalg/test_vector.cpp
     quadrature/test_gauss_legendre.cpp
