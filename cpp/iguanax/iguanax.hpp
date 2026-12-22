@@ -17,6 +17,7 @@
 #include "iguanax/forms/separable_bilinear_form.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
+#include "iguanax/linalg/linear_solver.hpp"
 #include "iguanax/linalg/matrix.hpp"
 #include "iguanax/linalg/vector.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"

@@ -137,6 +137,9 @@ public:
      */
     void finalize();
 
+    /// @brief Communicator among whose ranks the matrix is distributed
+    MPI_Comm comm() const noexcept { return comm_; }
+
     /// @brief PETSc handle of the matrix, which stays owned by it
     Mat mat() const noexcept { return mat_; }
 
