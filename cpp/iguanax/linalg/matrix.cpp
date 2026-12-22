@@ -147,9 +147,12 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
     PetscCallAbort(comm_, MatAssemblyBegin(mat_, MAT_FINAL_ASSEMBLY));
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 
-    // From now on PETSc refuses any other nonzero
+    // From now on PETSc refuses any other nonzero, and keeps every one in
+    // its place when rows are zeroed, as add_row() relies on
     PetscCallAbort(
         comm_, MatSetOption(mat_, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE));
+    PetscCallAbort(comm_,
+                   MatSetOption(mat_, MAT_KEEP_NONZERO_PATTERN, PETSC_TRUE));
 
     // Blocks of values are read column by column, as Eigen stores them
     PetscCallAbort(comm_, MatSetOption(mat_, MAT_ROW_ORIENTED, PETSC_FALSE));
