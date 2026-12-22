@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -76,9 +77,10 @@ std::array<KnotVector, 2> space(int which)
             KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
 }
 
-/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<2>::MultiIndex> grids{
-    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
 /// @brief Greville abscissae of a knot vector of degree p >= 1: with them
 ///        as coefficients, the functions add up to the parameter
@@ -153,21 +155,25 @@ TEST_CASE("Each element lists its functions by their place in the local box",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
-
     // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and a
-    // grid of ranks for 1 to 4 ranks
+    // grid of ranks for each number of ranks the tests run on
     const std::array<KnotVector, 3> knots{
         KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
         KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
         KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
-    const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-        {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+    const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+        {1, {1, 1, 1}},
+        {2, {1, 2, 1}},
+        {3, {3, 1, 1}},
+        {4, {2, 1, 2}},
+        {8, {2, 2, 2}}};
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
 
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
     const DofMap<3> dof_map(knots, elements);
 
     // The functions that the rank holds, those active on its elements
@@ -262,14 +268,14 @@ TEST_CASE("A spline is evaluated on every element from local values",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const auto [knots_0, knots_1] = space(0);
     const TensorBSpline<2> basis({BSpline(knots_0), BSpline(knots_1)});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const DofMap<2> dof_map({knots_0, knots_1}, elements);
 
     // The spline u_0 + 2 u_1 has the Greville abscissae as coefficients.

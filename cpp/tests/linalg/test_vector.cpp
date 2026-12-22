@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <span>
 #include <vector>
@@ -71,9 +72,10 @@ std::array<KnotVector, 2> space()
         KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
 }
 
-/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<2>::MultiIndex> grids{
-    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
 /// @brief Integral of every function of a knot vector of degree p,
 ///        (t_{i+p+1} - t_i) / (p + 1)
@@ -191,12 +193,12 @@ TEST_CASE("The ghosts of a vector receive the values of their owners",
 
     SECTION("The functions of a space in two directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
         }
 
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids[size - 1]);
+                                             grids.at(size));
         const IndexMap map =
             FunctionPartition<2>(space(), elements).index_map();
 
@@ -241,12 +243,12 @@ TEST_CASE("A duplicate has the layout of its vector and values of its own",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const IndexMap map = FunctionPartition<2>(space(), elements).index_map();
 
     auto original = std::make_unique<Vector>(map);
@@ -306,14 +308,14 @@ TEST_CASE("A vector is assembled from the contributions of the elements",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const auto [knots_0, knots_1] = space();
     const TensorBSpline<2> basis({BSpline(knots_0), BSpline(knots_1)});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const DofMap<2> dof_map({knots_0, knots_1}, elements);
 
     Vector load(dof_map.index_map());
@@ -416,13 +418,13 @@ TEST_CASE("Ones added on every element count the elements of each function",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const std::array<KnotVector, 2> knots = space();
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const DofMap<2> dof_map(knots, elements);
     const FunctionPartition<2> functions(knots, elements);
 

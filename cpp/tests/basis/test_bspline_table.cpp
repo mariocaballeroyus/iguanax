@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -175,10 +176,6 @@ TEST_CASE("The tables of each direction give the tensor-product basis on the "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
-
     // 4 x 3 x 2 elements of different lengths, with degrees 2, 3 and 1 and
     // a double knot in direction 0
     const TensorBSpline<3> basis(
@@ -188,12 +185,21 @@ TEST_CASE("The tables of each direction give the tensor-product basis on the "
              3, {1.0, 1.0, 1.0, 1.0, 1.25, 2.0, 4.0, 4.0, 4.0, 4.0})),
          BSpline(KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5}))});
 
-    // A grid of ranks for 1 to 4 ranks
-    const std::vector<CartesianPartition<3>::MultiIndex> grids{
-        {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+    // A grid of ranks on 4 x 3 x 2 elements for each number of ranks the
+    // tests run on
+    const std::map<int, CartesianPartition<3>::MultiIndex> grids{
+        {1, {1, 1, 1}},
+        {2, {1, 2, 1}},
+        {3, {3, 1, 1}},
+        {4, {2, 1, 2}},
+        {8, {2, 2, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
 
     const CartesianPartition<3> partition(MPI_COMM_WORLD, {4, 3, 2},
-                                          grids[size - 1]);
+                                          grids.at(size));
 
     // Each rank tabulates each direction on its own range of elements, at a
     // number of points that differs from that of the active functions

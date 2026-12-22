@@ -10,8 +10,8 @@
 
 #include <array>
 #include <cmath>
+#include <map>
 #include <span>
-#include <vector>
 
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
@@ -187,10 +187,6 @@ TEST_CASE("A polynomial is integrated exactly over a grid on any number of "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
-
     // 4 x 3 x 2 elements of different lengths on [0, 3] x [1, 4] x [0, 1.5],
     // with a double knot in direction 0
     const KnotVector knots_0(
@@ -198,12 +194,21 @@ TEST_CASE("A polynomial is integrated exactly over a grid on any number of "
     const KnotVector knots_1(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0});
     const KnotVector knots_2(1, {0.0, 0.0, 0.5, 1.5, 1.5});
 
-    // A grid of ranks for 1 to 4 ranks
-    const std::vector<CartesianPartition<3>::MultiIndex> grids{
-        {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+    // A grid of ranks on 4 x 3 x 2 elements for each number of ranks the
+    // tests run on
+    const std::map<int, CartesianPartition<3>::MultiIndex> grids{
+        {1, {1, 1, 1}},
+        {2, {1, 2, 1}},
+        {3, {3, 1, 1}},
+        {4, {2, 1, 2}},
+        {8, {2, 2, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
 
     const CartesianPartition<3> partition(MPI_COMM_WORLD, {4, 3, 2},
-                                          grids[size - 1]);
+                                          grids.at(size));
 
     // 2, 3 and 4 points integrate the degrees 3, 5 and 7 exactly
     const Quadrature<3> quadrature(

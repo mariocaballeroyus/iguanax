@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -279,17 +280,18 @@ TEST_CASE("Each function belongs to the rank of the last element of its "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    // A grid of ranks on the 5 x 3 elements of the space for each number of
+    // ranks the tests run on
+    const std::array<KnotVector, 2> knots = space();
+    const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
-    // A grid of ranks on the 5 x 3 elements of the space for 1 to 4 ranks
-    const std::array<KnotVector, 2> knots = space();
-    const std::vector<CartesianPartition<2>::MultiIndex> grids{
-        {1, 1}, {2, 1}, {3, 1}, {2, 2}};
-
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const IndexMap map = FunctionPartition<2>(knots, elements).index_map();
 
     const int n_0 = knots[0].num_functions();
@@ -392,21 +394,25 @@ TEST_CASE("In three directions, the functions are numbered by the same rule",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
-
     // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and a
-    // grid of ranks for 1 to 4 ranks
+    // grid of ranks for each number of ranks the tests run on
     const std::array<KnotVector, 3> knots{
         KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
         KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
         KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
-    const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-        {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+    const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+        {1, {1, 1, 1}},
+        {2, {1, 2, 1}},
+        {3, {3, 1, 1}},
+        {4, {2, 1, 2}},
+        {8, {2, 2, 2}}};
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
 
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
     const IndexMap map = FunctionPartition<3>(knots, elements).index_map();
 
     const int n_0 = knots[0].num_functions();
@@ -561,10 +567,6 @@ TEST_CASE("The stencil of a function is the functions that share an element "
 
     SECTION("In two directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
-        }
-
         // The space of the other tests, and one of degree 3 in direction 0
         // with other repeated knots on the same 5 x 3 elements, so that the
         // ranks cut its functions elsewhere
@@ -572,11 +574,15 @@ TEST_CASE("The stencil of a function is the functions that share an element "
             KnotVector(3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 3.0, 4.0, 4.0,
                            5.0, 5.0, 5.0, 5.0}),
             KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
-        const std::vector<CartesianPartition<2>::MultiIndex> grids{
-            {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+        const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+            {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
 
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids[size - 1]);
+                                             grids.at(size));
 
         REQUIRE(stencils_match<2>(space(), space(), elements));
         REQUIRE(stencils_match<2>(other, space(), elements));
@@ -585,10 +591,6 @@ TEST_CASE("The stencil of a function is the functions that share an element "
 
     SECTION("In three directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
-        }
-
         // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and
         // degree 1 in every direction on the same elements
         const std::array<KnotVector, 3> mixed{
@@ -599,11 +601,19 @@ TEST_CASE("The stencil of a function is the functions that share an element "
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 2.0, 3.0, 3.0}),
             KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
-        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
 
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                             grids_3d[size - 1]);
+                                             grids_3d.at(size));
 
         REQUIRE(stencils_match<3>(mixed, mixed, elements));
         REQUIRE(stencils_match<3>(mixed, linear, elements));

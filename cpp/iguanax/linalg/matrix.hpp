@@ -25,8 +25,9 @@ namespace iguanax
  *
  * Each rank owns the rows of the functions it owns. A row has a nonzero in
  * every column of its stencil, the functions of the columns that share an
- * element with its own, and no other can be added. The matrix owns its
- * PETSc handle, which it destroys with itself
+ * element with its own. No other can be added, and none is removed when
+ * rows are zeroed through PETSc. The matrix owns its PETSc handle, which it
+ * destroys with itself
  *
  * Values are added by blocks with add(), from any rank that holds the rows,
  * and finalize() then brings them to the ranks that own them. PETSc reads a
