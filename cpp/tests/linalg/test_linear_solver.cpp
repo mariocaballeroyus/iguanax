@@ -1,0 +1,753 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <iguanax/assembly/assemble.hpp>
+#include <iguanax/basis/bspline.hpp>
+#include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/dofs/dof_map.hpp>
+#include <iguanax/dofs/function_partition.hpp>
+#include <iguanax/forms/linear_form.hpp>
+#include <iguanax/forms/separable_bilinear_form.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/knot_vector.hpp>
+#include <iguanax/linalg/linear_solver.hpp>
+#include <iguanax/linalg/matrix.hpp>
+#include <iguanax/linalg/vector.hpp>
+#include <iguanax/quadrature/gauss_legendre.hpp>
+#include <iguanax/quadrature/quadrature.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <Eigen/Core>
+#include <catch2/catch_test_macros.hpp>
+#include <mpi.h>
+#include <petscksp.h>
+
+using iguanax::assemble;
+using iguanax::BilinearTerm;
+using iguanax::BSpline;
+using iguanax::CartesianPartition;
+using iguanax::DofMap;
+using iguanax::FunctionPartition;
+using iguanax::GaussLegendre;
+using iguanax::KnotVector;
+using iguanax::LinearForm;
+using iguanax::LinearSolver;
+using iguanax::LinearTerm;
+using iguanax::Matrix;
+using iguanax::Quadrature;
+using iguanax::SeparableBilinearForm;
+using iguanax::TensorBSpline;
+using iguanax::Vector;
+
+namespace
+{
+
+/// @brief Error allowed in a coefficient of a direct solve, of the order
+///        of one, which the conditioning of the mass matrix amplifies
+constexpr double tolerance = 1e-11;
+
+/// @brief Number of points of the rule of every direction, which integrates
+///        exactly the products that the tests form
+constexpr int num_points = 4;
+
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    return size;
+}
+
+/// @brief Stops every rank when a PETSc call fails
+void check(PetscErrorCode code)
+{
+    PetscCallAbort(MPI_COMM_WORLD, code);
+}
+
+/// @brief Reduces a condition over the ranks: true when it holds on all
+bool on_every_rank(bool condition)
+{
+    int holds = condition ? 1 : 0;
+
+    MPI_Allreduce(MPI_IN_PLACE, &holds, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return holds == 1;
+}
+
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids_2d{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+/// @brief A grid of ranks on 5 x 3 x 2 elements for each number of ranks
+///        the tests run on
+const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{{1, {1, 1, 1}},
+                                                                {2, {1, 2, 1}},
+                                                                {3, {3, 1, 1}},
+                                                                {4, {2, 1, 2}},
+                                                                {8, {2, 2, 2}}};
+
+/// @brief Knot vectors of degrees 2, 1 and 1 on 5 x 3 x 2 elements of
+///        unequal lengths, the first with double knots, of which a space
+///        takes the first directions
+std::array<KnotVector, 3> knot_vectors()
+{
+    return {KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 1.5, 3.0, 3.0, 4.0,
+                           4.0, 5.0, 5.0, 5.0}),
+            KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+}
+
+/// @brief Knot vectors of the space of a number of directions
+template<int d> std::array<KnotVector, d> space()
+{
+    const std::array<KnotVector, 3> all = knot_vectors();
+
+    if constexpr (d == 2) {
+        return {all[0], all[1]};
+    }
+    else {
+        return all;
+    }
+}
+
+/// @brief Greville abscissa of every function of a knot vector of degree p,
+///        the mean of the knots t_{i+1} to t_{i+p}: the coefficients of the
+///        function u in the basis
+std::vector<double> greville(const KnotVector& knot_vector)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int degree = knot_vector.degree();
+    std::vector<double> abscissae(knot_vector.num_functions());
+
+    for (int i = 0; i < knot_vector.num_functions(); ++i) {
+        double sum = 0.0;
+
+        for (int j = 1; j <= degree; ++j) {
+            sum += knots[i + j];
+        }
+
+        abscissae[i] = sum / degree;
+    }
+
+    return abscissae;
+}
+
+/// @brief A function of a space: the product over the directions of
+///        a_k + b_k u_k, given by the pair (a_k, b_k) of each direction. Its
+///        coefficients are the products of its factors at the Greville
+///        abscissae
+template<int d> using Product = std::array<std::array<double, 2>, d>;
+
+/// @brief The mass system of a space, set up by every rank: its partitions,
+///        its rule and its matrix, with what the tests do on them
+template<int d> struct System
+{
+    explicit System(const CartesianPartition<d>& partition)
+        : knots(space<d>()),
+          elements(partition),
+          basis(bases()),
+          quadrature(rules()),
+          dofs(knots, elements),
+          functions(knots, elements),
+          matrix(functions, functions)
+    {
+    }
+
+    /// @brief Univariate basis of each direction
+    std::array<BSpline, d> bases() const
+    {
+        if constexpr (d == 2) {
+            return {BSpline(knots[0]), BSpline(knots[1])};
+        }
+        else {
+            return {BSpline(knots[0]), BSpline(knots[1]), BSpline(knots[2])};
+        }
+    }
+
+    /// @brief The same rule in each direction
+    static std::array<GaussLegendre, d> rules()
+    {
+        const GaussLegendre rule(num_points);
+
+        if constexpr (d == 2) {
+            return {rule, rule};
+        }
+        else {
+            return {rule, rule, rule};
+        }
+    }
+
+    /// @brief Adds the mass matrix by the rows of the functions of the rank
+    void add_mass()
+    {
+        const auto [begin, end] = elements.owned_box();
+        const SeparableBilinearForm<d> form(basis, basis, begin, end,
+                                            quadrature,
+                                            {BilinearTerm<d>{{}, {}, 1.0}});
+
+        assemble(form, functions, matrix);
+    }
+
+    /// @brief Assembles and finalizes the load vector of a function
+    void load(const Product<d>& function, Vector& vector) const
+    {
+        const auto [begin, end] = elements.owned_box();
+
+        std::vector<LinearTerm<d>> terms(1);
+        terms[0].test_orders.fill(0);
+
+        const LinearForm<d> form(basis, begin, end, quadrature, terms);
+
+        assemble(
+            form, elements, dofs,
+            [&function](const Eigen::MatrixXd& points,
+                        Eigen::MatrixXd& values) {
+                // Loop over the points q of the element
+                for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                    double value = 1.0;
+
+                    for (int k = 0; k < d; ++k) {
+                        value *= function[k][0] + function[k][1] * points(k, q);
+                    }
+
+                    values(q, 0) = value;
+                }
+            },
+            vector);
+        vector.finalize();
+    }
+
+    /// @brief Largest difference, over the functions of every rank, between
+    ///        the values of a vector and a multiple of the coefficients of
+    ///        a function
+    double error(const Vector& vector,
+                 const Product<d>& function,
+                 double multiple) const
+    {
+        std::array<std::vector<double>, d> abscissae;
+
+        for (int k = 0; k < d; ++k) {
+            abscissae[k] = greville(knots[k]);
+        }
+
+        const auto [first, last] = functions.owned_box();
+
+        PetscInt num_owned = 0;
+        const PetscScalar* owned = nullptr;
+        check(VecGetLocalSize(vector.vec(), &num_owned));
+        check(VecGetArrayRead(vector.vec(), &owned));
+
+        double largest = 0.0;
+
+        // Loop over the functions n that the rank owns, in the order of
+        // their global indices: their box with direction 0 fastest
+        for (PetscInt n = 0; n < num_owned; ++n) {
+            double exact = multiple;
+            PetscInt rest = n;
+
+            for (int k = 0; k < d; ++k) {
+                const int width = last[k] - first[k];
+                const double u = abscissae[k][first[k] + rest % width];
+
+                exact *= function[k][0] + function[k][1] * u;
+                rest /= width;
+            }
+
+            largest = std::max(largest, std::abs(owned[n] - exact));
+        }
+
+        check(VecRestoreArrayRead(vector.vec(), &owned));
+
+        MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_DOUBLE, MPI_MAX,
+                      MPI_COMM_WORLD);
+
+        return largest;
+    }
+
+    /// @brief Knot vector of each direction
+    std::array<KnotVector, d> knots;
+
+    /// @brief Partition of the elements among the ranks
+    const CartesianPartition<d>& elements;
+
+    /// @brief Basis of the space
+    TensorBSpline<d> basis;
+
+    /// @brief Rule of the elements
+    Quadrature<d> quadrature;
+
+    /// @brief Unknowns of the space on the elements of the rank
+    DofMap<d> dofs;
+
+    /// @brief Partition of the functions among the ranks
+    FunctionPartition<d> functions;
+
+    /// @brief Matrix of the space with itself
+    Matrix matrix;
+};
+
+/// @brief Largest error of the coefficients of a function that a new solver
+///        of the mass matrix gives from its load vector
+template<int d>
+double projection_error(const CartesianPartition<d>& elements,
+                        const Product<d>& function)
+{
+    System<d> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector load(system.dofs.index_map());
+    Vector solution = load.duplicate();
+
+    system.load(function, load);
+
+    LinearSolver solver(system.matrix);
+    solver.solve(load, solution);
+
+    return system.error(solution, function, 1.0);
+}
+
+/// @brief Whether a solve throws on every rank, with a reason in its
+///        message. A solve that threw on some ranks only would leave the
+///        others waiting in the next collective call, so the exception is
+///        caught on each and the outcomes reduced
+bool throws_on_every_rank(LinearSolver& solver,
+                          const Vector& right_hand_side,
+                          Vector& solution,
+                          const std::string& reason)
+{
+    bool threw = false;
+
+    try {
+        solver.solve(right_hand_side, solution);
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find(reason) != std::string::npos;
+    }
+
+    return on_every_rank(threw);
+}
+
+/// @brief The last rank zeroes its rows, diagonal included, so that a
+///        factorization meets a zero pivot there
+void zero_rows_of_last_rank(const Matrix& matrix)
+{
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    const bool is_last = rank == num_ranks() - 1;
+
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    std::vector<PetscInt> zeroed;
+
+    for (PetscInt row = first_row; is_last && row < last_row; ++row) {
+        zeroed.push_back(row);
+    }
+
+    check(MatZeroRows(matrix.mat(), std::ssize(zeroed), zeroed.data(), 0.0,
+                      nullptr, nullptr));
+}
+
+/// @brief Sets options of PETSc, given as pairs of a name and a value
+void set_options(const std::vector<std::array<std::string, 2>>& options)
+{
+    for (const std::array<std::string, 2>& option : options) {
+        check(PetscOptionsSetValue(nullptr, option[0].c_str(),
+                                   option[1].c_str()));
+    }
+}
+
+/// @brief Clears options of PETSc, so that no later test reads them
+void clear_options(const std::vector<std::array<std::string, 2>>& options)
+{
+    for (const std::array<std::string, 2>& option : options) {
+        check(PetscOptionsClearValue(nullptr, option[0].c_str()));
+    }
+}
+
+} // namespace
+
+TEST_CASE("The mass system of a function of the space gives its coefficients",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    SECTION("In two directions")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(projection_error<2>(elements, {{{1.0, 2.0}, {3.0, -1.0}}})
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(projection_error<3>(elements,
+                                    {{{1.0, 2.0}, {3.0, -1.0}, {0.5, 1.0}}})
+                <= tolerance);
+    }
+}
+
+TEST_CASE("With no options, the systems are solved by a direct method",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const Product<3> function{{{1.0, 2.0}, {3.0, -1.0}, {0.5, 1.0}}};
+
+    System<3> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector load(system.dofs.index_map());
+    Vector solution = load.duplicate();
+
+    system.load(function, load);
+
+    LinearSolver solver(system.matrix);
+    solver.solve(load, solution);
+
+    // The method, the preconditioner and the package that PETSc used
+    KSPType method = nullptr;
+    PCType preconditioner = nullptr;
+    MatSolverType package = nullptr;
+    PC pc = nullptr;
+    PetscInt num_iterations = 0;
+    PetscBool has_mumps = PETSC_FALSE;
+    check(KSPGetType(solver.ksp(), &method));
+    check(KSPGetPC(solver.ksp(), &pc));
+    check(PCGetType(pc, &preconditioner));
+    check(PCFactorGetMatSolverType(pc, &package));
+    check(KSPGetIterationNumber(solver.ksp(), &num_iterations));
+    check(PetscHasExternalPackage("mumps", &has_mumps));
+
+    // The residual b - A x, computed apart from the solver
+    Vec residual = nullptr;
+    PetscReal residual_norm = 0.0;
+    PetscReal load_norm = 0.0;
+    check(VecDuplicate(load.vec(), &residual));
+    check(MatMult(system.matrix.mat(), solution.vec(), residual));
+    check(VecAYPX(residual, -1.0, load.vec()));
+    check(VecNorm(residual, NORM_INFINITY, &residual_norm));
+    check(VecNorm(load.vec(), NORM_INFINITY, &load_norm));
+    check(VecDestroy(&residual));
+
+    REQUIRE(std::string(method) == KSPPREONLY);
+    REQUIRE(std::string(preconditioner) == PCLU);
+    REQUIRE(
+        (has_mumps == PETSC_FALSE || std::string(package) == MATSOLVERMUMPS));
+    REQUIRE(num_iterations == 1);
+    REQUIRE(load_norm > 0.0);
+    REQUIRE(residual_norm <= 1e-13 * load_norm);
+}
+
+TEST_CASE("A solver serves every right-hand side, and the new values of a "
+          "matrix assembled again",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const Product<3> first{{{1.0, 2.0}, {3.0, -1.0}, {0.5, 1.0}}};
+    const Product<3> second{{{-2.0, 0.5}, {1.0, 1.0}, {4.0, -3.0}}};
+
+    System<3> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector first_load(system.dofs.index_map());
+    Vector second_load = first_load.duplicate();
+    Vector solution = first_load.duplicate();
+
+    system.load(first, first_load);
+    system.load(second, second_load);
+
+    LinearSolver solver(system.matrix);
+
+    solver.solve(first_load, solution);
+
+    REQUIRE(system.error(solution, first, 1.0) <= tolerance);
+
+    // The solver leaves the ghosts to the caller: the local values are
+    // still those of a new vector, until they are updated
+    const std::span<const double> local = solution.local_values();
+
+    REQUIRE(on_every_rank(
+        std::ranges::all_of(local, [](double value) { return value == 0.0; })));
+
+    solution.update_ghosts();
+
+    REQUIRE(on_every_rank(std::ranges::none_of(
+        local, [](double value) { return value == 0.0; })));
+
+    // The same solver serves the second right-hand side
+    solver.solve(second_load, solution);
+
+    REQUIRE(system.error(solution, second, 1.0) <= tolerance);
+
+    // The mass matrix added once more, by rows written straight into the
+    // storage of PETSc: the solver must notice it, and halve the solution
+    system.add_mass();
+    system.matrix.finalize();
+
+    solver.solve(first_load, solution);
+
+    REQUIRE(system.error(solution, first, 0.5) <= tolerance);
+}
+
+TEST_CASE("The options of PETSc choose another method", "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const Product<2> function{{{1.0, 2.0}, {3.0, -1.0}}};
+
+    System<2> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector load(system.dofs.index_map());
+    Vector solution = load.duplicate();
+
+    system.load(function, load);
+
+    SECTION("A method and a preconditioner")
+    {
+        // Conjugate gradients with the diagonal, which does not change with
+        // the number of ranks, to a tight tolerance
+        const std::vector<std::array<std::string, 2>> options{
+            {"-ksp_type", "cg"},
+            {"-pc_type", "jacobi"},
+            {"-ksp_rtol", "1e-13"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        clear_options(options);
+
+        solver.solve(load, solution);
+
+        KSPType method = nullptr;
+        PCType preconditioner = nullptr;
+        PC pc = nullptr;
+        PetscInt num_iterations = 0;
+        check(KSPGetType(solver.ksp(), &method));
+        check(KSPGetPC(solver.ksp(), &pc));
+        check(PCGetType(pc, &preconditioner));
+        check(KSPGetIterationNumber(solver.ksp(), &num_iterations));
+
+        REQUIRE(std::string(method) == KSPCG);
+        REQUIRE(std::string(preconditioner) == PCJACOBI);
+        REQUIRE(num_iterations > 1);
+        REQUIRE(system.error(solution, function, 1.0) <= 1e-9);
+
+        // The values of the solution on entry are ignored: from the
+        // converged solution the iteration takes as many steps again
+        PetscInt num_iterations_again = 0;
+
+        solver.solve(load, solution);
+        check(KSPGetIterationNumber(solver.ksp(), &num_iterations_again));
+
+        REQUIRE(num_iterations_again == num_iterations);
+    }
+
+    SECTION("An option of the factorization reaches the direct method")
+    {
+        // Neither a method nor a preconditioner is named, so the direct
+        // solve is set, and it must be set before the options are read
+        const std::vector<std::array<std::string, 2>> options{
+            {"-pc_factor_zeropivot", "1e-30"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        clear_options(options);
+
+        KSPType method = nullptr;
+        PCType preconditioner = nullptr;
+        PC pc = nullptr;
+        PetscReal pivot = 0.0;
+        check(KSPGetType(solver.ksp(), &method));
+        check(KSPGetPC(solver.ksp(), &pc));
+        check(PCGetType(pc, &preconditioner));
+        check(PCFactorGetZeroPivot(pc, &pivot));
+
+        REQUIRE(std::string(method) == KSPPREONLY);
+        REQUIRE(std::string(preconditioner) == PCLU);
+        REQUIRE(pivot == 1e-30);
+    }
+
+    SECTION("A method alone leaves the preconditioner to PETSc")
+    {
+        const std::vector<std::array<std::string, 2>> options{
+            {"-ksp_type", "cg"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        clear_options(options);
+
+        KSPType method = nullptr;
+        PCType preconditioner = nullptr;
+        PC pc = nullptr;
+        check(KSPGetType(solver.ksp(), &method));
+        check(KSPGetPC(solver.ksp(), &pc));
+        check(PCGetType(pc, &preconditioner));
+
+        REQUIRE(std::string(method) == KSPCG);
+        REQUIRE(preconditioner != nullptr);
+        REQUIRE(std::string(preconditioner) != PCLU);
+    }
+
+    SECTION("A preconditioner alone leaves the method to PETSc")
+    {
+        const std::vector<std::array<std::string, 2>> options{
+            {"-pc_type", "jacobi"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        clear_options(options);
+
+        KSPType method = nullptr;
+        check(KSPGetType(solver.ksp(), &method));
+
+        REQUIRE(method != nullptr);
+        REQUIRE(std::string(method) != KSPPREONLY);
+    }
+}
+
+TEST_CASE("A solve that fails throws on every rank", "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const Product<2> function{{{1.0, 2.0}, {3.0, -1.0}}};
+
+    System<2> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector load(system.dofs.index_map());
+    Vector solution = load.duplicate();
+
+    system.load(function, load);
+
+    SECTION("An iteration that stops before it converges")
+    {
+        const std::vector<std::array<std::string, 2>> options{
+            {"-ksp_type", "cg"}, {"-pc_type", "jacobi"}, {"-ksp_max_it", "1"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        clear_options(options);
+
+        REQUIRE(throws_on_every_rank(solver, load, solution, "DIVERGED_ITS"));
+    }
+
+    SECTION("A factorization that fails on one rank only")
+    {
+        zero_rows_of_last_rank(system.matrix);
+
+        // Each rank factorizes its own block, at the first solve, when
+        // PETSc reads the options of the blocks
+        const std::vector<std::array<std::string, 2>> options{
+            {"-ksp_type", "preonly"},
+            {"-pc_type", "bjacobi"},
+            {"-sub_pc_type", "lu"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+
+        const bool threw =
+            throws_on_every_rank(solver, load, solution, "DIVERGED_PC_FAILED");
+
+        clear_options(options);
+
+        REQUIRE(threw);
+    }
+
+    SECTION("The direct method on a matrix with rows of zeros")
+    {
+        zero_rows_of_last_rank(system.matrix);
+
+        LinearSolver solver(system.matrix);
+
+        REQUIRE(
+            throws_on_every_rank(solver, load, solution, "DIVERGED_PC_FAILED"));
+    }
+}
+
+TEST_CASE("A matrix that is not square has no solver", "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // Degree 3 by degree 2 in direction 0, on the same 5 x 3 elements
+    const std::array<KnotVector, 2> columns = space<2>();
+    const std::array<KnotVector, 2> rows{
+        KnotVector(
+            3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.5, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0}),
+        columns[1]};
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const Matrix matrix(FunctionPartition<2>(rows, elements),
+                        FunctionPartition<2>(columns, elements));
+
+    // The sizes are the same on every rank, so all of them throw alike
+    REQUIRE_THROWS_AS(LinearSolver(matrix), std::invalid_argument);
+}

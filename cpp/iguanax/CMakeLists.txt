@@ -9,6 +9,7 @@ add_library(iguanax
     forms/separable_bilinear_form.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
+    linalg/linear_solver.cpp
     linalg/matrix.cpp
     linalg/vector.cpp
     quadrature/gauss_legendre.cpp
