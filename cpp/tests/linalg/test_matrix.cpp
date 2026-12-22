@@ -386,6 +386,92 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
     return on_every_rank(has_type) && equal == PETSC_TRUE && norm > 0.0;
 }
 
+/// @brief Whether a matrix takes whole rows again after some of its rows
+///        were zeroed through PETSc. Every rank adds to each row it owns a
+///        value that tells the row and the column, zeroes every other row
+///        it owns with a one on the diagonal, and adds the rows once more
+///        with other values. Every row must then hold its whole stencil: in
+///        a zeroed row the second values, plus one on the diagonal, and in
+///        the others the sum of both
+template<int d>
+bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
+                          const CartesianPartition<d>& elements)
+{
+    const FunctionPartition<d> functions(knots, elements);
+
+    Matrix matrix(functions, functions);
+
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    std::vector<std::int64_t> stencil;
+    std::vector<double> values;
+
+    // Loop over the two passes of rows, before and after the rows are zeroed
+    for (int pass = 0; pass < 2; ++pass) {
+        // Loop over the rows that the rank owns
+        for (PetscInt row = first_row; row < last_row; ++row) {
+            functions.stencil_of(row - first_row, functions, stencil);
+            values.resize(stencil.size());
+
+            // Loop over the columns c of the stencil
+            for (std::size_t c = 0; c < stencil.size(); ++c) {
+                values[c] = (pass + 1.0)
+                            * (1024.0 * (row + 1.0)
+                               + static_cast<double>(stencil[c] + 1));
+            }
+
+            matrix.add_row(row - first_row, values);
+        }
+
+        matrix.finalize();
+
+        if (pass == 0) {
+            // Every other row of the rank, as a Dirichlet condition would
+            std::vector<PetscInt> zeroed;
+
+            for (PetscInt row = first_row; row < last_row; row += 2) {
+                zeroed.push_back(row);
+            }
+
+            check(MatZeroRows(matrix.mat(), std::ssize(zeroed), zeroed.data(),
+                              1.0, nullptr, nullptr));
+        }
+    }
+
+    bool exact = true;
+
+    // Loop over the rows that the rank owns
+    for (PetscInt row = first_row; row < last_row; ++row) {
+        functions.stencil_of(row - first_row, functions, stencil);
+
+        const bool was_zeroed = (row - first_row) % 2 == 0;
+
+        PetscInt num_columns = 0;
+        const PetscInt* columns = nullptr;
+        const PetscScalar* held = nullptr;
+        check(MatGetRow(matrix.mat(), row, &num_columns, &columns, &held));
+
+        exact = exact && num_columns == std::ssize(stencil);
+
+        // Loop over the nonzeros c that PETSc holds in the row
+        for (PetscInt c = 0; exact && c < num_columns; ++c) {
+            const double first = 1024.0 * (row + 1.0) + (columns[c] + 1.0);
+            const double expected =
+                was_zeroed ? 2.0 * first + (columns[c] == row ? 1.0 : 0.0)
+                           : 3.0 * first;
+
+            exact = std::ranges::find(stencil, columns[c]) != stencil.end()
+                    && held[c] == expected;
+        }
+
+        check(MatRestoreRow(matrix.mat(), row, &num_columns, &columns, &held));
+    }
+
+    return on_every_rank(exact);
+}
+
 } // namespace
 
 TEST_CASE("A row has a nonzero for every function that shares an element "
@@ -546,6 +632,42 @@ TEST_CASE("A matrix of another type takes whole rows through PETSc", "[matrix]")
                                          grids[size - 1]);
 
     REQUIRE(rows_match_petsc<2>(space(1), space(2), elements, "baij"));
+}
+
+TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
+          "nonzeros",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    if (size > 4) {
+        SKIP("Written for 1 to 4 ranks");
+    }
+
+    SECTION("In two directions")
+    {
+        // Degrees 2 and 1 on 5 x 3 elements, with a double knot
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids[size - 1]);
+
+        REQUIRE(rows_survive_zeroing<2>(space(0), elements));
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 2 on 4 x 3 x 2 elements, with a double knot
+        const std::array<KnotVector, 3> knots{
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 3.0}),
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0})};
+        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d[size - 1]);
+
+        REQUIRE(rows_survive_zeroing<3>(knots, elements));
+    }
 }
 
 TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
