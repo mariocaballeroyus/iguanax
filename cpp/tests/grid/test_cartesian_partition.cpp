@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -88,19 +89,21 @@ TEST_CASE("A direction is split evenly, with the larger ranges first",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    // Start of the range of each rank of 10 elements, for each number of
+    // ranks the tests run on, and their end
+    const std::map<int, std::vector<int>> cuts{
+        {1, {0, 10}},
+        {2, {0, 5, 10}},
+        {3, {0, 4, 7, 10}},
+        {4, {0, 3, 6, 8, 10}},
+        {8, {0, 2, 4, 5, 6, 7, 8, 9, 10}},
+    };
+
+    if (!cuts.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
-    // Start of the range of each rank of 10 elements, on 1 to 4 ranks, and
-    // their end
-    const std::vector<std::vector<int>> cuts{
-        {0, 10},
-        {0, 5, 10},
-        {0, 4, 7, 10},
-        {0, 3, 6, 8, 10},
-    };
-    const std::vector<int>& expected = cuts[size - 1];
+    const std::vector<int>& expected = cuts.at(size);
 
     const CartesianPartition<1> partition(MPI_COMM_WORLD, {10}, {size});
 
@@ -127,32 +130,48 @@ TEST_CASE("Each rank owns a box of elements", "[cartesian_partition]")
 
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    // A grid of ranks on 5 x 3 elements for each number of ranks the tests
+    // run on
+    const std::map<int, MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
-    // 5 x 3 elements on a given grid of ranks, for 1 to 4 ranks
-    const std::vector<MultiIndex> grids{{1, 1}, {2, 1}, {3, 1}, {2, 2}};
-
-    // Box of each rank, as its begin and its end
-    const std::vector<std::vector<std::array<MultiIndex, 2>>> boxes{
-        {{{{0, 0}, {5, 3}}}},
-        {{{{0, 0}, {3, 3}}}, {{{3, 0}, {5, 3}}}},
-        {{{{0, 0}, {2, 3}}}, {{{2, 0}, {4, 3}}}, {{{4, 0}, {5, 3}}}},
-        {{{{0, 0}, {3, 2}}},
-         {{{3, 0}, {5, 2}}},
-         {{{0, 2}, {3, 3}}},
-         {{{3, 2}, {5, 3}}}},
+    // Box of each rank, as its begin and its end, for each number of ranks.
+    // On 8 ranks direction 0 is cut at 0, 2, 3, 4, 5 and direction 1 at
+    // 0, 2, 3, and rank r has the range r % 4 of direction 0 and r / 4 of
+    // direction 1
+    const std::map<int, std::vector<std::array<MultiIndex, 2>>> boxes{
+        {1, {{{{0, 0}, {5, 3}}}}},
+        {2, {{{{0, 0}, {3, 3}}}, {{{3, 0}, {5, 3}}}}},
+        {3, {{{{0, 0}, {2, 3}}}, {{{2, 0}, {4, 3}}}, {{{4, 0}, {5, 3}}}}},
+        {4,
+         {{{{0, 0}, {3, 2}}},
+          {{{3, 0}, {5, 2}}},
+          {{{0, 2}, {3, 3}}},
+          {{{3, 2}, {5, 3}}}}},
+        {8,
+         {{{{0, 0}, {2, 2}}},
+          {{{2, 0}, {3, 2}}},
+          {{{3, 0}, {4, 2}}},
+          {{{4, 0}, {5, 2}}},
+          {{{0, 2}, {2, 3}}},
+          {{{2, 2}, {3, 3}}},
+          {{{3, 2}, {4, 3}}},
+          {{{4, 2}, {5, 3}}}}},
     };
+    const std::vector<std::array<MultiIndex, 2>>& expected = boxes.at(size);
 
     const CartesianPartition<2> partition(MPI_COMM_WORLD, {5, 3},
-                                          grids[size - 1]);
+                                          grids.at(size));
 
     for (int rank = 0; rank < size; ++rank) {
         const auto [begin, end] = partition.box_of(rank);
 
-        REQUIRE(begin == boxes[size - 1][rank][0]);
-        REQUIRE(end == boxes[size - 1][rank][1]);
+        REQUIRE(begin == expected[rank][0]);
+        REQUIRE(end == expected[rank][1]);
     }
 }
 
@@ -307,19 +326,20 @@ TEST_CASE("Ranks evaluating their own elements cover the grid",
 
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
+    // A grid of ranks on 5 x 4 elements for each number of ranks the tests
+    // run on
+    const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
-    // A grid of ranks for 1 to 4 ranks
-    const std::vector<CartesianPartition<2>::MultiIndex> grids{
-        {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
 
     const CartesianPartition<2> partition(
         MPI_COMM_WORLD,
         {basis.bspline(0).knot_vector().num_elements(),
          basis.bspline(1).knot_vector().num_elements()},
-        grids[size - 1]);
+        grids.at(size));
 
     REQUIRE(partition.num_elements() == basis.num_elements());
 
@@ -339,16 +359,17 @@ TEST_CASE("The blocks of global indices are the ownership ranges of a PETSc "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    // A grid of ranks on 5 x 4 elements for each number of ranks the tests
+    // run on
+    const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
-    // A grid of ranks on 5 x 4 elements for 1 to 4 ranks
-    const std::vector<CartesianPartition<2>::MultiIndex> grids{
-        {1, 1}, {2, 1}, {3, 1}, {2, 2}};
-
     const CartesianPartition<2> partition(MPI_COMM_WORLD, {5, 4},
-                                          grids[size - 1]);
+                                          grids.at(size));
 
     // A vector with one entry per element, each rank holding those it owns.
     // A PETSc call that fails aborts every rank

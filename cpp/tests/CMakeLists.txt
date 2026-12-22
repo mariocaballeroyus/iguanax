@@ -29,8 +29,9 @@ target_link_libraries(iguanax_tests PRIVATE
     Catch2::Catch2
     MPI::MPI_CXX)
 
-# Run the tests on 1 to 4 ranks
-foreach(num_ranks 1 2 3 4)
+# Run the tests on 1 to 4 ranks, and on 8, which cut every direction of a
+# grid in three
+foreach(num_ranks 1 2 3 4 8)
     add_test(NAME iguanax_tests_np_${num_ranks}
              COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${num_ranks}
                      ${MPIEXEC_PREFLAGS} $<TARGET_FILE:iguanax_tests>

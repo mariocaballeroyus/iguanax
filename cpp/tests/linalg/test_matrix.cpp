@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <span>
 #include <string>
 #include <utility>
@@ -89,9 +90,10 @@ std::array<KnotVector, 2> space(int which)
             KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
 }
 
-/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<2>::MultiIndex> grids{
-    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
 /// @brief Integral of every function of a knot vector of degree p,
 ///        (t_{i+p+1} - t_i) / (p + 1)
@@ -500,8 +502,8 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
 
     SECTION("In two directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
         }
 
         // A space with itself, a velocity component with the pressure, and
@@ -513,7 +515,7 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
         CAPTURE(row_space, column_space);
 
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids[size - 1]);
+                                             grids.at(size));
 
         REQUIRE(pattern_is_exact<2>(space(row_space), space(column_space),
                                     elements));
@@ -521,10 +523,6 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
 
     SECTION("In three directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
-        }
-
         // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and
         // degree 1 in every direction on the same elements
         const std::array<KnotVector, 3> mixed{
@@ -535,11 +533,19 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 2.0, 3.0, 3.0}),
             KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
-        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
 
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                             grids_3d[size - 1]);
+                                             grids_3d.at(size));
 
         REQUIRE(pattern_is_exact<3>(mixed, mixed, elements));
         REQUIRE(pattern_is_exact<3>(mixed, linear, elements));
@@ -572,8 +578,8 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
 
     SECTION("In two directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
         }
 
         // A space with itself, a velocity component with the pressure, and
@@ -585,7 +591,7 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
         CAPTURE(row_space, column_space);
 
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids[size - 1]);
+                                             grids.at(size));
 
         REQUIRE(rows_match_petsc<2>(space(row_space), space(column_space),
                                     elements, "aij"));
@@ -593,10 +599,6 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
 
     SECTION("In three directions")
     {
-        if (size > 4) {
-            SKIP("Written for 1 to 4 ranks");
-        }
-
         // Degrees 2, 1 and 2 on 4 x 3 x 2 elements, with a double knot, and
         // degrees 1, 2 and 1 on the same elements, with another
         const std::array<KnotVector, 3> rows{
@@ -607,11 +609,19 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0}),
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0}),
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 2.0})};
-        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
 
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                             grids_3d[size - 1]);
+                                             grids_3d.at(size));
 
         REQUIRE(rows_match_petsc<3>(rows, rows, elements, "aij"));
         REQUIRE(rows_match_petsc<3>(rows, columns, elements, "aij"));
@@ -622,14 +632,14 @@ TEST_CASE("A matrix of another type takes whole rows through PETSc", "[matrix]")
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Two spaces of different continuity, whose functions the ranks cut at
     // different places
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
 
     REQUIRE(rows_match_petsc<2>(space(1), space(2), elements, "baij"));
 }
@@ -640,15 +650,15 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
-    }
-
     SECTION("In two directions")
     {
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
         // Degrees 2 and 1 on 5 x 3 elements, with a double knot
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids[size - 1]);
+                                             grids.at(size));
 
         REQUIRE(rows_survive_zeroing<2>(space(0), elements));
     }
@@ -660,11 +670,19 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0}),
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 3.0}),
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0})};
-        const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
 
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
-                                             grids_3d[size - 1]);
+                                             grids_3d.at(size));
 
         REQUIRE(rows_survive_zeroing<3>(knots, elements));
     }
@@ -674,8 +692,8 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // The mass matrix of a space, the coupling block of a velocity component
@@ -695,7 +713,7 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
         {BSpline(column_knots_0), BSpline(column_knots_1)});
 
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const DofMap<2> row_map({row_knots_0, row_knots_1}, elements);
     const DofMap<2> column_map({column_knots_0, column_knots_1}, elements);
 

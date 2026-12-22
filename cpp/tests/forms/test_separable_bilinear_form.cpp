@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <span>
 #include <utility>
 #include <vector>
@@ -54,9 +55,10 @@ int num_ranks()
     return size;
 }
 
-/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<2>::MultiIndex> grids{
-    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
 /// @brief Binomial coefficient C(n,k)
 double binomial(int n, int k)
@@ -1014,8 +1016,8 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // 5 x 3 elements of unequal lengths on [0, 4] x [1, 3]
@@ -1028,7 +1030,7 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
 
     // Each rank integrates on the elements of its box, and on no other
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids[size - 1]);
+                                         grids.at(size));
     const CartesianPartition<2>::Box box = elements.owned_box();
     const SeparableBilinearForm<2> mass_form(
         test, trial, box.begin, box.end,

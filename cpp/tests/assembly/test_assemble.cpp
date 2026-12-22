@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <span>
 #include <utility>
 #include <vector>
@@ -77,13 +78,18 @@ void check(PetscErrorCode code)
     PetscCallAbort(MPI_COMM_WORLD, code);
 }
 
-/// @brief A grid of ranks on 5 x 3 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<2>::MultiIndex> grids_2d{
-    {1, 1}, {2, 1}, {3, 1}, {2, 2}};
+/// @brief A grid of ranks on 5 x 3 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<2>::MultiIndex> grids_2d{
+    {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
 
-/// @brief A grid of ranks on 5 x 3 x 2 elements for 1 to 4 ranks
-const std::vector<CartesianPartition<3>::MultiIndex> grids_3d{
-    {1, 1, 1}, {1, 2, 1}, {3, 1, 1}, {2, 1, 2}};
+/// @brief A grid of ranks on 5 x 3 x 2 elements for each number of ranks
+///        the tests run on
+const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{{1, {1, 1, 1}},
+                                                                {2, {1, 2, 1}},
+                                                                {3, {3, 1, 1}},
+                                                                {4, {2, 1, 2}},
+                                                                {8, {2, 2, 2}}};
 
 /// @brief Basis of a degree over given breakpoints, each interior one
 ///        repeated a number of times
@@ -567,8 +573,8 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const GaussLegendre rule(num_points);
@@ -602,7 +608,7 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
         const std::array<BSpline, 3> test = test_bases(true);
         const std::array<BSpline, 3> trial = trial_bases(true);
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids_2d[size - 1]);
+                                             grids_2d.at(size));
 
         REQUIRE(
             assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
@@ -630,7 +636,7 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
                                                     trial[1].knot_vector(),
                                                     trial[2].knot_vector()};
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
-                                             grids_3d[size - 1]);
+                                             grids_3d.at(size));
 
         REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
                                   {rule, rule, rule}, elements, mass_terms<3>(),
@@ -649,8 +655,8 @@ TEST_CASE("The mass matrix adds up to the size of the domain, and the "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // The same space for both functions, on 5 x 3 x 2 elements of the box
@@ -660,7 +666,7 @@ TEST_CASE("The mass matrix adds up to the size of the domain, and the "
         bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
     const GaussLegendre rule(num_points);
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
 
     // By the matrices of the elements, and by the rows of the functions
     const bool by_rows = GENERATE(false, true);
@@ -722,8 +728,8 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Different spaces for the two functions, on 5 x 3 elements
@@ -735,7 +741,7 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
                                                 trial[1].knot_vector()};
     const GaussLegendre rule(num_points);
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids_2d[size - 1]);
+                                         grids_2d.at(size));
 
     std::vector<BilinearTerm<2>> all_terms = mass_terms<2>();
 
@@ -814,8 +820,8 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Different spaces for the two functions, on 5 x 3 x 2 elements
@@ -827,7 +833,7 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
         trial[0].knot_vector(), trial[1].knot_vector(), trial[2].knot_vector()};
     const GaussLegendre rule(num_points);
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
 
     Assembly<3> by_elements(test, trial, test_knots, trial_knots,
                             {rule, rule, rule}, elements);
@@ -884,8 +890,8 @@ TEST_CASE("The load vector of a function of the space is its mass matrix "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Degrees 2, 1 and 1 on 5 x 3 x 2 elements
@@ -894,7 +900,7 @@ TEST_CASE("The load vector of a function of the space is its mass matrix "
         bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
     const GaussLegendre rule(num_points);
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
 
     Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
 
@@ -971,8 +977,8 @@ TEST_CASE("A source of one gives the integral of every function, in one and "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     const GaussLegendre rule(num_points);
@@ -994,7 +1000,7 @@ TEST_CASE("A source of one gives the integral of every function, in one and "
         // Degrees 2 and 1 on 5 x 3 elements
         const std::array<BSpline, 3> all = test_bases(true);
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                             grids_2d[size - 1]);
+                                             grids_2d.at(size));
 
         REQUIRE(integral_error<2>({all[0], all[1]},
                                   {all[0].knot_vector(), all[1].knot_vector()},
@@ -1010,8 +1016,8 @@ TEST_CASE("A source of one gives the integral of every function, and a "
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Degrees 2, 1 and 1 on 5 x 3 x 2 elements of the box
@@ -1023,7 +1029,7 @@ TEST_CASE("A source of one gives the integral of every function, and a "
     const TensorBSpline<3> space(bases);
     const Quadrature<3> quadrature({rule, rule, rule});
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
-                                         grids_3d[size - 1]);
+                                         grids_3d.at(size));
     const DofMap<3> dofs(knots, elements);
     const FunctionPartition<3> functions(knots, elements);
     const auto [begin, end] = elements.owned_box();
@@ -1105,8 +1111,8 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
 {
     const int size = num_ranks();
 
-    if (size > 4) {
-        SKIP("Written for 1 to 4 ranks");
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
     }
 
     // Degrees 2 and 1 on 5 x 3 elements
@@ -1118,7 +1124,7 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
     const TensorBSpline<2> space(bases);
     const Quadrature<2> quadrature({rule, rule});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
-                                         grids_2d[size - 1]);
+                                         grids_2d.at(size));
     const DofMap<2> dofs(knots, elements);
     const auto [begin, end] = elements.owned_box();
     const LinearForm<2> form(space, begin, end, quadrature, {{{0, 0}}});
