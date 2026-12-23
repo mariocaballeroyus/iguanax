@@ -6,8 +6,6 @@
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
-#include <iguanax/dofs/dof_map.hpp>
-#include <iguanax/dofs/function_partition.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
@@ -16,6 +14,7 @@
 #include <iguanax/linalg/vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/function_space.hpp>
 #include <iguanax/tensor/global_index.hpp>
 
 #include <algorithm>
@@ -25,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -41,8 +41,7 @@ using iguanax::assemble;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
-using iguanax::DofMap;
-using iguanax::FunctionPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
@@ -268,8 +267,9 @@ std::vector<std::array<int, d>> functions_by_global_index(
     return functions;
 }
 
-/// @brief A form assembled by every rank: the partitions of its two spaces,
-///        their maps, the form on the box of the rank and the matrix
+/// @brief A form assembled by every rank: its two spaces on a partition of
+///        the elements, their bases and the rule, which give the form on
+///        the box of the rank, and the matrix
 template<int d> struct Assembly
 {
     Assembly(const std::array<BSpline, d>& test,
@@ -278,52 +278,46 @@ template<int d> struct Assembly
              const std::array<KnotVector, d>& trial_knots,
              const std::array<GaussLegendre, d>& rules,
              const CartesianPartition<d>& elements)
-        : test_space(test),
-          trial_space(trial),
+        : test_basis(test),
+          trial_basis(trial),
           quadrature(rules),
-          test_dofs(test_knots, elements),
-          trial_dofs(trial_knots, elements),
-          test_functions(test_knots, elements),
-          matrix(test_functions, FunctionPartition<d>(trial_knots, elements))
+          test_space(test_knots, elements),
+          trial_space(trial_knots, elements),
+          matrix(test_space, trial_space)
     {
     }
 
     /// @brief Adds a form to the matrix: its element matrices on the
     ///        elements of the rank, or the rows of the test functions that
     ///        the rank owns
-    void add(const CartesianPartition<d>& elements,
-             std::vector<BilinearTerm<d>> terms,
-             bool by_rows)
+    void add(std::vector<BilinearTerm<d>> terms, bool by_rows)
     {
-        const auto [begin, end] = elements.owned_box();
-        const SeparableBilinearForm<d> form(test_space, trial_space, begin, end,
+        const auto [begin, end] = test_space.elements().owned_box();
+        const SeparableBilinearForm<d> form(test_basis, trial_basis, begin, end,
                                             quadrature, std::move(terms));
 
         if (by_rows) {
-            assemble(form, test_functions, matrix);
+            assemble(form, test_space, matrix);
         }
         else {
-            assemble(form, elements, test_dofs, trial_dofs, matrix);
+            assemble(form, test_space, trial_space, matrix);
         }
     }
 
-    /// @brief Space of the test functions, the rows
-    TensorBSpline<d> test_space;
+    /// @brief Basis of the test functions, which the forms evaluate
+    TensorBSpline<d> test_basis;
 
-    /// @brief Space of the trial functions, the columns
-    TensorBSpline<d> trial_space;
+    /// @brief Basis of the trial functions, which the forms evaluate
+    TensorBSpline<d> trial_basis;
 
     /// @brief Rule of the elements
     Quadrature<d> quadrature;
 
-    /// @brief Unknowns of the test space on the elements of the rank
-    DofMap<d> test_dofs;
+    /// @brief Space of the test functions, the rows
+    FunctionSpace<d> test_space;
 
-    /// @brief Unknowns of the trial space on the elements of the rank
-    DofMap<d> trial_dofs;
-
-    /// @brief Partition of the test functions among the ranks
-    FunctionPartition<d> test_functions;
+    /// @brief Space of the trial functions, the columns
+    FunctionSpace<d> trial_space;
 
     /// @brief Matrix of the two spaces
     Matrix matrix;
@@ -345,7 +339,7 @@ double assembly_error(const std::array<BSpline, d>& test,
 {
     Assembly<d> assembly(test, trial, test_knots, trial_knots, rules, elements);
 
-    assembly.add(elements, terms, by_rows);
+    assembly.add(terms, by_rows);
     assembly.matrix.finalize();
 
     // Global matrix of each term in each direction
@@ -469,13 +463,13 @@ std::vector<double> greville(const KnotVector& knot_vector)
 }
 
 /// @brief Largest difference, over the functions of every rank, between the
-///        values of a vector and those expected for the functions
+///        values of a vector of a space and those expected for its functions
 double vector_error(
     const Vector& vector,
-    const FunctionPartition<3>& functions,
+    const FunctionSpace<3>& space,
     const std::function<double(const std::array<int, 3>&)>& expected)
 {
-    const auto [begin, end] = functions.owned_box();
+    const auto [begin, end] = space.owned_functions();
 
     const PetscScalar* owned = nullptr;
     check(VecGetArrayRead(vector.vec(), &owned));
@@ -509,20 +503,19 @@ double integral_error(const std::array<BSpline, d>& bases,
                       const Quadrature<d>& quadrature,
                       const CartesianPartition<d>& elements)
 {
-    const TensorBSpline<d> space(bases);
-    const DofMap<d> dofs(knots, elements);
-    const FunctionPartition<d> functions(knots, elements);
+    const TensorBSpline<d> basis(bases);
+    const FunctionSpace<d> space(knots, elements);
     const auto [begin, end] = elements.owned_box();
 
     std::vector<LinearTerm<d>> terms(1);
     terms[0].test_orders.fill(0);
 
-    const LinearForm<d> form(space, begin, end, quadrature, terms);
+    const LinearForm<d> form(basis, begin, end, quadrature, terms);
 
-    Vector load(dofs.index_map());
+    Vector load(space.index_map());
 
     assemble(
-        form, elements, dofs,
+        form, space,
         [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
             values.setOnes();
         },
@@ -535,7 +528,7 @@ double integral_error(const std::array<BSpline, d>& bases,
         integral[k] = integrals(knots[k]);
     }
 
-    const auto [first, last] = functions.owned_box();
+    const auto [first, last] = space.owned_functions();
 
     PetscInt num_owned = 0;
     const PetscScalar* owned = nullptr;
@@ -676,9 +669,8 @@ TEST_CASE("The mass matrix adds up to the size of the domain, and the "
     Assembly<3> laplacian(bases, bases, knots, knots, {rule, rule, rule},
                           elements);
 
-    mass.add(elements, mass_terms<3>(), by_rows);
-    laplacian.add(elements,
-                  {{{1, 0, 0}, {1, 0, 0}, 1.0},
+    mass.add(mass_terms<3>(), by_rows);
+    laplacian.add({{{1, 0, 0}, {1, 0, 0}, 1.0},
                    {{0, 1, 0}, {0, 1, 0}, 1.0},
                    {{0, 0, 1}, {0, 0, 1}, 1.0}},
                   by_rows);
@@ -753,7 +745,7 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
     Assembly<2> whole({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    whole.add(elements, all_terms, false);
+    whole.add(all_terms, false);
     whole.matrix.finalize();
 
     // The first form by its element matrices, and the second by them or by
@@ -766,24 +758,24 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
     Assembly<2> separate({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                          trial_knots, {rule, rule}, elements);
 
-    separate.add(elements, mass_terms<2>(), false);
-    separate.add(elements, general_terms<2>(), by_rows);
+    separate.add(mass_terms<2>(), false);
+    separate.add(general_terms<2>(), by_rows);
     separate.matrix.finalize();
 
     // The whole form twice, and once more after the matrix was finalized
     Assembly<2> twice({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    twice.add(elements, all_terms, by_rows);
-    twice.add(elements, all_terms, by_rows);
+    twice.add(all_terms, by_rows);
+    twice.add(all_terms, by_rows);
     twice.matrix.finalize();
 
     Assembly<2> again({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
                       trial_knots, {rule, rule}, elements);
 
-    again.add(elements, all_terms, by_rows);
+    again.add(all_terms, by_rows);
     again.matrix.finalize();
-    again.add(elements, all_terms, by_rows);
+    again.add(all_terms, by_rows);
     again.matrix.finalize();
 
     // No nonzero was allocated beyond those of the pattern
@@ -840,8 +832,8 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
     Assembly<3> by_rows(test, trial, test_knots, trial_knots,
                         {rule, rule, rule}, elements);
 
-    by_elements.add(elements, general_terms<3>(), false);
-    by_rows.add(elements, general_terms<3>(), true);
+    by_elements.add(general_terms<3>(), false);
+    by_rows.add(general_terms<3>(), true);
 
     // Values that each rank keeps for the rows of other ranks, before they
     // are sent
@@ -904,19 +896,19 @@ TEST_CASE("The load vector of a function of the space is its mass matrix "
 
     Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
 
-    mass.add(elements, mass_terms<3>(), true);
+    mass.add(mass_terms<3>(), true);
     mass.matrix.finalize();
 
     // The source f(u) = (1 + 2 u_0) (3 - u_1) (0.5 + u_2), linear in each
     // coordinate, is a function of the space
     const auto [begin, end] = elements.owned_box();
-    const LinearForm<3> form(mass.test_space, begin, end, mass.quadrature,
+    const LinearForm<3> form(mass.test_basis, begin, end, mass.quadrature,
                              {{{0, 0, 0}}});
 
-    Vector load(mass.test_dofs.index_map());
+    Vector load(mass.test_space.index_map());
 
     assemble(
-        form, elements, mass.test_dofs,
+        form, mass.test_space,
         [](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
             for (Eigen::Index q = 0; q < points.cols(); ++q) {
                 values(q, 0) = (1.0 + 2.0 * points(0, q)) * (3.0 - points(1, q))
@@ -936,7 +928,7 @@ TEST_CASE("The load vector of a function of the space is its mass matrix "
     Vec product = nullptr;
     check(MatCreateVecs(mass.matrix.mat(), &coefficients, &product));
 
-    const auto [first, last] = mass.test_functions.owned_box();
+    const auto [first, last] = mass.test_space.owned_functions();
 
     PetscScalar* owned = nullptr;
     check(VecGetArray(coefficients, &owned));
@@ -1026,32 +1018,31 @@ TEST_CASE("A source of one gives the integral of every function, and a "
     const std::array<KnotVector, 3> knots{
         bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
     const GaussLegendre rule(num_points);
-    const TensorBSpline<3> space(bases);
+    const TensorBSpline<3> basis(bases);
     const Quadrature<3> quadrature({rule, rule, rule});
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
                                          grids_3d.at(size));
-    const DofMap<3> dofs(knots, elements);
-    const FunctionPartition<3> functions(knots, elements);
+    const FunctionSpace<3> space(knots, elements);
     const auto [begin, end] = elements.owned_box();
 
-    const LinearForm<3> load_form(space, begin, end, quadrature, {{{0, 0, 0}}});
-    const LinearForm<3> gradient_form(space, begin, end, quadrature,
+    const LinearForm<3> load_form(basis, begin, end, quadrature, {{{0, 0, 0}}});
+    const LinearForm<3> gradient_form(basis, begin, end, quadrature,
                                       {{{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}});
 
-    Vector load(dofs.index_map());
+    Vector load(space.index_map());
     Vector flux = load.duplicate();
 
     // The constant vector g, one component for each term
     const std::array<double, 3> g{1.0, -2.0, 0.5};
 
     assemble(
-        load_form, elements, dofs,
+        load_form, space,
         [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
             values.setOnes();
         },
         load);
     assemble(
-        gradient_form, elements, dofs,
+        gradient_form, space,
         [&g](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
             for (Eigen::Index t = 0; t < 3; ++t) {
                 values.col(t).setConstant(g[static_cast<std::size_t>(t)]);
@@ -1067,7 +1058,7 @@ TEST_CASE("A source of one gives the integral of every function, and a "
         integrals(knots[0]), integrals(knots[1]), integrals(knots[2])};
 
     const double load_error =
-        vector_error(load, functions, [&](const std::array<int, 3>& i) {
+        vector_error(load, space, [&](const std::array<int, 3>& i) {
             return integral[0][i[0]] * integral[1][i[1]] * integral[2][i[2]];
         });
 
@@ -1075,7 +1066,7 @@ TEST_CASE("A source of one gives the integral of every function, and a "
     // the function between its two ends: one for the last function of the
     // direction, minus one for the first and zero for the others
     const double flux_error =
-        vector_error(flux, functions, [&](const std::array<int, 3>& i) {
+        vector_error(flux, space, [&](const std::array<int, 3>& i) {
             double value = 0.0;
 
             for (int k = 0; k < 3; ++k) {
@@ -1121,13 +1112,13 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
     const std::array<KnotVector, 2> knots{bases[0].knot_vector(),
                                           bases[1].knot_vector()};
     const GaussLegendre rule(num_points);
-    const TensorBSpline<2> space(bases);
+    const TensorBSpline<2> basis(bases);
     const Quadrature<2> quadrature({rule, rule});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids_2d.at(size));
-    const DofMap<2> dofs(knots, elements);
+    const FunctionSpace<2> space(knots, elements);
     const auto [begin, end] = elements.owned_box();
-    const LinearForm<2> form(space, begin, end, quadrature, {{{0, 0}}});
+    const LinearForm<2> form(basis, begin, end, quadrature, {{{0, 0}}});
 
     const auto first = [](const Eigen::MatrixXd& points,
                           Eigen::MatrixXd& values) {
@@ -1150,26 +1141,26 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
     };
 
     // The sum of the two sources, as the reference
-    Vector reference(dofs.index_map());
-    assemble(form, elements, dofs, both, reference);
+    Vector reference(space.index_map());
+    assemble(form, space, both, reference);
     reference.finalize();
 
     // One source after the other, before the values of other ranks are sent
     Vector separate = reference.duplicate();
-    assemble(form, elements, dofs, first, separate);
-    assemble(form, elements, dofs, second, separate);
+    assemble(form, space, first, separate);
+    assemble(form, space, second, separate);
     separate.finalize();
 
     // The sum twice, and once more after the vector was finalized
     Vector twice = reference.duplicate();
-    assemble(form, elements, dofs, both, twice);
-    assemble(form, elements, dofs, both, twice);
+    assemble(form, space, both, twice);
+    assemble(form, space, both, twice);
     twice.finalize();
 
     Vector again = reference.duplicate();
-    assemble(form, elements, dofs, both, again);
+    assemble(form, space, both, again);
     again.finalize();
-    assemble(form, elements, dofs, both, again);
+    assemble(form, space, both, again);
     again.finalize();
 
     // Differences with the reference, which every rank computes alike
@@ -1189,4 +1180,66 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
     REQUIRE(separate_error <= tolerance * norm);
     REQUIRE(twice_error <= tolerance * norm);
     REQUIRE(again_error <= tolerance * norm);
+}
+
+TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // Two spaces on the same 5 x 3 elements: 11 x 4 functions of degrees 2
+    // and 1 for the test functions, and 8 x 7 of degrees 3 and 2 for the
+    // trial ones
+    const std::array<BSpline, 3> test = test_bases(true);
+    const std::array<BSpline, 3> trial = trial_bases(true);
+    const std::array<KnotVector, 2> test_knots{test[0].knot_vector(),
+                                               test[1].knot_vector()};
+    const std::array<KnotVector, 2> trial_knots{trial[0].knot_vector(),
+                                                trial[1].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const TensorBSpline<2> test_basis({test[0], test[1]});
+    const TensorBSpline<2> trial_basis({trial[0], trial[1]});
+    const Quadrature<2> quadrature({rule, rule});
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const FunctionSpace<2> test_space(test_knots, elements);
+    const FunctionSpace<2> trial_space(trial_knots, elements);
+    const auto [begin, end] = elements.owned_box();
+
+    const SeparableBilinearForm<2> form(test_basis, trial_basis, begin, end,
+                                        quadrature, mass_terms<2>());
+    const LinearForm<2> load_form(test_basis, begin, end, quadrature,
+                                  {{{0, 0}}});
+
+    // A source of one
+    const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+        values.setOnes();
+    };
+
+    // The matrix of the form has the test functions as rows and the trial
+    // ones as columns. That of the trial space alone has other rows, and
+    // that of the test space alone has other columns
+    Matrix of_trial_space(trial_space, trial_space);
+    Matrix of_test_space(test_space, test_space);
+    Vector load_of_trial_space(trial_space.index_map());
+
+    // The two spaces differ in size, so each matrix or vector below has a
+    // wrong one
+    REQUIRE(test_space.index_map().num_global()
+            != trial_space.index_map().num_global());
+
+    // The sizes are the same on every rank, so all the ranks throw alike,
+    // before anything is added. The matrices and the vector are destroyed
+    // at the end of the test, on every rank
+    REQUIRE_THROWS_AS(assemble(form, test_space, trial_space, of_trial_space),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, test_space, trial_space, of_test_space),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, test_space, of_trial_space),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(load_form, test_space, one, load_of_trial_space),
+                      std::invalid_argument);
 }

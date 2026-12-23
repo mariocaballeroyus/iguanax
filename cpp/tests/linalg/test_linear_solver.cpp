@@ -6,8 +6,6 @@
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
-#include <iguanax/dofs/dof_map.hpp>
-#include <iguanax/dofs/function_partition.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
@@ -17,6 +15,7 @@
 #include <iguanax/linalg/vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/function_space.hpp>
 
 #include <algorithm>
 #include <array>
@@ -38,8 +37,7 @@ using iguanax::assemble;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
-using iguanax::DofMap;
-using iguanax::FunctionPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
 using iguanax::LinearForm;
@@ -111,8 +109,8 @@ std::array<KnotVector, 3> knot_vectors()
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
 }
 
-/// @brief Knot vectors of the space of a number of directions
-template<int d> std::array<KnotVector, d> space()
+/// @brief Knot vectors of the space in a number of directions
+template<int d> std::array<KnotVector, d> knot_vectors_in()
 {
     const std::array<KnotVector, 3> all = knot_vectors();
 
@@ -152,18 +150,16 @@ std::vector<double> greville(const KnotVector& knot_vector)
 ///        abscissae
 template<int d> using Product = std::array<std::array<double, 2>, d>;
 
-/// @brief The mass system of a space, set up by every rank: its partitions,
-///        its rule and its matrix, with what the tests do on them
+/// @brief The mass system of a space, set up by every rank: its space, its
+///        rule and its matrix, with what the tests do on them
 template<int d> struct System
 {
-    explicit System(const CartesianPartition<d>& partition)
-        : knots(space<d>()),
-          elements(partition),
+    explicit System(const CartesianPartition<d>& elements)
+        : knots(knot_vectors_in<d>()),
           basis(bases()),
           quadrature(rules()),
-          dofs(knots, elements),
-          functions(knots, elements),
-          matrix(functions, functions)
+          space(knots, elements),
+          matrix(space, space)
     {
     }
 
@@ -194,18 +190,18 @@ template<int d> struct System
     /// @brief Adds the mass matrix by the rows of the functions of the rank
     void add_mass()
     {
-        const auto [begin, end] = elements.owned_box();
+        const auto [begin, end] = space.elements().owned_box();
         const SeparableBilinearForm<d> form(basis, basis, begin, end,
                                             quadrature,
                                             {BilinearTerm<d>{{}, {}, 1.0}});
 
-        assemble(form, functions, matrix);
+        assemble(form, space, matrix);
     }
 
     /// @brief Assembles and finalizes the load vector of a function
     void load(const Product<d>& function, Vector& vector) const
     {
-        const auto [begin, end] = elements.owned_box();
+        const auto [begin, end] = space.elements().owned_box();
 
         std::vector<LinearTerm<d>> terms(1);
         terms[0].test_orders.fill(0);
@@ -213,7 +209,7 @@ template<int d> struct System
         const LinearForm<d> form(basis, begin, end, quadrature, terms);
 
         assemble(
-            form, elements, dofs,
+            form, space,
             [&function](const Eigen::MatrixXd& points,
                         Eigen::MatrixXd& values) {
                 // Loop over the points q of the element
@@ -244,7 +240,7 @@ template<int d> struct System
             abscissae[k] = greville(knots[k]);
         }
 
-        const auto [first, last] = functions.owned_box();
+        const auto [first, last] = space.owned_functions();
 
         PetscInt num_owned = 0;
         const PetscScalar* owned = nullptr;
@@ -281,20 +277,14 @@ template<int d> struct System
     /// @brief Knot vector of each direction
     std::array<KnotVector, d> knots;
 
-    /// @brief Partition of the elements among the ranks
-    const CartesianPartition<d>& elements;
-
     /// @brief Basis of the space
     TensorBSpline<d> basis;
 
     /// @brief Rule of the elements
     Quadrature<d> quadrature;
 
-    /// @brief Unknowns of the space on the elements of the rank
-    DofMap<d> dofs;
-
-    /// @brief Partition of the functions among the ranks
-    FunctionPartition<d> functions;
+    /// @brief Space of the functions, on the partition of its elements
+    FunctionSpace<d> space;
 
     /// @brief Matrix of the space with itself
     Matrix matrix;
@@ -311,7 +301,7 @@ double projection_error(const CartesianPartition<d>& elements,
     system.add_mass();
     system.matrix.finalize();
 
-    Vector load(system.dofs.index_map());
+    Vector load(system.space.index_map());
     Vector solution = load.duplicate();
 
     system.load(function, load);
@@ -435,7 +425,7 @@ TEST_CASE("With no options, the systems are solved by a direct method",
     system.add_mass();
     system.matrix.finalize();
 
-    Vector load(system.dofs.index_map());
+    Vector load(system.space.index_map());
     Vector solution = load.duplicate();
 
     system.load(function, load);
@@ -497,7 +487,7 @@ TEST_CASE("A solver serves every right-hand side, and the new values of a "
     system.add_mass();
     system.matrix.finalize();
 
-    Vector first_load(system.dofs.index_map());
+    Vector first_load(system.space.index_map());
     Vector second_load = first_load.duplicate();
     Vector solution = first_load.duplicate();
 
@@ -554,7 +544,7 @@ TEST_CASE("The options of PETSc choose another method", "[linear_solver]")
     system.add_mass();
     system.matrix.finalize();
 
-    Vector load(system.dofs.index_map());
+    Vector load(system.space.index_map());
     Vector solution = load.duplicate();
 
     system.load(function, load);
@@ -678,7 +668,7 @@ TEST_CASE("A solve that fails throws on every rank", "[linear_solver]")
     system.add_mass();
     system.matrix.finalize();
 
-    Vector load(system.dofs.index_map());
+    Vector load(system.space.index_map());
     Vector solution = load.duplicate();
 
     system.load(function, load);
@@ -737,16 +727,17 @@ TEST_CASE("A matrix that is not square has no solver", "[linear_solver]")
     }
 
     // Degree 3 by degree 2 in direction 0, on the same 5 x 3 elements
-    const std::array<KnotVector, 2> columns = space<2>();
-    const std::array<KnotVector, 2> rows{
+    const std::array<KnotVector, 2> column_knots = knot_vectors_in<2>();
+    const std::array<KnotVector, 2> row_knots{
         KnotVector(
             3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.5, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0}),
-        columns[1]};
+        column_knots[1]};
 
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids_2d.at(size));
-    const Matrix matrix(FunctionPartition<2>(rows, elements),
-                        FunctionPartition<2>(columns, elements));
+    const FunctionSpace<2> rows(row_knots, elements);
+    const FunctionSpace<2> columns(column_knots, elements);
+    const Matrix matrix(rows, columns);
 
     // The sizes are the same on every rank, so all of them throw alike
     REQUIRE_THROWS_AS(LinearSolver(matrix), std::invalid_argument);
