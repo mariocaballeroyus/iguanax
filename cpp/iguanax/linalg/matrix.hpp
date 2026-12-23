@@ -15,6 +15,7 @@
 #include <petscmat.h>
 
 #include "iguanax/dofs/function_partition.hpp"
+#include "iguanax/spaces/function_space.hpp"
 
 namespace iguanax
 {
@@ -76,6 +77,35 @@ public:
     template<int d> requires(d >= 1 && d <= 3)
     Matrix(const FunctionPartition<d>& rows,
            const FunctionPartition<d>& columns);
+
+    /**
+     * @brief Creates the matrix of two function spaces, assembled with a
+     *        zero in every nonzero
+     *
+     * The nonzeros of every row are counted from its stencil, so the matrix
+     * is preallocated exactly and nothing is communicated. The local
+     * indices of its rows and columns are those of the index maps of the
+     * two spaces. Its type is AIJ unless the PETSc options choose another
+     *
+     * For add_row(), the place of each nonzero is kept for the rows with
+     * nonzeros in the columns of other ranks, which PETSc does not hold in
+     * the order of their stencils
+     *
+     * @tparam d Number of parametric directions, from 1 to 3
+     *
+     * @param rows Space of the rows
+     * @param columns Space of the columns
+     *
+     * @throws std::invalid_argument If the two spaces do not have the same
+     *         elements, partitioned alike
+     *
+     * @pre PETSc is initialized, and the communicator of @p rows, on which
+     *      the matrix lives, stays valid for its lifetime
+     *
+     * @note Collective
+     */
+    template<int d> requires(d >= 1 && d <= 3)
+    Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns);
 
     Matrix(const Matrix&) = delete;
     Matrix& operator=(const Matrix&) = delete;
@@ -144,6 +174,16 @@ public:
     Mat mat() const noexcept { return mat_; }
 
 private:
+    /**
+     * @brief Creates the PETSc matrix of some rows and columns
+     *
+     * @tparam Rows Source of the rows, which gives their index map and the
+     *         stencil of each one in the columns
+     * @tparam Columns Source of the columns, which gives their index map
+     */
+    template<typename Rows, typename Columns>
+    void create(const Rows& rows, const Columns& columns);
+
     /// @brief Communicator among whose ranks the matrix is distributed
     MPI_Comm comm_;
 
