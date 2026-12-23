@@ -23,19 +23,6 @@ namespace iguanax
 {
 
 template<int d> requires(d >= 1 && d <= 3)
-Matrix::Matrix(const FunctionPartition<d>& rows,
-               const FunctionPartition<d>& columns)
-    : comm_(MPI_COMM_NULL),
-      mat_(nullptr),
-      diagonal_(nullptr),
-      off_diagonal_(nullptr),
-      diagonal_values_(nullptr),
-      off_diagonal_values_(nullptr)
-{
-    create(rows, columns);
-}
-
-template<int d> requires(d >= 1 && d <= 3)
 Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
     : comm_(MPI_COMM_NULL),
       mat_(nullptr),
@@ -51,12 +38,6 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
             "the two spaces must have the same elements");
     }
 
-    create(rows, columns);
-}
-
-template<typename Rows, typename Columns>
-void Matrix::create(const Rows& rows, const Columns& columns)
-{
     const IndexMap& row_map = rows.index_map();
     const IndexMap& column_map = columns.index_map();
 
@@ -468,12 +449,6 @@ void Matrix::finalize()
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 }
 
-template Matrix::Matrix(const FunctionPartition<1>&,
-                        const FunctionPartition<1>&);
-template Matrix::Matrix(const FunctionPartition<2>&,
-                        const FunctionPartition<2>&);
-template Matrix::Matrix(const FunctionPartition<3>&,
-                        const FunctionPartition<3>&);
 template Matrix::Matrix(const FunctionSpace<1>&, const FunctionSpace<1>&);
 template Matrix::Matrix(const FunctionSpace<2>&, const FunctionSpace<2>&);
 template Matrix::Matrix(const FunctionSpace<3>&, const FunctionSpace<3>&);

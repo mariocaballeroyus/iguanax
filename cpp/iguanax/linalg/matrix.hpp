@@ -14,7 +14,6 @@
 #include <mpi.h>
 #include <petscmat.h>
 
-#include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/spaces/function_space.hpp"
 
 namespace iguanax
@@ -22,7 +21,7 @@ namespace iguanax
 
 /**
  * @brief Sparse matrix between two spaces, distributed among the ranks as
- *        the partitions of their functions say
+ *        their functions are
  *
  * Each rank owns the rows of the functions it owns. A row has a nonzero in
  * every column of its stencil, the functions of the columns that share an
@@ -48,36 +47,6 @@ namespace iguanax
 class Matrix
 {
 public:
-    /**
-     * @brief Creates the matrix of a pair of tensor-product spline spaces,
-     *        assembled with a zero in every nonzero
-     *
-     * The nonzeros of every row are counted from its stencil, so the matrix
-     * is preallocated exactly and nothing is communicated. The local
-     * indices of its rows and columns are those of the index maps of the
-     * two partitions. Its type is AIJ unless the PETSc options choose
-     * another
-     *
-     * For add_row(), the place of each nonzero is kept for the rows with
-     * nonzeros in the columns of other ranks, which PETSc does not hold in
-     * the order of their stencils
-     *
-     * @tparam d Number of parametric directions, from 1 to 3
-     *
-     * @param rows Partition of the functions of the space of the rows
-     * @param columns Partition of the functions of the space of the columns
-     *
-     * @pre @p rows and @p columns partition their functions after the same
-     *      elements
-     * @pre PETSc is initialized, and the communicator stays valid for the
-     *      lifetime of the matrix
-     *
-     * @note Collective
-     */
-    template<int d> requires(d >= 1 && d <= 3)
-    Matrix(const FunctionPartition<d>& rows,
-           const FunctionPartition<d>& columns);
-
     /**
      * @brief Creates the matrix of two function spaces, assembled with a
      *        zero in every nonzero
@@ -151,7 +120,7 @@ public:
      * @param row Number of the row among those that the calling rank owns,
      *        in the order of their global indices
      * @param values Value for each column of the stencil of the row, in the
-     *        order of FunctionPartition::stencil_of()
+     *        order of FunctionSpace::stencil_of()
      *
      * @pre @p row lies in [0, number of rows that the calling rank owns)
      * @pre @p values has the size of the stencil of the row
@@ -174,16 +143,6 @@ public:
     Mat mat() const noexcept { return mat_; }
 
 private:
-    /**
-     * @brief Creates the PETSc matrix of some rows and columns
-     *
-     * @tparam Rows Source of the rows, which gives their index map and the
-     *         stencil of each one in the columns
-     * @tparam Columns Source of the columns, which gives their index map
-     */
-    template<typename Rows, typename Columns>
-    void create(const Rows& rows, const Columns& columns);
-
     /// @brief Communicator among whose ranks the matrix is distributed
     MPI_Comm comm_;
 
