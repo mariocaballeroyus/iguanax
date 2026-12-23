@@ -11,6 +11,7 @@
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/function_space.hpp>
 #include <iguanax/tensor/kronecker_product.hpp>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::BSplineTable;
 using iguanax::CartesianPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
 using iguanax::kronecker_product;
@@ -1056,4 +1059,138 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
                   MPI_COMM_WORLD);
 
     REQUIRE_THAT(domain_size, WithinRel(4.0 * 2.0, tolerance));
+}
+
+TEST_CASE("The form of two spaces is the form of their bases on the elements "
+          "of the rank",
+          "[separable_bilinear_form]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // 5 x 3 elements of unequal lengths, with other degrees and continuity
+    // for the trial functions
+    const std::vector<double> breakpoints_0{0.0, 0.5, 1.5, 2.0, 3.5, 4.0};
+    const std::vector<double> breakpoints_1{1.0, 1.25, 2.0, 3.0};
+    const std::array<BSpline, 2> test{basis_over(2, breakpoints_0, 1),
+                                      basis_over(3, breakpoints_1, 2)};
+    const std::array<BSpline, 2> trial{basis_over(3, breakpoints_0, 2),
+                                       basis_over(1, breakpoints_1, 1)};
+    const Quadrature<2> quadrature({GaussLegendre(4), GaussLegendre(3)});
+    const std::vector<BilinearTerm<2>> terms{{{0, 0}, {0, 0}, 1.0},
+                                             {{1, 0}, {0, 1}, -2.0}};
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+    const FunctionSpace<2> test_space(
+        {test[0].knot_vector(), test[1].knot_vector()}, elements);
+    const FunctionSpace<2> trial_space(
+        {trial[0].knot_vector(), trial[1].knot_vector()}, elements);
+
+    // The form of the spaces, and that of bases built apart on the box of
+    // elements that the rank owns
+    const CartesianPartition<2>::Box box = elements.owned_box();
+    const SeparableBilinearForm<2> of_spaces(test_space, trial_space,
+                                             quadrature, terms);
+    const SeparableBilinearForm<2> of_bases(TensorBSpline<2>(test),
+                                            TensorBSpline<2>(trial), box.begin,
+                                            box.end, quadrature, terms);
+
+    // Both integrate alike, so their values are equal to the last bit
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd matrix;
+    Eigen::MatrixXd expected_matrix;
+    int same_matrices = 1;
+
+    // Loop over the elements e_1 of the box along direction 1
+    for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
+        // Loop over the elements e_0 of the box along direction 0
+        for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
+            of_spaces.matrix_on({e_0, e_1}, workspace, matrix);
+            of_bases.matrix_on({e_0, e_1}, workspace, expected_matrix);
+
+            if (matrix.rows() != expected_matrix.rows()
+                || matrix.cols() != expected_matrix.cols()
+                || matrix != expected_matrix) {
+                same_matrices = 0;
+            }
+        }
+    }
+
+    const auto [first, last] = test_space.owned_functions();
+    std::vector<double> row;
+    std::vector<double> expected_row;
+    int same_rows = 1;
+
+    // Loop over the functions i_1 that the rank owns along direction 1
+    for (int i_1 = first[1]; i_1 < last[1]; ++i_1) {
+        // Loop over the functions i_0 that the rank owns along direction 0
+        for (int i_0 = first[0]; i_0 < last[0]; ++i_0) {
+            of_spaces.row_of({i_0, i_1}, row);
+            of_bases.row_of({i_0, i_1}, expected_row);
+
+            if (row != expected_row) {
+                same_rows = 0;
+            }
+        }
+    }
+
+    // Reduced across the ranks before asserting, so that all agree
+    MPI_Allreduce(MPI_IN_PLACE, &same_matrices, 1, MPI_INT, MPI_LAND,
+                  MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &same_rows, 1, MPI_INT, MPI_LAND,
+                  MPI_COMM_WORLD);
+
+    REQUIRE(same_matrices == 1);
+    REQUIRE(same_rows == 1);
+}
+
+TEST_CASE("The form of two spaces on other elements is refused",
+          "[separable_bilinear_form]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // A test space on 5 x 3 elements, and trial spaces with a breakpoint of
+    // the first direction moved, or with an element less in the second one
+    const std::vector<double> breakpoints_0{0.0, 0.5, 1.5, 2.0, 3.5, 4.0};
+    const std::vector<double> moved_0{0.0, 0.5, 1.5, 2.25, 3.5, 4.0};
+    const std::vector<double> breakpoints_1{1.0, 1.25, 2.0, 3.0};
+    const std::vector<double> fewer_1{1.0, 2.0, 3.0};
+    const Quadrature<2> quadrature({GaussLegendre(4), GaussLegendre(3)});
+    const std::vector<BilinearTerm<2>> terms{{{0, 0}, {0, 0}, 1.0}};
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+    const CartesianPartition<2> fewer_elements(MPI_COMM_WORLD, {5, 2},
+                                               grids.at(size));
+    const FunctionSpace<2> test({basis_over(2, breakpoints_0, 1).knot_vector(),
+                                 basis_over(3, breakpoints_1, 2).knot_vector()},
+                                elements);
+    const FunctionSpace<2> same({basis_over(3, breakpoints_0, 2).knot_vector(),
+                                 basis_over(1, breakpoints_1, 1).knot_vector()},
+                                elements);
+    const FunctionSpace<2> moved(
+        {basis_over(3, moved_0, 2).knot_vector(),
+         basis_over(1, breakpoints_1, 1).knot_vector()},
+        elements);
+    const FunctionSpace<2> fewer({basis_over(3, breakpoints_0, 2).knot_vector(),
+                                  basis_over(1, fewer_1, 1).knot_vector()},
+                                 fewer_elements);
+
+    // The elements of the spaces are the same on every rank, so all the
+    // ranks throw alike, before anything is integrated
+    REQUIRE_NOTHROW(SeparableBilinearForm<2>(test, same, quadrature, terms));
+    REQUIRE_THROWS_AS(SeparableBilinearForm<2>(test, moved, quadrature, terms),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(SeparableBilinearForm<2>(test, fewer, quadrature, terms),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(SeparableBilinearForm<2>(fewer, test, quadrature, terms),
+                      std::invalid_argument);
 }

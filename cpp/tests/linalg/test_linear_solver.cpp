@@ -4,8 +4,6 @@
  */
 
 #include <iguanax/assembly/assemble.hpp>
-#include <iguanax/basis/bspline.hpp>
-#include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
@@ -35,7 +33,6 @@
 
 using iguanax::assemble;
 using iguanax::BilinearTerm;
-using iguanax::BSpline;
 using iguanax::CartesianPartition;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
@@ -46,7 +43,6 @@ using iguanax::LinearTerm;
 using iguanax::Matrix;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
-using iguanax::TensorBSpline;
 using iguanax::Vector;
 
 namespace
@@ -156,22 +152,10 @@ template<int d> struct System
 {
     explicit System(const CartesianPartition<d>& elements)
         : knots(knot_vectors_in<d>()),
-          basis(bases()),
           quadrature(rules()),
           space(knots, elements),
           matrix(space, space)
     {
-    }
-
-    /// @brief Univariate basis of each direction
-    std::array<BSpline, d> bases() const
-    {
-        if constexpr (d == 2) {
-            return {BSpline(knots[0]), BSpline(knots[1])};
-        }
-        else {
-            return {BSpline(knots[0]), BSpline(knots[1]), BSpline(knots[2])};
-        }
     }
 
     /// @brief The same rule in each direction
@@ -190,9 +174,7 @@ template<int d> struct System
     /// @brief Adds the mass matrix by the rows of the functions of the rank
     void add_mass()
     {
-        const auto [begin, end] = space.elements().owned_box();
-        const SeparableBilinearForm<d> form(basis, basis, begin, end,
-                                            quadrature,
+        const SeparableBilinearForm<d> form(space, space, quadrature,
                                             {BilinearTerm<d>{{}, {}, 1.0}});
 
         assemble(form, space, matrix);
@@ -201,12 +183,10 @@ template<int d> struct System
     /// @brief Assembles and finalizes the load vector of a function
     void load(const Product<d>& function, Vector& vector) const
     {
-        const auto [begin, end] = space.elements().owned_box();
-
         std::vector<LinearTerm<d>> terms(1);
         terms[0].test_orders.fill(0);
 
-        const LinearForm<d> form(basis, begin, end, quadrature, terms);
+        const LinearForm<d> form(space, quadrature, terms);
 
         assemble(
             form, space,
@@ -276,9 +256,6 @@ template<int d> struct System
 
     /// @brief Knot vector of each direction
     std::array<KnotVector, d> knots;
-
-    /// @brief Basis of the space
-    TensorBSpline<d> basis;
 
     /// @brief Rule of the elements
     Quadrature<d> quadrature;

@@ -6,9 +6,11 @@
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/forms/linear_form.hpp>
+#include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/function_space.hpp>
 #include <iguanax/tensor/kronecker_product.hpp>
 
 #include <algorithm>
@@ -21,9 +23,12 @@
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <mpi.h>
 
 using Catch::Matchers::WithinRel;
 using iguanax::BSpline;
+using iguanax::CartesianPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
 using iguanax::kronecker_product;
@@ -343,4 +348,82 @@ TEST_CASE("With a source of one, a form integrates the functions and their "
     REQUIRE_THAT(integrals.sum(), WithinRel(0.25, tolerance));
     REQUIRE(derivatives.cwiseAbs().maxCoeff() > 1e-3);
     REQUIRE(std::abs(derivatives.sum()) <= tolerance);
+}
+
+TEST_CASE("The form of a space is the form of its basis on the elements of "
+          "the rank",
+          "[linear_form]")
+{
+    int size = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    if (size > 8) {
+        SKIP("Written for at most 8 ranks");
+    }
+
+    // Degrees 2 and 3 on 8 x 3 elements of unequal lengths, the first
+    // direction with double knots and cut among the ranks, which 3 of them
+    // do not split evenly
+    const std::array<BSpline, 2> bsplines{
+        basis_over(2, {0.0, 0.5, 1.5, 2.0, 3.0, 3.25, 4.0, 6.0, 7.0}, 2),
+        basis_over(3, {-1.0, 0.0, 0.25, 2.0}, 1)};
+    const Quadrature<2> quadrature({GaussLegendre(3), GaussLegendre(4)});
+    const std::vector<LinearTerm<2>> terms{{{0, 0}}, {{1, 0}}, {{0, 2}}};
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {8, 3}, {size, 1});
+    const FunctionSpace<2> space(
+        {bsplines[0].knot_vector(), bsplines[1].knot_vector()}, elements);
+
+    // The form of the space, and that of a basis built apart on the box of
+    // elements that the rank owns
+    const CartesianPartition<2>::Box box = elements.owned_box();
+    const LinearForm<2> of_space(space, quadrature, terms);
+    const LinearForm<2> of_basis(TensorBSpline<2>(bsplines), box.begin, box.end,
+                                 quadrature, terms);
+
+    // Both tabulate alike, so their values are equal to the last bit
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd expected_points;
+    Eigen::MatrixXd values;
+    std::array<Eigen::VectorXd, 2> workspace;
+    Eigen::VectorXd vector;
+    Eigen::VectorXd expected_vector;
+    int same_points = 1;
+    int same_vectors = 1;
+
+    // Loop over the elements e_1 of the box along direction 1
+    for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
+        // Loop over the elements e_0 of the box along direction 0
+        for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
+            of_space.points_on({e_0, e_1}, points);
+            of_basis.points_on({e_0, e_1}, expected_points);
+
+            if (points.rows() != expected_points.rows()
+                || points.cols() != expected_points.cols()
+                || points != expected_points) {
+                same_points = 0;
+            }
+
+            values.resize(expected_points.cols(), of_basis.num_terms());
+            sources_at(expected_points, values);
+
+            of_space.vector_on({e_0, e_1}, values, workspace, vector);
+            of_basis.vector_on({e_0, e_1}, values, workspace, expected_vector);
+
+            if (vector.size() != expected_vector.size()
+                || vector != expected_vector) {
+                same_vectors = 0;
+            }
+        }
+    }
+
+    // Reduced across the ranks before asserting, so that all agree
+    MPI_Allreduce(MPI_IN_PLACE, &same_points, 1, MPI_INT, MPI_LAND,
+                  MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &same_vectors, 1, MPI_INT, MPI_LAND,
+                  MPI_COMM_WORLD);
+
+    REQUIRE(of_space.num_terms() == 3);
+    REQUIRE(same_points == 1);
+    REQUIRE(same_vectors == 1);
 }

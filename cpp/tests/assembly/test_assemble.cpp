@@ -268,19 +268,15 @@ std::vector<std::array<int, d>> functions_by_global_index(
 }
 
 /// @brief A form assembled by every rank: its two spaces on a partition of
-///        the elements, their bases and the rule, which give the form on
-///        the box of the rank, and the matrix
+///        the elements and the rule, which give the form on the elements of
+///        the rank, and the matrix
 template<int d> struct Assembly
 {
-    Assembly(const std::array<BSpline, d>& test,
-             const std::array<BSpline, d>& trial,
-             const std::array<KnotVector, d>& test_knots,
+    Assembly(const std::array<KnotVector, d>& test_knots,
              const std::array<KnotVector, d>& trial_knots,
              const std::array<GaussLegendre, d>& rules,
              const CartesianPartition<d>& elements)
-        : test_basis(test),
-          trial_basis(trial),
-          quadrature(rules),
+        : quadrature(rules),
           test_space(test_knots, elements),
           trial_space(trial_knots, elements),
           matrix(test_space, trial_space)
@@ -292,9 +288,8 @@ template<int d> struct Assembly
     ///        the rank owns
     void add(std::vector<BilinearTerm<d>> terms, bool by_rows)
     {
-        const auto [begin, end] = test_space.elements().owned_box();
-        const SeparableBilinearForm<d> form(test_basis, trial_basis, begin, end,
-                                            quadrature, std::move(terms));
+        const SeparableBilinearForm<d> form(test_space, trial_space, quadrature,
+                                            std::move(terms));
 
         if (by_rows) {
             assemble(form, test_space, matrix);
@@ -303,12 +298,6 @@ template<int d> struct Assembly
             assemble(form, test_space, trial_space, matrix);
         }
     }
-
-    /// @brief Basis of the test functions, which the forms evaluate
-    TensorBSpline<d> test_basis;
-
-    /// @brief Basis of the trial functions, which the forms evaluate
-    TensorBSpline<d> trial_basis;
 
     /// @brief Rule of the elements
     Quadrature<d> quadrature;
@@ -337,7 +326,7 @@ double assembly_error(const std::array<BSpline, d>& test,
                       const std::vector<BilinearTerm<d>>& terms,
                       bool by_rows)
 {
-    Assembly<d> assembly(test, trial, test_knots, trial_knots, rules, elements);
+    Assembly<d> assembly(test_knots, trial_knots, rules, elements);
 
     assembly.add(terms, by_rows);
     assembly.matrix.finalize();
@@ -498,19 +487,16 @@ double vector_error(
 ///        load vector of a source of one and the integrals of the functions,
 ///        the products of those of their directions
 template<int d>
-double integral_error(const std::array<BSpline, d>& bases,
-                      const std::array<KnotVector, d>& knots,
+double integral_error(const std::array<KnotVector, d>& knots,
                       const Quadrature<d>& quadrature,
                       const CartesianPartition<d>& elements)
 {
-    const TensorBSpline<d> basis(bases);
     const FunctionSpace<d> space(knots, elements);
-    const auto [begin, end] = elements.owned_box();
 
     std::vector<LinearTerm<d>> terms(1);
     terms[0].test_orders.fill(0);
 
-    const LinearForm<d> form(basis, begin, end, quadrature, terms);
+    const LinearForm<d> form(space, quadrature, terms);
 
     Vector load(space.index_map());
 
@@ -665,9 +651,8 @@ TEST_CASE("The mass matrix adds up to the size of the domain, and the "
     const bool by_rows = GENERATE(false, true);
     CAPTURE(by_rows);
 
-    Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
-    Assembly<3> laplacian(bases, bases, knots, knots, {rule, rule, rule},
-                          elements);
+    Assembly<3> mass(knots, knots, {rule, rule, rule}, elements);
+    Assembly<3> laplacian(knots, knots, {rule, rule, rule}, elements);
 
     mass.add(mass_terms<3>(), by_rows);
     laplacian.add({{{1, 0, 0}, {1, 0, 0}, 1.0},
@@ -742,8 +727,7 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
     }
 
     // The form of all the terms by its element matrices, as the reference
-    Assembly<2> whole({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
-                      trial_knots, {rule, rule}, elements);
+    Assembly<2> whole(test_knots, trial_knots, {rule, rule}, elements);
 
     whole.add(all_terms, false);
     whole.matrix.finalize();
@@ -755,23 +739,20 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
 
     // The two forms, one after the other, before the rows of other ranks
     // are sent
-    Assembly<2> separate({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
-                         trial_knots, {rule, rule}, elements);
+    Assembly<2> separate(test_knots, trial_knots, {rule, rule}, elements);
 
     separate.add(mass_terms<2>(), false);
     separate.add(general_terms<2>(), by_rows);
     separate.matrix.finalize();
 
     // The whole form twice, and once more after the matrix was finalized
-    Assembly<2> twice({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
-                      trial_knots, {rule, rule}, elements);
+    Assembly<2> twice(test_knots, trial_knots, {rule, rule}, elements);
 
     twice.add(all_terms, by_rows);
     twice.add(all_terms, by_rows);
     twice.matrix.finalize();
 
-    Assembly<2> again({test[0], test[1]}, {trial[0], trial[1]}, test_knots,
-                      trial_knots, {rule, rule}, elements);
+    Assembly<2> again(test_knots, trial_knots, {rule, rule}, elements);
 
     again.add(all_terms, by_rows);
     again.matrix.finalize();
@@ -827,10 +808,9 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
                                          grids_3d.at(size));
 
-    Assembly<3> by_elements(test, trial, test_knots, trial_knots,
-                            {rule, rule, rule}, elements);
-    Assembly<3> by_rows(test, trial, test_knots, trial_knots,
-                        {rule, rule, rule}, elements);
+    Assembly<3> by_elements(test_knots, trial_knots, {rule, rule, rule},
+                            elements);
+    Assembly<3> by_rows(test_knots, trial_knots, {rule, rule, rule}, elements);
 
     by_elements.add(general_terms<3>(), false);
     by_rows.add(general_terms<3>(), true);
@@ -894,16 +874,14 @@ TEST_CASE("The load vector of a function of the space is its mass matrix "
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
                                          grids_3d.at(size));
 
-    Assembly<3> mass(bases, bases, knots, knots, {rule, rule, rule}, elements);
+    Assembly<3> mass(knots, knots, {rule, rule, rule}, elements);
 
     mass.add(mass_terms<3>(), true);
     mass.matrix.finalize();
 
     // The source f(u) = (1 + 2 u_0) (3 - u_1) (0.5 + u_2), linear in each
     // coordinate, is a function of the space
-    const auto [begin, end] = elements.owned_box();
-    const LinearForm<3> form(mass.test_basis, begin, end, mass.quadrature,
-                             {{{0, 0, 0}}});
+    const LinearForm<3> form(mass.test_space, mass.quadrature, {{{0, 0, 0}}});
 
     Vector load(mass.test_space.index_map());
 
@@ -982,8 +960,8 @@ TEST_CASE("A source of one gives the integral of every function, in one and "
         const std::array<BSpline, 3> all = test_bases(false);
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
 
-        REQUIRE(integral_error<1>({all[0]}, {all[0].knot_vector()},
-                                  Quadrature<1>({rule}), elements)
+        REQUIRE(integral_error<1>({all[0].knot_vector()}, Quadrature<1>({rule}),
+                                  elements)
                 <= tolerance);
     }
 
@@ -994,8 +972,7 @@ TEST_CASE("A source of one gives the integral of every function, in one and "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids_2d.at(size));
 
-        REQUIRE(integral_error<2>({all[0], all[1]},
-                                  {all[0].knot_vector(), all[1].knot_vector()},
+        REQUIRE(integral_error<2>({all[0].knot_vector(), all[1].knot_vector()},
                                   Quadrature<2>({rule, rule}), elements)
                 <= tolerance);
     }
@@ -1018,15 +995,13 @@ TEST_CASE("A source of one gives the integral of every function, and a "
     const std::array<KnotVector, 3> knots{
         bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
     const GaussLegendre rule(num_points);
-    const TensorBSpline<3> basis(bases);
     const Quadrature<3> quadrature({rule, rule, rule});
     const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
                                          grids_3d.at(size));
     const FunctionSpace<3> space(knots, elements);
-    const auto [begin, end] = elements.owned_box();
 
-    const LinearForm<3> load_form(basis, begin, end, quadrature, {{{0, 0, 0}}});
-    const LinearForm<3> gradient_form(basis, begin, end, quadrature,
+    const LinearForm<3> load_form(space, quadrature, {{{0, 0, 0}}});
+    const LinearForm<3> gradient_form(space, quadrature,
                                       {{{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}});
 
     Vector load(space.index_map());
@@ -1108,17 +1083,14 @@ TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
 
     // Degrees 2 and 1 on 5 x 3 elements
     const std::array<BSpline, 3> all = test_bases(true);
-    const std::array<BSpline, 2> bases{all[0], all[1]};
-    const std::array<KnotVector, 2> knots{bases[0].knot_vector(),
-                                          bases[1].knot_vector()};
+    const std::array<KnotVector, 2> knots{all[0].knot_vector(),
+                                          all[1].knot_vector()};
     const GaussLegendre rule(num_points);
-    const TensorBSpline<2> basis(bases);
     const Quadrature<2> quadrature({rule, rule});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids_2d.at(size));
     const FunctionSpace<2> space(knots, elements);
-    const auto [begin, end] = elements.owned_box();
-    const LinearForm<2> form(basis, begin, end, quadrature, {{{0, 0}}});
+    const LinearForm<2> form(space, quadrature, {{{0, 0}}});
 
     const auto first = [](const Eigen::MatrixXd& points,
                           Eigen::MatrixXd& values) {
@@ -1200,19 +1172,15 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
     const std::array<KnotVector, 2> trial_knots{trial[0].knot_vector(),
                                                 trial[1].knot_vector()};
     const GaussLegendre rule(num_points);
-    const TensorBSpline<2> test_basis({test[0], test[1]});
-    const TensorBSpline<2> trial_basis({trial[0], trial[1]});
     const Quadrature<2> quadrature({rule, rule});
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids_2d.at(size));
     const FunctionSpace<2> test_space(test_knots, elements);
     const FunctionSpace<2> trial_space(trial_knots, elements);
-    const auto [begin, end] = elements.owned_box();
 
-    const SeparableBilinearForm<2> form(test_basis, trial_basis, begin, end,
-                                        quadrature, mass_terms<2>());
-    const LinearForm<2> load_form(test_basis, begin, end, quadrature,
-                                  {{{0, 0}}});
+    const SeparableBilinearForm<2> form(test_space, trial_space, quadrature,
+                                        mass_terms<2>());
+    const LinearForm<2> load_form(test_space, quadrature, {{{0, 0}}});
 
     // A source of one
     const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
