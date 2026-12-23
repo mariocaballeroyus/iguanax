@@ -22,6 +22,7 @@
 #include "iguanax/linalg/vector.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
+#include "iguanax/spaces/function_space.hpp"
 #include "iguanax/tensor/global_index.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
 #include "iguanax/tensor/sum_factorization.hpp"

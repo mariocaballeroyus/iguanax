@@ -16,6 +16,7 @@ add_executable(iguanax_tests
     linalg/test_vector.cpp
     quadrature/test_gauss_legendre.cpp
     quadrature/test_quadrature.cpp
+    spaces/test_function_space.cpp
     tensor/test_global_index.cpp
     tensor/test_kronecker_product.cpp
     tensor/test_sum_factorization.cpp)

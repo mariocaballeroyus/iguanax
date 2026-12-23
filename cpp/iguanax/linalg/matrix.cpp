@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <Eigen/Core>
@@ -22,8 +23,7 @@ namespace iguanax
 {
 
 template<int d> requires(d >= 1 && d <= 3)
-Matrix::Matrix(const FunctionPartition<d>& rows,
-               const FunctionPartition<d>& columns)
+Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
     : comm_(MPI_COMM_NULL),
       mat_(nullptr),
       diagonal_(nullptr),
@@ -31,10 +31,18 @@ Matrix::Matrix(const FunctionPartition<d>& rows,
       diagonal_values_(nullptr),
       off_diagonal_values_(nullptr)
 {
-    const IndexMap row_map = rows.index_map();
-    const IndexMap column_map = columns.index_map();
+    // The answer is the same on every rank, so that all of them throw alike
+    if (!rows.has_elements_of(columns)) {
+        throw std::invalid_argument(
+            "Matrix: "
+            "the two spaces must have the same elements");
+    }
 
-    // The communicator of the matrix is that of its index maps
+    const IndexMap& row_map = rows.index_map();
+    const IndexMap& column_map = columns.index_map();
+
+    // The communicator of the matrix is that of its rows: that of the
+    // columns has the same ranks in the same order
     comm_ = row_map.comm();
 
     // Sizes as PETSc takes them, which may be narrower
@@ -441,11 +449,8 @@ void Matrix::finalize()
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 }
 
-template Matrix::Matrix(const FunctionPartition<1>&,
-                        const FunctionPartition<1>&);
-template Matrix::Matrix(const FunctionPartition<2>&,
-                        const FunctionPartition<2>&);
-template Matrix::Matrix(const FunctionPartition<3>&,
-                        const FunctionPartition<3>&);
+template Matrix::Matrix(const FunctionSpace<1>&, const FunctionSpace<1>&);
+template Matrix::Matrix(const FunctionSpace<2>&, const FunctionSpace<2>&);
+template Matrix::Matrix(const FunctionSpace<3>&, const FunctionSpace<3>&);
 
 } // namespace iguanax

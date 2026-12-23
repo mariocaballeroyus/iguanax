@@ -1,0 +1,173 @@
+/*
+ * Copyright (c) 2026 Mario Caballero
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef IGUANAX_SPACES_FUNCTION_SPACE_HPP
+#define IGUANAX_SPACES_FUNCTION_SPACE_HPP
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "iguanax/basis/tensor_bspline.hpp"
+#include "iguanax/dofs/dof_map.hpp"
+#include "iguanax/dofs/function_partition.hpp"
+#include "iguanax/dofs/index_map.hpp"
+#include "iguanax/grid/cartesian_partition.hpp"
+#include "iguanax/grid/knot_vector.hpp"
+
+namespace iguanax
+{
+
+/**
+ * @brief Tensor-product spline space on a partitioned grid: its basis, the
+ *        partition of its elements, and the ownership and numbering of its
+ *        functions, built once
+ *
+ * A space is what a matrix, a form or an assembly needs of the functions of
+ * a discretization. Each of them takes the space, in place of knot vectors,
+ * a basis, a partition and maps that would have to agree, and a vector
+ * takes its index map
+ *
+ * Its members are of two kinds. The basis, the partition of the elements
+ * and the box of the owned functions belong to a tensor-product space on a
+ * box. The index map, the lists of the elements and the stencils are its
+ * numbering, which a space of another kind could give as well
+ *
+ * The space is not copied, since a copy would repeat its index map and its
+ * lists
+ *
+ * Distributed: each rank holds the index map and the lists of its own
+ * elements. The basis and the partition of the elements are replicated
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ */
+template<int d> requires(d >= 1 && d <= 3)
+class FunctionSpace
+{
+public:
+    /**
+     * @brief Constructs the space of some knot vectors on a partition of
+     *        its elements
+     *
+     * The functions are distributed among the ranks as FunctionPartition
+     * does, and every rank builds its share from the same arguments,
+     * without communicating
+     *
+     * @param knot_vectors Knot vector of each direction
+     * @param elements Partition of the elements among the ranks
+     *
+     * @pre The communicator of @p elements stays valid for the lifetime of
+     *      the space
+     *
+     * @throws std::invalid_argument If the degree of a knot vector exceeds
+     *         BSpline::max_degree
+     * @throws std::invalid_argument If a knot vector has not the number of
+     *         elements of the partition in its direction
+     * @throws std::invalid_argument If the functions are too many for 64-bit
+     *         indices
+     * @throws std::invalid_argument If a rank would hold more functions
+     *         than a 32-bit index holds
+     *
+     * @note Collective
+     */
+    FunctionSpace(const std::array<KnotVector, d>& knot_vectors,
+                  const CartesianPartition<d>& elements);
+
+    FunctionSpace(const FunctionSpace&) = delete;
+    FunctionSpace& operator=(const FunctionSpace&) = delete;
+
+    /// @brief Basis of the space, which a form integrates
+    const TensorBSpline<d>& basis() const noexcept { return basis_; }
+
+    /// @brief Partition of the elements among the ranks
+    const CartesianPartition<d>& elements() const noexcept { return elements_; }
+
+    /// @brief Box of the functions that the calling rank owns. Row r of a
+    ///        matrix of the space is its r-th function, with direction 0
+    ///        fastest
+    typename FunctionPartition<d>::Box owned_functions() const noexcept
+    {
+        return functions_.owned_box();
+    }
+
+    /// @brief Distribution of the functions among the ranks: the block the
+    ///        calling rank owns and the global index of the functions it
+    ///        holds
+    const IndexMap& index_map() const noexcept { return dofs_.index_map(); }
+
+    /**
+     * @brief Functions active on an element of the calling rank
+     *
+     * @param element Number of the element among those of the calling rank,
+     *        in the order of their global indices
+     * @return Local index of each function, ordered as their multi-indices
+     *         with direction 0 fastest
+     *
+     * @pre @p element lies in [0, number of elements of the calling rank)
+     */
+    std::span<const std::int32_t> dofs_on(std::int32_t element) const noexcept
+    {
+        return dofs_.dofs_on(element);
+    }
+
+    /**
+     * @brief Stencil of a function that the calling rank owns: the
+     *        functions of another space that share an element with it
+     *
+     * @param row Number of the function among those that the calling rank
+     *        owns, in the order of their global indices
+     * @param columns Space of the other functions
+     * @param stencil Global index of each function of the stencil, with
+     *        direction 0 fastest. It is resized when necessary
+     *
+     * @pre @p row lies in [0, number of functions that the calling rank
+     *      owns)
+     * @pre has_elements_of(columns)
+     */
+    void stencil_of(std::int32_t row,
+                    const FunctionSpace& columns,
+                    std::vector<std::int64_t>& stencil) const
+    {
+        functions_.stencil_of(row, columns.functions_, stencil);
+    }
+
+    /**
+     * @brief Whether another space lies on the same elements, partitioned
+     *        alike: the same breakpoints, and the same ranks in each
+     *        direction of communicators with the same ranks in the same
+     *        order
+     *
+     * Only such spaces can be the rows and the columns of a matrix, or the
+     * test and trial functions of a form. Every rank finds the same answer,
+     * since it compares replicated data, so a collective function may throw
+     * on it
+     *
+     * @param other Space to compare with
+     */
+    bool has_elements_of(const FunctionSpace& other) const noexcept;
+
+private:
+    /// @brief Basis of the space, which holds its knot vectors
+    TensorBSpline<d> basis_;
+
+    /// @brief Partition of the elements among the ranks
+    CartesianPartition<d> elements_;
+
+    /// @brief Ownership and numbering of the functions
+    FunctionPartition<d> functions_;
+
+    /// @brief Index map of the functions, and those of each element of the
+    ///        rank
+    DofMap<d> dofs_;
+};
+
+extern template class FunctionSpace<1>;
+extern template class FunctionSpace<2>;
+extern template class FunctionSpace<3>;
+
+} // namespace iguanax
+
+#endif // IGUANAX_SPACES_FUNCTION_SPACE_HPP

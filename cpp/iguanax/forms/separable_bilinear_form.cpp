@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstddef>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -206,6 +207,28 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
             row += num_pairs * max_width;
         }
     }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+SeparableBilinearForm<d>::SeparableBilinearForm(
+    const FunctionSpace<d>& test,
+    const FunctionSpace<d>& trial,
+    const Quadrature<d>& quadrature,
+    std::vector<BilinearTerm<d>> terms)
+    // The spaces are compared inside the arguments, before the constructor
+    // on a box integrates anything
+    : SeparableBilinearForm(
+          test.has_elements_of(trial)
+              ? test.basis()
+              : throw std::invalid_argument(
+                    "SeparableBilinearForm: "
+                    "the two spaces must have the same elements"),
+          trial.basis(),
+          test.elements().owned_box().begin,
+          test.elements().owned_box().end,
+          quadrature,
+          std::move(terms))
+{
 }
 
 template<int d> requires(d >= 1 && d <= 3)

@@ -13,6 +13,7 @@
 
 #include "iguanax/basis/tensor_bspline.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
+#include "iguanax/spaces/function_space.hpp"
 
 namespace iguanax
 {
@@ -77,8 +78,9 @@ struct BilinearTerm
  * with r and s the places of N_i and M_j among the functions active on e.
  * The rows of G_k are computed at construction as well
  *
- * Rank-local: a rank builds it for a box of elements, such as its own,
- * without communicating
+ * Rank-local: a rank builds it for a box of elements, or for its own
+ * elements of two spaces, without communicating. It keeps nothing of the
+ * bases or the spaces it was built from
  *
  * @tparam d Number of directions, from 1 to 3
  */
@@ -112,6 +114,28 @@ public:
                           const TensorBSpline<d>& trial,
                           const MultiIndex& begin,
                           const MultiIndex& end,
+                          const Quadrature<d>& quadrature,
+                          std::vector<BilinearTerm<d>> terms);
+
+    /**
+     * @brief Integrates the terms of a form between two spaces, on the
+     *        elements of the calling rank
+     *
+     * It is the form of the bases of the two spaces on the box of elements
+     * that the calling rank owns, which an assembly on those spaces takes
+     *
+     * @param test Space of the test functions, the rows
+     * @param trial Space of the trial functions, the columns
+     * @param quadrature Tensor-product rule of the elements
+     * @param terms Terms of the form
+     *
+     * @pre @p terms is not empty, and its orders are not negative
+     *
+     * @throws std::invalid_argument If the two spaces have not the same
+     *         elements, which every rank finds alike
+     */
+    SeparableBilinearForm(const FunctionSpace<d>& test,
+                          const FunctionSpace<d>& trial,
                           const Quadrature<d>& quadrature,
                           std::vector<BilinearTerm<d>> terms);
 

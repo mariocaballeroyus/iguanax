@@ -112,6 +112,18 @@ LinearForm<d>::LinearForm(const TensorBSpline<d>& test,
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+LinearForm<d>::LinearForm(const FunctionSpace<d>& test,
+                          const Quadrature<d>& quadrature,
+                          std::vector<LinearTerm<d>> terms)
+    : LinearForm(test.basis(),
+                 test.elements().owned_box().begin,
+                 test.elements().owned_box().end,
+                 quadrature,
+                 std::move(terms))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 Eigen::Map<const Eigen::MatrixXd> LinearForm<d>::factor_on(
     int direction, int element, int order) const noexcept
 {
