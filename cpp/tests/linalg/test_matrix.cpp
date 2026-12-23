@@ -5,13 +5,12 @@
 
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
-#include <iguanax/dofs/dof_map.hpp>
-#include <iguanax/dofs/function_partition.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/function_space.hpp>
 #include <iguanax/tensor/global_index.hpp>
 
 #include <algorithm>
@@ -22,6 +21,7 @@
 #include <iterator>
 #include <map>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,8 +35,7 @@
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
-using iguanax::DofMap;
-using iguanax::FunctionPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
@@ -206,18 +205,21 @@ std::vector<std::array<int, d>> functions_by_global_index(
 /// @brief Whether the matrix of two spaces on the same elements has a nonzero
 ///        in every pair of functions that share an element, and in no other:
 ///        every rank adds one in every pair that each of its elements
-///        couples, through the lists of the degree-of-freedom maps, so that
-///        every nonzero must count the elements that its two functions
-///        share, at least one. A pair without a nonzero aborts
+///        couples, through the lists of the two spaces, so that every
+///        nonzero must count the elements that its two functions share, at
+///        least one. A pair without a nonzero aborts
 template<int d>
 bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
                       const std::array<KnotVector, d>& column_knots,
                       const CartesianPartition<d>& elements)
 {
-    Matrix matrix(FunctionPartition<d>(row_knots, elements),
-                  FunctionPartition<d>(column_knots, elements));
-    const DofMap<d> row_map(row_knots, elements);
-    const DofMap<d> column_map(column_knots, elements);
+    const FunctionSpace<d> rows(row_knots, elements);
+    const FunctionSpace<d> columns(column_knots, elements);
+
+    // A matrix keeps nothing of its spaces: this one outlives the two it is
+    // built from
+    Matrix matrix(FunctionSpace<d>(row_knots, elements),
+                  FunctionSpace<d>(column_knots, elements));
 
     // No nonzero is allocated beyond those the matrix has
     MatInfo info;
@@ -227,12 +229,13 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
 
     // Loop over the elements e of the rank
     for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
-        const std::span<const std::int32_t> rows = row_map.dofs_on(e);
-        const std::span<const std::int32_t> columns = column_map.dofs_on(e);
+        const std::span<const std::int32_t> row_dofs = rows.dofs_on(e);
+        const std::span<const std::int32_t> column_dofs = columns.dofs_on(e);
 
-        matrix.add(
-            rows, columns,
-            Eigen::MatrixXd::Ones(std::ssize(rows), std::ssize(columns)));
+        const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
+            std::ssize(row_dofs), std::ssize(column_dofs));
+
+        matrix.add(row_dofs, column_dofs, ones);
     }
 
     // The ones added to the rows of other ranks reach them here
@@ -263,14 +266,14 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
             rest /= width;
         }
 
-        PetscInt num_columns = 0;
-        const PetscInt* columns = nullptr;
-        const PetscScalar* values = nullptr;
-        check(MatGetRow(matrix.mat(), row, &num_columns, &columns, &values));
+        PetscInt num_held = 0;
+        const PetscInt* held_columns = nullptr;
+        const PetscScalar* held = nullptr;
+        check(MatGetRow(matrix.mat(), row, &num_held, &held_columns, &held));
 
-        // Loop over the nonzeros c of the row
-        for (PetscInt c = 0; c < num_columns; ++c) {
-            const std::array<int, d>& j = column_functions[columns[c]];
+        // Loop over the nonzeros c that PETSc holds in the row
+        for (PetscInt c = 0; c < num_held; ++c) {
+            const std::array<int, d>& j = column_functions[held_columns[c]];
 
             // Elements that the two functions share: in each direction,
             // from the later of their first elements to the earlier of
@@ -286,11 +289,11 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
                 shared *= std::max(0, last - first + 1);
             }
 
-            exact = exact && shared >= 1 && values[c] == shared;
+            exact = exact && shared >= 1 && held[c] == shared;
         }
 
         check(
-            MatRestoreRow(matrix.mat(), row, &num_columns, &columns, &values));
+            MatRestoreRow(matrix.mat(), row, &num_held, &held_columns, &held));
     }
 
     return on_every_rank(exact);
@@ -309,10 +312,8 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
                       const CartesianPartition<d>& elements,
                       const std::string& type)
 {
-    const FunctionPartition<d> rows(row_knots, elements);
-    const FunctionPartition<d> columns(column_knots, elements);
-    const DofMap<d> row_map(row_knots, elements);
-    const DofMap<d> column_map(column_knots, elements);
+    const FunctionSpace<d> rows(row_knots, elements);
+    const FunctionSpace<d> columns(column_knots, elements);
 
     // A matrix reads its type from the options of PETSc when it is created
     check(PetscOptionsSetValue(nullptr, "-mat_type", type.c_str()));
@@ -363,10 +364,9 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
         if (pass == 0) {
             // Loop over the elements e of the rank
             for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
-                const std::span<const std::int32_t> row_dofs =
-                    row_map.dofs_on(e);
+                const std::span<const std::int32_t> row_dofs = rows.dofs_on(e);
                 const std::span<const std::int32_t> column_dofs =
-                    column_map.dofs_on(e);
+                    columns.dofs_on(e);
                 const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
                     std::ssize(row_dofs), std::ssize(column_dofs));
 
@@ -399,9 +399,9 @@ template<int d>
 bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
                           const CartesianPartition<d>& elements)
 {
-    const FunctionPartition<d> functions(knots, elements);
+    const FunctionSpace<d> function_space(knots, elements);
 
-    Matrix matrix(functions, functions);
+    Matrix matrix(function_space, function_space);
 
     PetscInt first_row = 0;
     PetscInt last_row = 0;
@@ -414,7 +414,7 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
     for (int pass = 0; pass < 2; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            functions.stencil_of(row - first_row, functions, stencil);
+            function_space.stencil_of(row - first_row, function_space, stencil);
             values.resize(stencil.size());
 
             // Loop over the columns c of the stencil
@@ -446,7 +446,7 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
 
     // Loop over the rows that the rank owns
     for (PetscInt row = first_row; row < last_row; ++row) {
-        functions.stencil_of(row - first_row, functions, stencil);
+        function_space.stencil_of(row - first_row, function_space, stencil);
 
         const bool was_zeroed = (row - first_row) % 2 == 0;
 
@@ -688,6 +688,71 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
     }
 }
 
+TEST_CASE("The matrix of two spaces on other elements is refused", "[matrix]")
+{
+    const int size = num_ranks();
+
+    // The spaces are compared through replicated data, so every rank throws
+    // alike, before anything of PETSc is created
+
+    SECTION("With other breakpoints")
+    {
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // Degrees 2 and 1 on 5 x 3 elements, and the same number of elements
+        // and of functions with a breakpoint moved in one direction: 1.5 to
+        // 2.0 in direction 0, or 0.25 to 0.5 in direction 1
+        const auto [knots_0, knots_1] = space(0);
+        const KnotVector moved_0(
+            2, {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0});
+        const KnotVector moved_1(1, {-1.0, -1.0, 0.0, 0.5, 2.0, 2.0});
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+        const FunctionSpace<2> rows({knots_0, knots_1}, elements);
+        const FunctionSpace<2> moved_in_0({moved_0, knots_1}, elements);
+        const FunctionSpace<2> moved_in_1({knots_0, moved_1}, elements);
+
+        REQUIRE_THROWS_AS(Matrix(rows, moved_in_0), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(rows, moved_in_1), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(moved_in_0, rows), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(moved_in_1, rows), std::invalid_argument);
+    }
+
+    SECTION("With another grid of ranks")
+    {
+        // Two grids of ranks on the same 5 x 4 elements, for each number of
+        // ranks that has more than one
+        using RankGrid = CartesianPartition<2>::MultiIndex;
+        const std::map<int, std::pair<RankGrid, RankGrid>> grid_pairs{
+            {2, {RankGrid{2, 1}, RankGrid{1, 2}}},
+            {3, {RankGrid{3, 1}, RankGrid{1, 3}}},
+            {4, {RankGrid{2, 2}, RankGrid{4, 1}}},
+            {8, {RankGrid{4, 2}, RankGrid{2, 4}}}};
+
+        if (!grid_pairs.contains(size)) {
+            SKIP("Written for 2 to 4 and for 8 ranks");
+        }
+
+        // Degrees 2 and 1, the same in both spaces
+        const std::array<KnotVector, 2> knots{
+            KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0}),
+            KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0})};
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 4},
+                                             grid_pairs.at(size).first);
+        const CartesianPartition<2> other_elements(MPI_COMM_WORLD, {5, 4},
+                                                   grid_pairs.at(size).second);
+        const FunctionSpace<2> rows(knots, elements);
+        const FunctionSpace<2> columns(knots, other_elements);
+
+        REQUIRE_THROWS_AS(Matrix(rows, columns), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(columns, rows), std::invalid_argument);
+    }
+}
+
 TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 {
     const int size = num_ranks();
@@ -714,8 +779,8 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids.at(size));
-    const DofMap<2> row_map({row_knots_0, row_knots_1}, elements);
-    const DofMap<2> column_map({column_knots_0, column_knots_1}, elements);
+    const FunctionSpace<2> rows({row_knots_0, row_knots_1}, elements);
+    const FunctionSpace<2> columns({column_knots_0, column_knots_1}, elements);
 
     // Functions that the rank owns in each space, in global order
     const CartesianPartition<2>::Box owned_rows =
@@ -725,9 +790,7 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 
     // The matrix takes values only in the nonzeros of its pattern: any
     // other would abort
-    Matrix matrix(
-        FunctionPartition<2>({row_knots_0, row_knots_1}, elements),
-        FunctionPartition<2>({column_knots_0, column_knots_1}, elements));
+    Matrix matrix(rows, columns);
     const Mat mat = matrix.mat();
 
     // 3 and 2 points integrate the products of the two bases exactly
@@ -773,9 +836,9 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
 
             // The elements of the rank are numbered in this order
             const std::span<const std::int32_t> row_dofs =
-                row_map.dofs_on(element);
+                rows.dofs_on(element);
             const std::span<const std::int32_t> column_dofs =
-                column_map.dofs_on(element);
+                columns.dofs_on(element);
             ++element;
 
             matrix.add(row_dofs, column_dofs, block);
