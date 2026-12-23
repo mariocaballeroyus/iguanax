@@ -26,15 +26,15 @@ namespace iguanax
  *        partition of its elements, and the ownership and numbering of its
  *        functions, built once
  *
- * A space is what a matrix or an assembly needs of the functions of a
- * discretization. Each of them takes the space, in place of knot vectors,
- * a partition and maps that would have to agree, and a vector takes its
- * index map
+ * A space is what a matrix, a form or an assembly needs of the functions of
+ * a discretization. Each of them takes the space, in place of knot vectors,
+ * a basis, a partition and maps that would have to agree, and a vector
+ * takes its index map
  *
- * Its members are of two kinds. The partition of the elements and the box
- * of the owned functions belong to a tensor-product space on a box. The
- * index map, the lists of the elements and the stencils are its numbering,
- * which a space of another kind could give as well
+ * Its members are of two kinds. The basis, the partition of the elements
+ * and the box of the owned functions belong to a tensor-product space on a
+ * box. The index map, the lists of the elements and the stencils are its
+ * numbering, which a space of another kind could give as well
  *
  * The space is not copied, since a copy would repeat its index map and its
  * lists
@@ -78,6 +78,9 @@ public:
 
     FunctionSpace(const FunctionSpace&) = delete;
     FunctionSpace& operator=(const FunctionSpace&) = delete;
+
+    /// @brief Basis of the space, which a form integrates
+    const TensorBSpline<d>& basis() const noexcept { return basis_; }
 
     /// @brief Partition of the elements among the ranks
     const CartesianPartition<d>& elements() const noexcept { return elements_; }

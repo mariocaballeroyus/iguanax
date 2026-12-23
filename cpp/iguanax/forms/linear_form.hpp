@@ -13,6 +13,7 @@
 
 #include "iguanax/basis/tensor_bspline.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
+#include "iguanax/spaces/function_space.hpp"
 
 namespace iguanax
 {
@@ -60,8 +61,9 @@ struct LinearTerm
  *
  * The sources are arbitrary functions: only the rule is a tensor product
  *
- * Rank-local: a rank builds it for a box of elements, such as its own,
- * without communicating
+ * Rank-local: a rank builds it for a box of elements, or for its own
+ * elements of a space, without communicating. It keeps nothing of the basis
+ * or the space it was built from
  *
  * @tparam d Number of parametric directions, from 1 to 3
  */
@@ -87,6 +89,23 @@ public:
     LinearForm(const TensorBSpline<d>& test,
                const MultiIndex& begin,
                const MultiIndex& end,
+               const Quadrature<d>& quadrature,
+               std::vector<LinearTerm<d>> terms);
+
+    /**
+     * @brief Tabulates the factors of each direction for a space, on the
+     *        elements of the calling rank
+     *
+     * It is the form of the basis of the space on the box of elements that
+     * the calling rank owns, which an assembly on that space takes
+     *
+     * @param test Space of the test functions
+     * @param quadrature Tensor-product rule of the elements
+     * @param terms Terms of the form
+     *
+     * @pre @p terms is not empty, and its orders are not negative
+     */
+    LinearForm(const FunctionSpace<d>& test,
                const Quadrature<d>& quadrature,
                std::vector<LinearTerm<d>> terms);
 
