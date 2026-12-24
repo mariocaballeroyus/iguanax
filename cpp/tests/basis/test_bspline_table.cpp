@@ -7,19 +7,23 @@
 #include <iguanax/basis/bspline_table.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/tensor/kronecker_product.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <mpi.h>
 
 using iguanax::BSpline;
@@ -28,6 +32,7 @@ using iguanax::CartesianPartition;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
 using iguanax::kronecker_product;
+using iguanax::Side;
 using iguanax::TensorBSpline;
 
 namespace
@@ -167,6 +172,96 @@ TEST_CASE("A table at the element ends is continuous where the functions are",
                     <= tolerance);
             }
         }
+    }
+}
+
+TEST_CASE("A table at an end of the elements holds the derivatives at the "
+          "knot",
+          "[bspline_table]")
+{
+    // Four orders, of which those above the degree vanish
+    const int num_orders = 4;
+
+    // The start of every element, as a reference point
+    const std::array<double, 1> start{0.0};
+
+    // Loop over the bases
+    for (const BSpline& basis : test_bases()) {
+        const KnotVector& knot_vector = basis.knot_vector();
+        const std::span<const double> knots = knot_vector.knots();
+
+        // A range that leaves out the first element
+        const int begin = 1;
+        const int end = knot_vector.num_elements();
+        const BSplineTable lower(basis, begin, end, Side::lower, num_orders);
+        const BSplineTable upper(basis, begin, end, Side::upper, num_orders);
+        const BSplineTable at_start(basis, begin, end, start, num_orders);
+
+        std::vector<Eigen::MatrixXd> at_lower_knot(num_orders);
+        std::vector<Eigen::MatrixXd> at_upper_knot(num_orders);
+
+        // Loop over the elements e of the range
+        for (int e = begin; e < end; ++e) {
+            // The element lies between the knots t_s and t_{s+1}
+            const int s = knot_vector.element_span(e);
+
+            basis.derivatives_on(e, {&knots[s], 1}, at_lower_knot);
+            basis.derivatives_on(e, {&knots[s + 1], 1}, at_upper_knot);
+
+            // Loop over the orders k
+            for (int k = 0; k < num_orders; ++k) {
+                CAPTURE(knot_vector.degree(), e, k);
+
+                // One point per element, the knot of that side
+                REQUIRE(difference(lower.factor_on(e, k), at_lower_knot[k])
+                        <= tolerance);
+                REQUIRE(difference(upper.factor_on(e, k), at_upper_knot[k])
+                        <= tolerance);
+
+                // The start of an element is the reference point 0 exactly,
+                // so both tables agree there to the last bit
+                REQUIRE(
+                    difference(lower.factor_on(e, k), at_start.factor_on(e, k))
+                    == 0.0);
+            }
+        }
+
+        // A rank with no elements holds an empty table
+        REQUIRE_NOTHROW(BSplineTable(basis, end, end, Side::upper, 1));
+    }
+}
+
+TEST_CASE("A table at an end of the elements takes the knot itself, where "
+          "the functions that vanish are exactly zero",
+          "[bspline_table]")
+{
+    // Elements whose start plus their length is not their end, in floating
+    // point
+    const auto [a, b] = GENERATE(std::pair<double, double>{0.1, 0.45},
+                                 std::pair<double, double>{0.2, 0.85});
+    CAPTURE(a, b);
+    REQUIRE(a + (b - a) != b);
+
+    // Degree 1 on the elements [a, b] and [b, 1]: each has two functions,
+    // one of which vanishes at each of its ends
+    const BSpline basis(KnotVector(1, {a, a, b, 1.0, 1.0}));
+    const BSplineTable lower(basis, 0, 2, Side::lower, 2);
+    const BSplineTable upper(basis, 0, 2, Side::upper, 2);
+
+    // Loop over the two elements e
+    for (int e = 0; e < 2; ++e) {
+        CAPTURE(e);
+
+        // At its start the second function vanishes, and at its end the
+        // first one
+        REQUIRE(lower.factor_on(e, 0).rows() == 2);
+        REQUIRE(lower.factor_on(e, 0).cols() == 1);
+        REQUIRE(lower.factor_on(e, 0)(1, 0) == 0.0);
+        REQUIRE(upper.factor_on(e, 0)(0, 0) == 0.0);
+
+        // The other one is one there
+        REQUIRE(std::abs(lower.factor_on(e, 0)(0, 0) - 1.0) <= tolerance);
+        REQUIRE(std::abs(upper.factor_on(e, 0)(1, 0) - 1.0) <= tolerance);
     }
 }
 
