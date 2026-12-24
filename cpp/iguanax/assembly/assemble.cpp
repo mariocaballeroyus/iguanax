@@ -159,7 +159,13 @@ void assemble(const LinearForm<d>& form,
             "the vector must have the size of the test space");
     }
 
-    const auto [begin, end] = test.elements().owned_box();
+    // Elements of the rank, which the space numbers as their box with
+    // direction 0 fastest, and those of them on which the form integrates:
+    // all, or for a form on a face those that touch that face of the grid
+    const typename CartesianPartition<d>::Box owned =
+        test.elements().owned_box();
+    const auto [begin, end] =
+        form.face() ? test.elements().owned_box_on(*form.face()) : owned;
 
     // Points, sources and vector of an element and scratch memory, reused
     // by every element
@@ -168,12 +174,11 @@ void assemble(const LinearForm<d>& form,
     std::array<Eigen::VectorXd, 2> workspace;
     Eigen::VectorXd element_vector;
 
-    // Number of the element among those of the rank, which the space
-    // numbers as their box, with direction 0 fastest
-    std::int32_t e = 0;
-
     if constexpr (d == 1) {
-        // Loop over the elements e_0 of the rank
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 on which the form integrates
         for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
             form.points_on({e_0}, points);
             values.resize(points.cols(), form.num_terms());
@@ -184,9 +189,17 @@ void assemble(const LinearForm<d>& form,
         }
     }
     else if constexpr (d == 2) {
-        // Loop over the elements e_1 of the rank along direction 1
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 on which the form integrates, along
+        // direction 1
         for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
-            // Loop over the elements e_0 of the rank along direction 0
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
             for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
                 form.points_on({e_0, e_1}, points);
                 values.resize(points.cols(), form.num_terms());
@@ -198,11 +211,22 @@ void assemble(const LinearForm<d>& form,
         }
     }
     else {
-        // Loop over the elements e_2 of the rank along direction 2
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 on which the form integrates, along
+        // direction 2
         for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
-            // Loop over the elements e_1 of the rank along direction 1
+            // Loop over the elements e_1 along direction 1
             for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
-                // Loop over the elements e_0 of the rank along direction 0
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
                 for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
                     form.points_on({e_0, e_1, e_2}, points);
                     values.resize(points.cols(), form.num_terms());

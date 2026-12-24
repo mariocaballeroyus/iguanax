@@ -20,9 +20,11 @@ namespace iguanax
 {
 
 /**
- * @brief Sources of a linear form at the points of an element
+ * @brief Sources of a linear form at the points of an element, or of its
+ *        face
  *
- * It is called once per element with the coordinates of all its points, of
+ * It is called once per element, or per face, with the coordinates of all
+ * its points, of
  * size (d,num_points) with one column per point, and fills the values of
  * the sources there, of size (num_points,num_terms) with one column per
  * term, which the caller has already sized
@@ -91,21 +93,27 @@ void assemble(const SeparableBilinearForm<d>& form,
  *        the calling rank
  *
  * Every rank evaluates the sources at the points of each element it owns
- * and adds the vector of the element to the functions active on it. It
- * does not communicate: the values of the functions that other ranks own
- * are kept by the vector, and Vector::finalize() then sends them
+ * and adds the vector of the element to the functions active on it. A form
+ * on a face is integrated on the faces of the elements of the rank that
+ * touch that face of the grid, and on none on a rank away from it. It does
+ * not communicate: the values of the functions that other ranks own are
+ * kept by the vector, and Vector::finalize() then sends them
  *
  * @tparam d Number of parametric directions, from 1 to 3
  *
- * @param form Form, built on a box that holds the elements of the rank
+ * @param form Form, built on a box that holds the elements on which it
+ *        is integrated: those of the rank, or those of them that touch its
+ *        face of the grid
  * @param test Space of the test functions
- * @param source Sources of the terms of the form at the points of an element
+ * @param source Sources of the terms of the form at the points of an
+ *        element, or of its face
  * @param vector Vector of the index map of the test space
  *
  * @throws std::invalid_argument If the vector has not the size of the test
  *         space
  *
  * @pre @p form was built on @p test, and @p vector on its index map
+ * @pre @p source does not throw
  *
  * @note Collective
  */
