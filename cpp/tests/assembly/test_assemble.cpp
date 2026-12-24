@@ -6,6 +6,8 @@
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/forms/bilinear_form.hpp>
+#include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
@@ -39,6 +41,7 @@
 
 using Catch::Matchers::WithinRel;
 using iguanax::assemble;
+using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
@@ -139,13 +142,24 @@ std::array<BSpline, 3> trial_bases(bool shortened)
             basis_over(1, points[2], 1)};
 }
 
+/// @brief Trial bases on the same elements whose first derivatives are
+///        continuous, of degrees 3, 2 and 2 with simple knots: they differ
+///        from the test bases in every direction
+std::array<BSpline, 3> smooth_trial_bases(bool shortened)
+{
+    const std::array<std::vector<double>, 3> points = breakpoints(shortened);
+
+    return {basis_over(3, points[0], 1), basis_over(2, points[1], 1),
+            basis_over(2, points[2], 1)};
+}
+
 /// @brief Mass form: one term of orders zero
 template<int d> std::vector<BilinearTerm<d>> mass_terms()
 {
     return {BilinearTerm<d>{{}, {}, 1.0}};
 }
 
-/// @brief A form that is not symmetric: a diffusion of coefficient 0.5, a
+/// @brief A form that is not symmetric: a diffusion of constant 0.5, a
 ///        reaction and an advection along direction 0
 template<int d> std::vector<BilinearTerm<d>> general_terms()
 {
@@ -314,36 +328,18 @@ template<int d> struct Assembly
     Matrix matrix;
 };
 
-/// @brief Largest difference, over the rows of every rank, between a form
-///        assembled by elements or by rows and the sum over its terms of
-///        the products of their global univariate matrices, relative to the
+/// @brief Largest difference, over the rows of every rank, between a matrix
+///        and the sum over some terms of their constants by the products of
+///        one global univariate matrix per direction, relative to the
 ///        largest entry when it exceeds one
 template<int d>
-double assembly_error(const std::array<BSpline, d>& test,
-                      const std::array<BSpline, d>& trial,
-                      const std::array<KnotVector, d>& test_knots,
-                      const std::array<KnotVector, d>& trial_knots,
-                      const std::array<GaussLegendre, d>& rules,
-                      const CartesianPartition<d>& elements,
-                      const std::vector<BilinearTerm<d>>& terms,
-                      bool by_rows)
+double matrix_error(const Matrix& matrix,
+                    const std::array<KnotVector, d>& test_knots,
+                    const std::array<KnotVector, d>& trial_knots,
+                    const CartesianPartition<d>& elements,
+                    const std::vector<BilinearTerm<d>>& terms,
+                    const std::vector<std::array<Eigen::MatrixXd, d>>& factors)
 {
-    Assembly<d> assembly(test_knots, trial_knots, rules, elements);
-
-    assembly.add(terms, by_rows);
-    assembly.matrix.finalize();
-
-    // Global matrix of each term in each direction
-    std::vector<std::array<Eigen::MatrixXd, d>> factors(terms.size());
-
-    for (std::size_t t = 0; t < terms.size(); ++t) {
-        for (int k = 0; k < d; ++k) {
-            factors[t][k] =
-                univariate_matrix(test[k], trial[k], terms[t].test_orders[k],
-                                  terms[t].trial_orders[k]);
-        }
-    }
-
     // Functions of the rows that the rank owns, in global order: in each
     // direction, from the first one active on its first element to the
     // first one of the next range of elements. And every function of the
@@ -364,7 +360,7 @@ double assembly_error(const std::array<BSpline, d>& test,
     const std::vector<std::array<int, d>> columns =
         functions_by_global_index<d>(trial_knots, elements);
 
-    const Mat mat = assembly.matrix.mat();
+    const Mat mat = matrix.mat();
     PetscInt first_row = 0;
     PetscInt last_row = 0;
     check(MatGetOwnershipRange(mat, &first_row, &last_row));
@@ -397,7 +393,7 @@ double assembly_error(const std::array<BSpline, d>& test,
             double expected = 0.0;
 
             for (std::size_t t = 0; t < terms.size(); ++t) {
-                double product = terms[t].coefficient;
+                double product = terms[t].constant;
 
                 for (int k = 0; k < d; ++k) {
                     product *= factors[t][k](i[k], j[k]);
@@ -414,6 +410,186 @@ double assembly_error(const std::array<BSpline, d>& test,
     }
 
     return largest_on_any_rank(error) / largest_on_any_rank(scale);
+}
+
+/// @brief Largest difference, over the rows of every rank, between a form
+///        assembled by elements or by rows and the sum over its terms of
+///        the products of their global univariate matrices, relative to the
+///        largest entry when it exceeds one
+template<int d>
+double assembly_error(const std::array<BSpline, d>& test,
+                      const std::array<BSpline, d>& trial,
+                      const std::array<KnotVector, d>& test_knots,
+                      const std::array<KnotVector, d>& trial_knots,
+                      const std::array<GaussLegendre, d>& rules,
+                      const CartesianPartition<d>& elements,
+                      const std::vector<BilinearTerm<d>>& terms,
+                      bool by_rows)
+{
+    Assembly<d> assembly(test_knots, trial_knots, rules, elements);
+
+    assembly.add(terms, by_rows);
+    assembly.matrix.finalize();
+
+    // Global matrix of each term in each direction
+    std::vector<std::array<Eigen::MatrixXd, d>> factors(terms.size());
+
+    for (std::size_t t = 0; t < terms.size(); ++t) {
+        for (int k = 0; k < d; ++k) {
+            factors[t][k] =
+                univariate_matrix(test[k], trial[k], terms[t].test_orders[k],
+                                  terms[t].trial_orders[k]);
+        }
+    }
+
+    return matrix_error<d>(assembly.matrix, test_knots, trial_knots, elements,
+                           terms, factors);
+}
+
+/// @brief Global matrix of a term on a face of the grid, in the direction
+///        normal to it: zero but for the block of the first or the last
+///        element, the derivatives of the test functions at that end of the
+///        grid by those of the trial functions
+Eigen::MatrixXd end_matrix(const BSpline& test,
+                           const BSpline& trial,
+                           Side side,
+                           int test_order,
+                           int trial_order)
+{
+    const KnotVector& test_knots = test.knot_vector();
+    const KnotVector& trial_knots = trial.knot_vector();
+    const int element = side == Side::lower ? 0 : test_knots.num_elements() - 1;
+    const int span = test_knots.element_span(element);
+    const double knot =
+        test_knots.knots()[side == Side::lower ? span : span + 1];
+
+    std::vector<Eigen::MatrixXd> test_derivatives(test_order + 1);
+    std::vector<Eigen::MatrixXd> trial_derivatives(trial_order + 1);
+    test.derivatives_on(element, {&knot, 1}, test_derivatives);
+    trial.derivatives_on(element, {&knot, 1}, trial_derivatives);
+
+    Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(test_knots.num_functions(),
+                                                   trial_knots.num_functions());
+
+    matrix.block(test_knots.first_active(element),
+                 trial_knots.first_active(element), test_knots.num_active(),
+                 trial_knots.num_active()) =
+        test_derivatives[test_order]
+        * trial_derivatives[trial_order].transpose();
+
+    return matrix;
+}
+
+/// @brief Three terms on a face normal to direction k, each with a constant
+///        of its own: with l another direction, or k again in one
+///        direction, their orders (test; trial) are (0; e_k), (0; 0) and
+///        (e_k; e_l)
+template<int d> std::vector<BilinearTerm<d>> face_terms(int k)
+{
+    std::vector<BilinearTerm<d>> terms(3, BilinearTerm<d>{{}, {}, 0.0});
+    const int l = (k + 1) % d;
+
+    terms[0].trial_orders[k] = 1;
+    terms[0].constant = -2.5;
+
+    terms[1].constant = 0.75;
+
+    terms[2].test_orders[k] = 1;
+    terms[2].trial_orders[l] += 1;
+    terms[2].constant = -1.5;
+
+    return terms;
+}
+
+/// @brief Largest difference, over the faces of the grid and the rows of
+///        every rank, between a form on a face, assembled with a constant
+///        coefficient for each term, and its reference: per term, its
+///        constant and its coefficient by the product of the global
+///        univariate matrices along the face and of the matrix of the end
+///        of the grid across it. Two forms are assembled: that of the
+///        spaces, which holds the elements of the rank on the face of the
+///        grid, and one that holds that face of every element of the rank,
+///        of which the assembly must take the same elements alone
+template<int d>
+double face_assembly_error(const std::array<BSpline, d>& test,
+                           const std::array<BSpline, d>& trial,
+                           const std::array<KnotVector, d>& test_knots,
+                           const std::array<KnotVector, d>& trial_knots,
+                           const std::array<GaussLegendre, d>& rules,
+                           const CartesianPartition<d>& elements)
+{
+    // A coefficient for each of the three terms
+    const std::array<double, 3> kappa{1.5, 0.6, -2.0};
+    const auto [begin, end] = elements.owned_box();
+    double error = 0.0;
+
+    // Loop over the directions k normal to the faces. Every rank assembles
+    // every face, and those away from it add nothing
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const std::vector<BilinearTerm<d>> terms = face_terms<d>(k);
+
+            Assembly<d> of_spaces(test_knots, trial_knots, rules, elements);
+            Assembly<d> of_every_element(test_knots, trial_knots, rules,
+                                         elements);
+
+            const BilinearForm<d> form(of_spaces.test_space,
+                                       of_spaces.trial_space,
+                                       of_spaces.quadrature, {k, side}, terms);
+            const BilinearForm<d> on_every_element(
+                of_spaces.test_space.basis(), of_spaces.trial_space.basis(),
+                begin, end, of_spaces.quadrature, {k, side}, terms);
+
+            const auto coefficient = [&kappa](const Eigen::MatrixXd&,
+                                              Eigen::MatrixXd& values) {
+                // Loop over the terms t
+                for (Eigen::Index t = 0; t < values.cols(); ++t) {
+                    values.col(t).setConstant(
+                        kappa[static_cast<std::size_t>(t)]);
+                }
+            };
+
+            assemble(form, of_spaces.test_space, of_spaces.trial_space,
+                     coefficient, of_spaces.matrix);
+            assemble(on_every_element, of_every_element.test_space,
+                     of_every_element.trial_space, coefficient,
+                     of_every_element.matrix);
+
+            of_spaces.matrix.finalize();
+            of_every_element.matrix.finalize();
+
+            // The reference: the constant of each term by its coefficient,
+            // and its global matrix in each direction
+            std::vector<BilinearTerm<d>> scaled = terms;
+            std::vector<std::array<Eigen::MatrixXd, d>> factors(terms.size());
+
+            // Loop over the terms t
+            for (std::size_t t = 0; t < terms.size(); ++t) {
+                scaled[t].constant *= kappa[t];
+
+                // Loop over the directions l of the term
+                for (int l = 0; l < d; ++l) {
+                    const int alpha = terms[t].test_orders[l];
+                    const int beta = terms[t].trial_orders[l];
+
+                    factors[t][l] =
+                        l == k
+                            ? end_matrix(test[l], trial[l], side, alpha, beta)
+                            : univariate_matrix(test[l], trial[l], alpha, beta);
+                }
+            }
+
+            error = std::max(error, matrix_error<d>(of_spaces.matrix,
+                                                    test_knots, trial_knots,
+                                                    elements, scaled, factors));
+            error = std::max(error, matrix_error<d>(of_every_element.matrix,
+                                                    test_knots, trial_knots,
+                                                    elements, scaled, factors));
+        }
+    }
+
+    return error;
 }
 
 /// @brief Integral of every function of a knot vector of degree p,
@@ -1339,8 +1515,10 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
     const SeparableBilinearForm<2> form(test_space, trial_space, quadrature,
                                         mass_terms<2>());
     const LinearForm<2> load_form(test_space, quadrature, {{{0, 0}}});
+    const BilinearForm<2> face_form(test_space, trial_space, quadrature,
+                                    {0, Side::upper}, mass_terms<2>());
 
-    // A source of one
+    // A source, or a coefficient, of one
     const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
         values.setOnes();
     };
@@ -1368,6 +1546,12 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
                       std::invalid_argument);
     REQUIRE_THROWS_AS(assemble(load_form, test_space, one, load_of_trial_space),
                       std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        assemble(face_form, test_space, trial_space, one, of_trial_space),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        assemble(face_form, test_space, trial_space, one, of_test_space),
+        std::invalid_argument);
 }
 
 TEST_CASE("A source of one on a face of the grid gives the integral of every "
@@ -1611,4 +1795,261 @@ TEST_CASE("A form on faces built on every element of the rank assembles as "
 
     REQUIRE(norm > 0.0);
     REQUIRE(difference <= tolerance * norm);
+}
+
+TEST_CASE("A form assembled on a face of the grid is the sum of the "
+          "Kronecker products of its global univariate matrices and of the "
+          "matrix of the end of the grid",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        // The faces are the two ends of 8 elements: from 3 ranks on, some
+        // rank touches neither
+        const std::array<BSpline, 3> test = test_bases(false);
+        const std::array<BSpline, 3> trial = smooth_trial_bases(false);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(face_assembly_error<1>(
+                    {test[0]}, {trial[0]}, {test[0].knot_vector()},
+                    {trial[0].knot_vector()}, {rule}, elements)
+                <= tolerance);
+    }
+
+    SECTION("In two directions")
+    {
+        // 5 x 3 elements
+        const std::array<BSpline, 3> test = test_bases(true);
+        const std::array<BSpline, 3> trial = smooth_trial_bases(true);
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(face_assembly_error<2>(
+                    {test[0], test[1]}, {trial[0], trial[1]},
+                    {test[0].knot_vector(), test[1].knot_vector()},
+                    {trial[0].knot_vector(), trial[1].knot_vector()},
+                    {rule, rule}, elements)
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        // 5 x 3 x 2 elements
+        const std::array<BSpline, 3> test = test_bases(true);
+        const std::array<BSpline, 3> trial = smooth_trial_bases(true);
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(face_assembly_error<3>(
+                    test, trial,
+                    {test[0].knot_vector(), test[1].knot_vector(),
+                     test[2].knot_vector()},
+                    {trial[0].knot_vector(), trial[1].knot_vector(),
+                     trial[2].knot_vector()},
+                    {rule, rule, rule}, elements)
+                <= tolerance);
+    }
+
+    SECTION("With one element in a direction")
+    {
+        // 8 x 1 elements: the two faces of the second direction lie on
+        // the same elements, each integrated from its own end
+        const std::array<BSpline, 3> test = test_bases(false);
+        const std::array<BSpline, 3> trial = smooth_trial_bases(false);
+        const std::vector<double> one_element{0.25, 1.0};
+        const BSpline test_1 = basis_over(2, one_element, 1);
+        const BSpline trial_1 = basis_over(3, one_element, 1);
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {8, 1}, {size, 1});
+
+        REQUIRE(face_assembly_error<2>(
+                    {test[0], test_1}, {trial[0], trial_1},
+                    {test[0].knot_vector(), test_1.knot_vector()},
+                    {trial[0].knot_vector(), trial_1.knot_vector()},
+                    {rule, rule}, elements)
+                <= tolerance);
+    }
+}
+
+TEST_CASE("The rows of a form and the blocks of its faces, added in either "
+          "order before the values are sent, give the sum of the two",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // Different spaces for the two functions, on 5 x 3 x 2 elements
+    const std::array<BSpline, 3> test = test_bases(true);
+    const std::array<BSpline, 3> trial = smooth_trial_bases(true);
+    const std::array<KnotVector, 3> test_knots{
+        test[0].knot_vector(), test[1].knot_vector(), test[2].knot_vector()};
+    const std::array<KnotVector, 3> trial_knots{
+        trial[0].knot_vector(), trial[1].knot_vector(), trial[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+
+    // The form on the elements alone, that on the six faces alone, and
+    // both in one matrix: the rows first, or the faces first
+    Assembly<3> of_elements(test_knots, trial_knots, {rule, rule, rule},
+                            elements);
+    Assembly<3> of_faces(test_knots, trial_knots, {rule, rule, rule}, elements);
+    Assembly<3> rows_first(test_knots, trial_knots, {rule, rule, rule},
+                           elements);
+    Assembly<3> faces_first(test_knots, trial_knots, {rule, rule, rule},
+                            elements);
+
+    // A coefficient that varies along the faces, one column per term
+    const auto coefficient = [](const Eigen::MatrixXd& points,
+                                Eigen::MatrixXd& values) {
+        // Loop over the points q of the face
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            const double kappa =
+                1.0 + points(0, q) - 0.5 * points(1, q) * points(2, q);
+
+            // Loop over the terms t
+            for (Eigen::Index t = 0; t < values.cols(); ++t) {
+                values(q, t) = kappa + static_cast<double>(t);
+            }
+        }
+    };
+
+    of_elements.add(general_terms<3>(), true);
+    rows_first.add(general_terms<3>(), true);
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < 3; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const BilinearForm<3> form(
+                of_faces.test_space, of_faces.trial_space, of_faces.quadrature,
+                {k, side}, face_terms<3>(k));
+
+            assemble(form, of_faces.test_space, of_faces.trial_space,
+                     coefficient, of_faces.matrix);
+            assemble(form, rows_first.test_space, rows_first.trial_space,
+                     coefficient, rows_first.matrix);
+            assemble(form, faces_first.test_space, faces_first.trial_space,
+                     coefficient, faces_first.matrix);
+        }
+    }
+
+    faces_first.add(general_terms<3>(), true);
+
+    of_elements.matrix.finalize();
+    of_faces.matrix.finalize();
+    rows_first.matrix.finalize();
+    faces_first.matrix.finalize();
+
+    // Differences with the sum, which every rank computes alike
+    PetscReal norm_of_elements = 0.0;
+    PetscReal norm_of_faces = 0.0;
+    PetscReal rows_first_error = 0.0;
+    PetscReal faces_first_error = 0.0;
+    check(MatNorm(of_elements.matrix.mat(), NORM_FROBENIUS, &norm_of_elements));
+    check(MatNorm(of_faces.matrix.mat(), NORM_FROBENIUS, &norm_of_faces));
+    check(MatAXPY(of_elements.matrix.mat(), 1.0, of_faces.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatAXPY(rows_first.matrix.mat(), -1.0, of_elements.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatAXPY(faces_first.matrix.mat(), -1.0, of_elements.matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(rows_first.matrix.mat(), NORM_FROBENIUS, &rows_first_error));
+    check(
+        MatNorm(faces_first.matrix.mat(), NORM_FROBENIUS, &faces_first_error));
+
+    REQUIRE(norm_of_elements > 1.0);
+    REQUIRE(norm_of_faces > 1.0);
+    REQUIRE(rows_first_error <= tolerance * norm_of_elements);
+    REQUIRE(faces_first_error <= tolerance * norm_of_elements);
+}
+
+TEST_CASE("The fluxes of the trial functions through the faces of the grid "
+          "are their stiffness and their Laplacians by the test functions",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // On 5 x 3 x 2 elements, trial functions with continuous first
+    // derivatives, so that their Laplacian has no part at the knots, and
+    // test functions that are only continuous
+    const std::array<BSpline, 3> test = test_bases(true);
+    const std::array<BSpline, 3> trial = smooth_trial_bases(true);
+    const std::array<KnotVector, 3> test_knots{
+        test[0].knot_vector(), test[1].knot_vector(), test[2].knot_vector()};
+    const std::array<KnotVector, 3> trial_knots{
+        trial[0].knot_vector(), trial[1].knot_vector(), trial[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+
+    // Green's identity for a test function N and a trial function M:
+    // int grad N . grad M + int N Laplacian M = int_boundary N d_n M
+    std::vector<BilinearTerm<3>> volume_terms;
+
+    for (int k = 0; k < 3; ++k) {
+        BilinearTerm<3> stiffness{{}, {}, 1.0};
+        stiffness.test_orders[k] = 1;
+        stiffness.trial_orders[k] = 1;
+        volume_terms.push_back(stiffness);
+
+        BilinearTerm<3> laplacian{{}, {}, 1.0};
+        laplacian.trial_orders[k] = 2;
+        volume_terms.push_back(laplacian);
+    }
+
+    Assembly<3> volume(test_knots, trial_knots, {rule, rule, rule}, elements);
+    Assembly<3> identity(test_knots, trial_knots, {rule, rule, rule}, elements);
+
+    volume.add(volume_terms, true);
+    identity.add(volume_terms, true);
+
+    // A coefficient of one
+    const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+        values.setOnes();
+    };
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < 3; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            // Minus the flux N d_n M, with d_n = -d_k on the lower side
+            // and +d_k on the upper one
+            BilinearTerm<3> flux{{}, {}, side == Side::lower ? 1.0 : -1.0};
+            flux.trial_orders[k] = 1;
+
+            const BilinearForm<3> form(identity.test_space,
+                                       identity.trial_space,
+                                       identity.quadrature, {k, side}, {flux});
+
+            assemble(form, identity.test_space, identity.trial_space, one,
+                     identity.matrix);
+        }
+    }
+
+    volume.matrix.finalize();
+    identity.matrix.finalize();
+
+    PetscReal norm = 0.0;
+    PetscReal residual = 0.0;
+    check(MatNorm(volume.matrix.mat(), NORM_INFINITY, &norm));
+    check(MatNorm(identity.matrix.mat(), NORM_INFINITY, &residual));
+
+    INFO("residual " << residual << " against " << norm);
+    REQUIRE(norm > 1.0);
+    REQUIRE(residual <= tolerance * norm);
 }

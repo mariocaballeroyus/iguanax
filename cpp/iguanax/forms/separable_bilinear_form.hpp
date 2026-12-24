@@ -12,41 +12,12 @@
 #include <Eigen/Core>
 
 #include "iguanax/basis/tensor_bspline.hpp"
+#include "iguanax/forms/bilinear_term.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/spaces/function_space.hpp"
 
 namespace iguanax
 {
-
-/**
- * @brief Term of a bilinear form: a constant times the integral of a
- *        derivative of the test function N by a derivative of the trial
- *        function M
- *
- *     c int D^alpha N(u) D^beta M(u) du
- *
- * with the orders alpha_k and beta_k of the derivatives along each direction
- * k. The mass matrix is one term of orders zero, and the Laplacian one term
- * per direction, of order one along it for both functions
- *
- * Replicated: every rank describes a form with the same terms
- *
- * @tparam d Number of directions, from 1 to 3
- */
-template<int d> requires(d >= 1 && d <= 3)
-struct BilinearTerm
-{
-    /// @brief Order alpha_k of the derivative of the test function along
-    ///        each direction
-    std::array<int, d> test_orders;
-
-    /// @brief Order beta_k of the derivative of the trial function along
-    ///        each direction
-    std::array<int, d> trial_orders;
-
-    /// @brief Constant coefficient c
-    double coefficient;
-};
 
 /**
  * @brief Bilinear form between two tensor-product spline spaces whose

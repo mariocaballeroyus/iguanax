@@ -277,13 +277,13 @@ void SeparableBilinearForm<d>::matrix_on(const MultiIndex& element,
         const std::array<int, d>& alpha = terms_[t].test_orders;
         const std::array<int, d>& beta = terms_[t].trial_orders;
 
-        // The coefficient goes into a copy of the integrals of the last
+        // The constant goes into a copy of the integrals of the last
         // direction, c A_{d-1}, so that the product needs no further pass
         const Eigen::Map<const Eigen::MatrixXd> last =
             integrals_on(d - 1, element[d - 1], alpha[d - 1], beta[d - 1]);
         Eigen::Map<Eigen::MatrixXd> scaled(storage.data(), last.rows(),
                                            last.cols());
-        scaled = terms_[t].coefficient * last;
+        scaled = terms_[t].constant * last;
 
         // The first term is written to the matrix and the others to the
         // workspace, from where they are added
@@ -331,7 +331,7 @@ void SeparableBilinearForm<d>::row_of(const MultiIndex& function,
     for (std::size_t t = 0; t < terms_.size(); ++t) {
         const std::array<int, d>& alpha = terms_[t].test_orders;
         const std::array<int, d>& beta = terms_[t].trial_orders;
-        const double c = terms_[t].coefficient;
+        const double c = terms_[t].constant;
 
         // Integrals G_0[i_0, .] of direction 0 over the support, by the
         // trial functions of the stencil

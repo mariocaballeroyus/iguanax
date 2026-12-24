@@ -12,6 +12,7 @@
 #include <Eigen/Core>
 
 #include "iguanax/basis/bspline.hpp"
+#include "iguanax/grid/face.hpp"
 
 namespace iguanax
 {
@@ -21,11 +22,13 @@ namespace iguanax
  *        derivatives, at the same points of each element of a range
  *
  * The points are given on the reference interval [0, 1], and the element
- * that starts at a with length h takes the point x to u = a + h x. On each
- * element the table holds the derivatives of its active functions, of every
- * order below a given number, as BSpline::derivatives_on() gives them at its
- * points. They are computed once, at construction, and handed out as views:
- * the factors of the Kronecker products of a tensor-product basis
+ * that starts at a with length h takes the point x to u = a + h x. Or the
+ * table holds a single point per element, one of its two ends, which is a
+ * knot and is taken as it is. On each element the table holds the
+ * derivatives of its active functions, of every order below a given number,
+ * as BSpline::derivatives_on() gives them at its points. They are computed
+ * once, at construction, and handed out as views: the factors of the
+ * Kronecker products of a tensor-product basis
  *
  * Rank-local: a rank builds it for a range of elements, such as its own in
  * one direction, without communicating
@@ -51,6 +54,28 @@ public:
                  int end,
                  std::span<const double> points,
                  int num_orders);
+
+    /**
+     * @brief Tabulates a basis at one end of each element of a range
+     *
+     * The table holds one point per element: its start or its end. That
+     * point is a knot, taken as it is and not as the start of the element
+     * plus its length, which can miss it in the last place, so that the
+     * functions that vanish there are exactly zero. The derivatives are
+     * the limits from inside the element
+     *
+     * @param bspline Univariate basis
+     * @param begin First element of the range
+     * @param end One past the last element of the range
+     * @param side End of each element: its start on the lower side, its
+     *        end on the upper one
+     * @param num_orders Number of orders held, from order 0, the values
+     *
+     * @pre 0 <= @p begin <= @p end <= bspline.knot_vector().num_elements()
+     * @pre @p num_orders is positive
+     */
+    BSplineTable(
+        const BSpline& bspline, int begin, int end, Side side, int num_orders);
 
     /**
      * @brief Factor of an element and an order: the derivatives of that order
