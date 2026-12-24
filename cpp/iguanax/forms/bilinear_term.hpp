@@ -20,7 +20,9 @@ namespace iguanax
  *
  * with the orders alpha_k and beta_k of the derivatives along each direction
  * k. The mass matrix is one term of orders zero, and the Laplacian one term
- * per direction, of order one along it for both functions
+ * per direction, of order one along it for both functions. A form with
+ * coefficients multiplies the integrand of each term by a coefficient kappa
+ * of its own, given at the points of its rule
  *
  * Replicated: every rank describes a form with the same terms
  *
