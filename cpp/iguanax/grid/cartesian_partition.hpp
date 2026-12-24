@@ -12,6 +12,7 @@
 
 #include <mpi.h>
 
+#include "iguanax/grid/face.hpp"
 #include "iguanax/tensor/global_index.hpp"
 
 namespace iguanax
@@ -118,6 +119,21 @@ public:
      * @pre @p rank lies in [0, size of the communicator)
      */
     Box box_of(int rank) const noexcept;
+
+    /**
+     * @brief Box of the elements owned by the calling rank that touch a
+     *        face of the grid
+     *
+     * It is the owned box cut, along the direction of the face, to the
+     * first layer of elements of the grid or to the last one. On a rank
+     * whose box does not reach that face it is empty, with
+     * begin[k] == end[k] along that direction
+     *
+     * @param face Face of the grid
+     *
+     * @pre face.direction lies in [0, d)
+     */
+    Box owned_box_on(const Face& face) const noexcept;
 
     /// @brief Number of elements owned by the calling rank
     std::int32_t num_owned() const noexcept;

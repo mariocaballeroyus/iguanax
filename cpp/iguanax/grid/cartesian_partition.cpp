@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -161,6 +162,31 @@ auto CartesianPartition<d>::box_of(int rank) const noexcept -> Box
 
         box.begin[k] = cuts_[k][range];
         box.end[k] = cuts_[k][range + 1];
+    }
+
+    return box;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+auto CartesianPartition<d>::owned_box_on(const Face& face) const noexcept -> Box
+{
+    const int k = face.direction;
+
+    assert(0 <= k && k < d);
+
+    Box box = owned_box();
+
+    // Along the direction of the face, a box that starts the grid keeps
+    // its first element, and one that ends the grid keeps its last one.
+    // Any other box reaches no element on that face, and is left empty
+    if (face.side == Side::lower) {
+        box.end[k] = box.begin[k] == 0 ? 1 : box.begin[k];
+    }
+    else {
+        const int num_elements = num_elements_[k];
+
+        box.begin[k] =
+            box.end[k] == num_elements ? num_elements - 1 : box.end[k];
     }
 
     return box;
