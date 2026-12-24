@@ -10,6 +10,7 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
 #include "iguanax/linalg/matrix.hpp"
@@ -30,6 +31,17 @@ namespace iguanax
  * term, which the caller has already sized
  */
 using Source =
+    std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
+
+/**
+ * @brief Coefficients of a bilinear form at the points of a face
+ *
+ * It is called once per face with the coordinates of all its points, of
+ * size (d,num_points) with one column per point, and fills the values of
+ * the coefficients there, of size (num_points,num_terms) with one column
+ * per term, which the caller has already sized
+ */
+using Coefficient =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
 
 /**
@@ -86,6 +98,41 @@ void assemble(const SeparableBilinearForm<d>& form,
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
+              Matrix& matrix);
+
+/**
+ * @brief Adds to a matrix the matrices of a form on faces, on the elements
+ *        of the calling rank that touch the face of the grid of the form
+ *
+ * Every rank evaluates the coefficients at the points of the face of each
+ * of those elements, and adds the matrix of the face to the rows and the
+ * columns of the functions active on the element. A rank away from that
+ * face of the grid adds nothing. It does not communicate: the rows of the
+ * functions that other ranks own are kept by the matrix, and
+ * Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds those elements
+ * @param test Space of the test functions, the rows
+ * @param trial Space of the trial functions, the columns
+ * @param coefficient Coefficients of the terms of the form at the points
+ *        of a face
+ * @param matrix Matrix of the two spaces
+ *
+ * @throws std::invalid_argument If the matrix has not the sizes of the two
+ *         spaces
+ *
+ * @pre @p form and @p matrix were built on @p test and @p trial
+ * @pre @p coefficient does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const BilinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const FunctionSpace<d>& trial,
+              const Coefficient& coefficient,
               Matrix& matrix);
 
 /**
