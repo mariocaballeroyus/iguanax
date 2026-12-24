@@ -66,4 +66,43 @@ BSplineTable::BSplineTable(const BSpline& bspline,
     }
 }
 
+BSplineTable::BSplineTable(
+    const BSpline& bspline, int begin, int end, Side side, int num_orders)
+    : begin_(begin),
+      num_orders_(num_orders),
+      num_active_(bspline.knot_vector().num_active()),
+      num_points_(1)
+{
+    const KnotVector& knot_vector = bspline.knot_vector();
+    const std::span<const double> knots = knot_vector.knots();
+
+    assert(0 <= begin && begin <= end && end <= knot_vector.num_elements());
+    assert(num_orders >= 1);
+
+    const std::size_t num_elements = static_cast<std::size_t>(end - begin);
+    const std::size_t matrix_size = static_cast<std::size_t>(num_active_);
+
+    derivatives_.resize(num_elements * num_orders * matrix_size);
+
+    // Derivatives at the end of an element, reused by every one
+    std::vector<Eigen::MatrixXd> computed(num_orders);
+
+    double* matrix = derivatives_.data();
+
+    // Loop over the elements e of the range
+    for (int e = begin; e < end; ++e) {
+        // The end of the element is the knot t_s or t_{s+1}
+        const int span = knot_vector.element_span(e);
+        const double u = knots[side == Side::lower ? span : span + 1];
+
+        bspline.derivatives_on(e, {&u, 1}, computed);
+
+        // Loop over the orders k, each copied to its column of the table
+        for (int k = 0; k < num_orders; ++k) {
+            std::copy_n(computed[k].data(), matrix_size, matrix);
+            matrix += matrix_size;
+        }
+    }
+}
+
 } // namespace iguanax
