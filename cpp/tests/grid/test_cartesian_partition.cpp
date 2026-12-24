@@ -6,6 +6,7 @@
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 
 #include <array>
@@ -22,6 +23,7 @@
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
 using iguanax::KnotVector;
+using iguanax::Side;
 using iguanax::TensorBSpline;
 
 namespace
@@ -265,6 +267,150 @@ TEST_CASE("The boxes tile the elements, numbered rank by rank",
 
             REQUIRE(next == num_elements);
         }
+    }
+}
+
+TEST_CASE("The layers of the ranks tile each face of the grid",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    // 5 x 4 x 6 elements
+    const std::array<int, 3> num_elements{5, 4, 6};
+
+    // Loop over the numbers of ranks n_0 of direction 0
+    for (int n_0 = 1; n_0 <= size; ++n_0) {
+        // Loop over the numbers of ranks n_1 of direction 1
+        for (int n_1 = 1; n_0 * n_1 <= size; ++n_1) {
+            const int n_2 = size / (n_0 * n_1);
+
+            // Only the grids of the size of the communicator that fit
+            if (n_0 * n_1 * n_2 != size || n_0 > 5 || n_1 > 4 || n_2 > 6) {
+                continue;
+            }
+
+            const CartesianPartition<3> partition(MPI_COMM_WORLD, {5, 4, 6},
+                                                  {n_0, n_1, n_2});
+            const CartesianPartition<3>::Box owned = partition.owned_box();
+
+            // Loop over the directions k normal to the faces
+            for (int k = 0; k < 3; ++k) {
+                // Loop over the two sides of direction k
+                for (const Side side : {Side::lower, Side::upper}) {
+                    const CartesianPartition<3>::Box layer =
+                        partition.owned_box_on({k, side});
+
+                    // The first layer of the grid along k, or the last one
+                    const int first =
+                        side == Side::lower ? 0 : num_elements[k] - 1;
+                    const bool reaches = side == Side::lower
+                                             ? owned.begin[k] == 0
+                                             : owned.end[k] == num_elements[k];
+
+                    // Along k a rank that reaches the face holds that
+                    // layer, and any other holds none, inside its own box.
+                    // Along the other directions the layer is the owned box
+                    int right = 1;
+                    int num_faces = 1;
+
+                    // Loop over the directions l of the layer
+                    for (int l = 0; l < 3; ++l) {
+                        if (l != k) {
+                            right = right && layer.begin[l] == owned.begin[l]
+                                    && layer.end[l] == owned.end[l];
+                        }
+                        else if (reaches) {
+                            right = right && layer.begin[l] == first
+                                    && layer.end[l] == first + 1;
+                        }
+                        else {
+                            right = right && layer.begin[l] == layer.end[l]
+                                    && owned.begin[l] <= layer.begin[l]
+                                    && layer.end[l] <= owned.end[l];
+                        }
+
+                        num_faces *= layer.end[l] - layer.begin[l];
+                    }
+
+                    // Reduced across the ranks before asserting, so that
+                    // all agree
+                    MPI_Allreduce(MPI_IN_PLACE, &right, 1, MPI_INT, MPI_LAND,
+                                  MPI_COMM_WORLD);
+                    MPI_Allreduce(MPI_IN_PLACE, &num_faces, 1, MPI_INT, MPI_SUM,
+                                  MPI_COMM_WORLD);
+
+                    CAPTURE(n_0, n_1, n_2, k, side == Side::upper);
+
+                    // The boxes of the ranks do not overlap, so the layers
+                    // tile the face when they hold all its elements
+                    REQUIRE(right == 1);
+                    REQUIRE(num_faces == 5 * 4 * 6 / num_elements[k]);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("A face of a grid in one direction is a point, and both faces of "
+          "a direction with one element lie on the same elements",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    if (size > 8) {
+        SKIP("Written for at most 8 ranks");
+    }
+
+    SECTION("In one direction")
+    {
+        // 8 elements: from 3 ranks on, some rank reaches neither end
+        const CartesianPartition<1> partition(MPI_COMM_WORLD, {8}, {size});
+        const CartesianPartition<1>::Box owned = partition.owned_box();
+        const CartesianPartition<1>::Box lower =
+            partition.owned_box_on({0, Side::lower});
+        const CartesianPartition<1>::Box upper =
+            partition.owned_box_on({0, Side::upper});
+
+        int right =
+            (owned.begin[0] == 0 ? lower.begin[0] == 0 && lower.end[0] == 1
+                                 : lower.begin[0] == lower.end[0])
+            && (owned.end[0] == 8 ? upper.begin[0] == 7 && upper.end[0] == 8
+                                  : upper.begin[0] == upper.end[0]);
+        std::array<int, 2> num_faces{lower.end[0] - lower.begin[0],
+                                     upper.end[0] - upper.begin[0]};
+
+        MPI_Allreduce(MPI_IN_PLACE, &right, 1, MPI_INT, MPI_LAND,
+                      MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, num_faces.data(), 2, MPI_INT, MPI_SUM,
+                      MPI_COMM_WORLD);
+
+        REQUIRE(right == 1);
+        REQUIRE(num_faces[0] == 1);
+        REQUIRE(num_faces[1] == 1);
+    }
+
+    SECTION("With one element in a direction")
+    {
+        // 8 x 1 elements: every rank reaches both faces of direction 1
+        // with all its elements
+        const CartesianPartition<2> partition(MPI_COMM_WORLD, {8, 1},
+                                              {size, 1});
+        const CartesianPartition<2>::Box owned = partition.owned_box();
+
+        int right = 1;
+
+        for (const Side side : {Side::lower, Side::upper}) {
+            const CartesianPartition<2>::Box layer =
+                partition.owned_box_on({1, side});
+
+            right =
+                right && layer.begin == owned.begin && layer.end == owned.end;
+        }
+
+        MPI_Allreduce(MPI_IN_PLACE, &right, 1, MPI_INT, MPI_LAND,
+                      MPI_COMM_WORLD);
+
+        REQUIRE(right == 1);
     }
 }
 

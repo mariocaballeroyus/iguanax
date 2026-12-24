@@ -9,6 +9,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -28,9 +29,63 @@ LinearForm<d>::LinearForm(const TensorBSpline<d>& test,
                           const MultiIndex& end,
                           const Quadrature<d>& quadrature,
                           std::vector<LinearTerm<d>> terms)
-    : terms_(std::move(terms)), begin_(begin), num_orders_(1)
+    : LinearForm(test, begin, end, quadrature, std::nullopt, std::move(terms))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+LinearForm<d>::LinearForm(const TensorBSpline<d>& test,
+                          const MultiIndex& begin,
+                          const MultiIndex& end,
+                          const Quadrature<d>& quadrature,
+                          const Face& face,
+                          std::vector<LinearTerm<d>> terms)
+    : LinearForm(test,
+                 begin,
+                 end,
+                 quadrature,
+                 std::optional<Face>(face),
+                 std::move(terms))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+LinearForm<d>::LinearForm(const FunctionSpace<d>& test,
+                          const Quadrature<d>& quadrature,
+                          std::vector<LinearTerm<d>> terms)
+    : LinearForm(test.basis(),
+                 test.elements().owned_box().begin,
+                 test.elements().owned_box().end,
+                 quadrature,
+                 std::move(terms))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+LinearForm<d>::LinearForm(const FunctionSpace<d>& test,
+                          const Quadrature<d>& quadrature,
+                          const Face& face,
+                          std::vector<LinearTerm<d>> terms)
+    : LinearForm(test.basis(),
+                 test.elements().owned_box_on(face).begin,
+                 test.elements().owned_box_on(face).end,
+                 quadrature,
+                 face,
+                 std::move(terms))
+{
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+LinearForm<d>::LinearForm(const TensorBSpline<d>& test,
+                          const MultiIndex& begin,
+                          const MultiIndex& end,
+                          const Quadrature<d>& quadrature,
+                          const std::optional<Face>& face,
+                          std::vector<LinearTerm<d>> terms)
+    : terms_(std::move(terms)), face_(face), begin_(begin), num_orders_(1)
 {
     assert(!terms_.empty());
+    assert(!face_ || (0 <= face_->direction && face_->direction < d));
 
     // Loop over the terms of the form, to hold one order more than their
     // largest
@@ -48,79 +103,114 @@ LinearForm<d>::LinearForm(const TensorBSpline<d>& test,
         const BSpline& test_k = test.bspline(k);
         const KnotVector& knot_vector = test_k.knot_vector();
         const std::span<const double> knots = knot_vector.knots();
-        const GaussLegendre& rule = quadrature.rule(k);
-        const std::span<const double> reference = rule.points();
-        const std::span<const double> weights = rule.weights();
 
         assert(0 <= begin[k] && begin[k] <= end[k]
                && end[k] <= knot_vector.num_elements());
 
         num_test_[k] = knot_vector.num_active();
-        num_points_[k] = rule.num_points();
-
-        // Derivatives of the basis at the points of the rule on each
-        // element
-        const BSplineTable table(test_k, begin[k], end[k], reference,
-                                 num_orders_);
 
         const std::size_t num_elements =
             static_cast<std::size_t>(end[k] - begin[k]);
         const std::size_t num_orders = static_cast<std::size_t>(num_orders_);
-        const std::size_t num_points =
-            static_cast<std::size_t>(rule.num_points());
-        const std::size_t factor_size =
-            static_cast<std::size_t>(num_test_[k]) * num_points;
 
-        factors_[k].resize(num_elements * num_orders * factor_size);
-        coordinates_[k].resize(num_elements * num_points);
+        if (face_ && k == face_->direction) {
+            // Along the normal to the face the rule is one point of weight
+            // one, the end of the element on the side of the face
+            num_points_[k] = 1;
 
-        // Weights of the points of an element, reused by every one
-        Eigen::VectorXd mapped(rule.num_points());
+            const std::size_t factor_size =
+                static_cast<std::size_t>(num_test_[k]);
 
-        double* factor = factors_[k].data();
-        double* coordinate = coordinates_[k].data();
+            factors_[k].resize(num_elements * num_orders * factor_size);
+            coordinates_[k].resize(num_elements);
 
-        // Loop over the elements e of the box
-        for (int e = begin[k]; e < end[k]; ++e) {
-            // The element starts at a = t_s with the length
-            // h = t_{s+1} - t_s
-            const int span = knot_vector.element_span(e);
-            const double a = knots[span];
-            const double h = knots[span + 1] - a;
+            // Derivatives of the basis at the end of an element, reused by
+            // every one
+            std::vector<Eigen::MatrixXd> derivatives(num_orders);
 
-            // Loop over the points q, each at u_q = a + h x_q with the
-            // weight v_q = h w_q on the element
-            for (int q = 0; q < rule.num_points(); ++q) {
-                coordinate[q] = a + h * reference[q];
-                mapped[q] = h * weights[q];
+            double* factor = factors_[k].data();
+            double* coordinate = coordinates_[k].data();
+
+            // Loop over the elements e of the box
+            for (int e = begin[k]; e < end[k]; ++e) {
+                // The end of the element is a knot, t_s or t_{s+1}. It is
+                // taken as it is, and not as the start plus the length, so
+                // that the functions that vanish there are exactly zero
+                const int span = knot_vector.element_span(e);
+                const double u =
+                    knots[face_->side == Side::lower ? span : span + 1];
+
+                *coordinate = u;
+                ++coordinate;
+
+                test_k.derivatives_on(e, {&u, 1}, derivatives);
+
+                // Loop over the orders alpha of the test functions
+                for (std::size_t alpha = 0; alpha < num_orders; ++alpha) {
+                    // F_k[r, 0] = D^alpha N_r(u), the limit from inside
+                    // the element
+                    std::copy_n(derivatives[alpha].data(), factor_size, factor);
+
+                    factor += factor_size;
+                }
             }
+        }
+        else {
+            const GaussLegendre& rule = quadrature.rule(k);
+            const std::span<const double> reference = rule.points();
+            const std::span<const double> weights = rule.weights();
 
-            coordinate += rule.num_points();
+            num_points_[k] = rule.num_points();
 
-            // Loop over the orders alpha of the test functions
-            for (int alpha = 0; alpha < num_orders_; ++alpha) {
-                // F_k[r, q] = v_q D^alpha N_r(u_q)
-                Eigen::Map<Eigen::MatrixXd>(factor, num_test_[k],
-                                            num_points_[k])
-                    .noalias() =
-                    table.factor_on(e, alpha) * mapped.asDiagonal();
+            // Derivatives of the basis at the points of the rule on each
+            // element
+            const BSplineTable table(test_k, begin[k], end[k], reference,
+                                     num_orders_);
 
-                factor += factor_size;
+            const std::size_t num_points =
+                static_cast<std::size_t>(rule.num_points());
+            const std::size_t factor_size =
+                static_cast<std::size_t>(num_test_[k]) * num_points;
+
+            factors_[k].resize(num_elements * num_orders * factor_size);
+            coordinates_[k].resize(num_elements * num_points);
+
+            // Weights of the points of an element, reused by every one
+            Eigen::VectorXd mapped(rule.num_points());
+
+            double* factor = factors_[k].data();
+            double* coordinate = coordinates_[k].data();
+
+            // Loop over the elements e of the box
+            for (int e = begin[k]; e < end[k]; ++e) {
+                // The element starts at a = t_s with the length
+                // h = t_{s+1} - t_s
+                const int span = knot_vector.element_span(e);
+                const double a = knots[span];
+                const double h = knots[span + 1] - a;
+
+                // Loop over the points q, each at u_q = a + h x_q with the
+                // weight v_q = h w_q on the element
+                for (int q = 0; q < rule.num_points(); ++q) {
+                    coordinate[q] = a + h * reference[q];
+                    mapped[q] = h * weights[q];
+                }
+
+                coordinate += rule.num_points();
+
+                // Loop over the orders alpha of the test functions
+                for (int alpha = 0; alpha < num_orders_; ++alpha) {
+                    // F_k[r, q] = v_q D^alpha N_r(u_q)
+                    Eigen::Map<Eigen::MatrixXd>(factor, num_test_[k],
+                                                num_points_[k])
+                        .noalias() =
+                        table.factor_on(e, alpha) * mapped.asDiagonal();
+
+                    factor += factor_size;
+                }
             }
         }
     }
-}
-
-template<int d> requires(d >= 1 && d <= 3)
-LinearForm<d>::LinearForm(const FunctionSpace<d>& test,
-                          const Quadrature<d>& quadrature,
-                          std::vector<LinearTerm<d>> terms)
-    : LinearForm(test.basis(),
-                 test.elements().owned_box().begin,
-                 test.elements().owned_box().end,
-                 quadrature,
-                 std::move(terms))
-{
 }
 
 template<int d> requires(d >= 1 && d <= 3)

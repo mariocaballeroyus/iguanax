@@ -7,11 +7,13 @@
 #define IGUANAX_FORMS_LINEAR_FORM_HPP
 
 #include <array>
+#include <optional>
 #include <vector>
 
 #include <Eigen/Core>
 
 #include "iguanax/basis/tensor_bspline.hpp"
+#include "iguanax/grid/face.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/spaces/function_space.hpp"
 
@@ -61,6 +63,17 @@ struct LinearTerm
  *
  * The sources are arbitrary functions: only the rule is a tensor product
  *
+ * A form may integrate on one face of each element instead. The rule of a
+ * face is that of its element with one point along the direction normal to
+ * the face: the end of the element on that side, whose coordinate is the
+ * knot itself, with the weight one, so that no length is integrated along
+ * that direction. The factor of that direction is then the column
+ *
+ *     F_k[r, 0] = D^alpha N_r(end)
+ *
+ * of the limits from inside the element, and all the rest stays as it is.
+ * In one direction the face is that point alone
+ *
  * Rank-local: a rank builds it for a box of elements, or for its own
  * elements of a space, without communicating. It keeps nothing of the basis
  * or the space it was built from
@@ -93,6 +106,32 @@ public:
                std::vector<LinearTerm<d>> terms);
 
     /**
+     * @brief Tabulates the factors of each direction on one face of each
+     *        element of a box
+     *
+     * An assembly takes such a form on the elements of the rank that touch
+     * that face of the grid alone, which the box must hold
+     *
+     * @param test Basis of the test functions
+     * @param begin First element of the box in each direction
+     * @param end One past the last element of the box in each direction
+     * @param quadrature Tensor-product rule of the elements, whose rule
+     *        along the direction of the face is not used
+     * @param face Face of each element on which the form integrates
+     * @param terms Terms of the form
+     *
+     * @pre 0 <= begin[k] <= end[k] <= number of elements of direction k
+     * @pre face.direction lies in [0, d)
+     * @pre @p terms is not empty, and its orders are not negative
+     */
+    LinearForm(const TensorBSpline<d>& test,
+               const MultiIndex& begin,
+               const MultiIndex& end,
+               const Quadrature<d>& quadrature,
+               const Face& face,
+               std::vector<LinearTerm<d>> terms);
+
+    /**
      * @brief Tabulates the factors of each direction for a space, on the
      *        elements of the calling rank
      *
@@ -109,11 +148,39 @@ public:
                const Quadrature<d>& quadrature,
                std::vector<LinearTerm<d>> terms);
 
+    /**
+     * @brief Tabulates the factors of each direction for a space on a face
+     *        of the grid, on the elements of the calling rank that touch it
+     *
+     * It is the form of the basis of the space on the faces of the box of
+     * elements that the calling rank owns on that face of the grid, which
+     * an assembly on that space takes. The box is empty on a rank away
+     * from that face
+     *
+     * @param test Space of the test functions
+     * @param quadrature Tensor-product rule of the elements, whose rule
+     *        along the direction of the face is not used
+     * @param face Face of the grid
+     * @param terms Terms of the form
+     *
+     * @pre face.direction lies in [0, d)
+     * @pre @p terms is not empty, and its orders are not negative
+     */
+    LinearForm(const FunctionSpace<d>& test,
+               const Quadrature<d>& quadrature,
+               const Face& face,
+               std::vector<LinearTerm<d>> terms);
+
     /// @brief Number of terms of the form, each with its own source
     int num_terms() const noexcept { return static_cast<int>(terms_.size()); }
 
+    /// @brief Face of each element on which the form integrates, or none
+    ///        when it integrates on the elements themselves
+    const std::optional<Face>& face() const noexcept { return face_; }
+
     /**
-     * @brief Points of the rule on an element, where the sources are given
+     * @brief Points of the rule on an element, or on its face, where the
+     *        sources are given
      *
      * @param element Index of the element in each direction
      * @param points Coordinates of the points, of size (d,num_points), with
@@ -125,12 +192,12 @@ public:
     void points_on(const MultiIndex& element, Eigen::MatrixXd& points) const;
 
     /**
-     * @brief Element vector of the form
+     * @brief Vector of the form on an element, or on its face
      *
      * @param element Index of the element in each direction
-     * @param values Sources at the points of the element, of size
-     *        (num_points,num_terms), with one column per term and the
-     *        points in the order of points_on()
+     * @param values Sources at the points of the element, or of its face,
+     *        of size (num_points,num_terms), with one column per term and
+     *        the points in the order of points_on()
      * @param workspace Scratch memory, resized when needed
      * @param vector Element vector, with an entry per test function active
      *        on the element, ordered as their multi-indices with direction
@@ -147,6 +214,27 @@ public:
 
 private:
     /**
+     * @brief Tabulates the factors of each direction on a box of elements,
+     *        or on one face of each of them when a face is given
+     *
+     * The public constructors on a box delegate to it
+     *
+     * @param test Basis of the test functions
+     * @param begin First element of the box in each direction
+     * @param end One past the last element of the box in each direction
+     * @param quadrature Tensor-product rule of the elements
+     * @param face Face of each element on which the form integrates, if
+     *        any
+     * @param terms Terms of the form
+     */
+    LinearForm(const TensorBSpline<d>& test,
+               const MultiIndex& begin,
+               const MultiIndex& end,
+               const Quadrature<d>& quadrature,
+               const std::optional<Face>& face,
+               std::vector<LinearTerm<d>> terms);
+
+    /**
      * @brief Factor of a direction on one of its elements, for an order
      *
      * @param direction Direction index k
@@ -161,6 +249,9 @@ private:
     /// @brief Terms of the form
     std::vector<LinearTerm<d>> terms_;
 
+    /// @brief Face of each element on which the form integrates, if any
+    std::optional<Face> face_;
+
     /// @brief First element of the box in each direction
     MultiIndex begin_;
 
@@ -172,7 +263,8 @@ private:
     ///        direction, p_k + 1
     std::array<Eigen::Index, d> num_test_;
 
-    /// @brief Number of points n_k of an element in each direction
+    /// @brief Number of points n_k of an element in each direction, one
+    ///        along the direction normal to a face
     std::array<Eigen::Index, d> num_points_;
 
     /// @brief Factors of each direction: element after element and order

@@ -9,6 +9,7 @@
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
 #include <iguanax/linalg/vector.hpp>
@@ -50,6 +51,7 @@ using iguanax::LinearTerm;
 using iguanax::Matrix;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
+using iguanax::Side;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
 
@@ -540,6 +542,112 @@ double integral_error(const std::array<KnotVector, d>& knots,
     }
 
     check(VecRestoreArrayRead(load.vec(), &owned));
+
+    return largest_on_any_rank(error);
+}
+
+/// @brief Largest difference, over the faces of the grid and the functions
+///        of every rank, between the load vector of a source of one on a
+///        face and the integrals of the functions over it. On a face normal
+///        to direction k only the first or the last function of that
+///        direction does not vanish, where it is one, so its integral is
+///        the product of those of the other directions. Two forms are
+///        assembled: that of the space, which holds the elements of the
+///        rank on the face of the grid, and one that holds that face of
+///        every element of the rank, of which the assembly must take the
+///        same elements alone
+template<int d>
+double face_integral_error(const std::array<KnotVector, d>& knots,
+                           const Quadrature<d>& quadrature,
+                           const CartesianPartition<d>& elements)
+{
+    const FunctionSpace<d> space(knots, elements);
+    const auto [owned_begin, owned_end] = elements.owned_box();
+
+    std::vector<LinearTerm<d>> terms(1);
+    terms[0].test_orders.fill(0);
+
+    std::array<std::vector<double>, d> integral;
+
+    for (int k = 0; k < d; ++k) {
+        integral[k] = integrals(knots[k]);
+    }
+
+    const auto [first, last] = space.owned_functions();
+    double error = 0.0;
+
+    // Loop over the directions k normal to the faces. Every rank assembles
+    // every face, and those away from it add nothing
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const LinearForm<d> of_space(space, quadrature, {k, side}, terms);
+            const LinearForm<d> of_every_element(space.basis(), owned_begin,
+                                                 owned_end, quadrature,
+                                                 {k, side}, terms);
+
+            Vector load(space.index_map());
+            Vector load_of_every_element = load.duplicate();
+
+            assemble(
+                of_space, space,
+                [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+                    values.setOnes();
+                },
+                load);
+            assemble(
+                of_every_element, space,
+                [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+                    values.setOnes();
+                },
+                load_of_every_element);
+
+            load.finalize();
+            load_of_every_element.finalize();
+
+            // The function of direction k that is one on the face
+            const int on_the_face =
+                side == Side::lower ? 0 : knots[k].num_functions() - 1;
+
+            PetscInt num_owned = 0;
+            const PetscScalar* owned = nullptr;
+            const PetscScalar* owned_of_every_element = nullptr;
+            check(VecGetLocalSize(load.vec(), &num_owned));
+            check(VecGetArrayRead(load.vec(), &owned));
+            check(VecGetArrayRead(load_of_every_element.vec(),
+                                  &owned_of_every_element));
+
+            // Loop over the functions n that the rank owns, in the order
+            // of their global indices: their box with direction 0 fastest
+            for (PetscInt n = 0; n < num_owned; ++n) {
+                double exact = 1.0;
+                PetscInt rest = n;
+
+                // Loop over the directions l of the function
+                for (int l = 0; l < d; ++l) {
+                    const int width = last[l] - first[l];
+                    const int i_l = first[l] + static_cast<int>(rest % width);
+
+                    if (l != k) {
+                        exact *= integral[l][i_l];
+                    }
+                    else if (i_l != on_the_face) {
+                        exact = 0.0;
+                    }
+
+                    rest /= width;
+                }
+
+                error = std::max(error, std::abs(owned[n] - exact));
+                error = std::max(error,
+                                 std::abs(owned_of_every_element[n] - exact));
+            }
+
+            check(VecRestoreArrayRead(load.vec(), &owned));
+            check(VecRestoreArrayRead(load_of_every_element.vec(),
+                                      &owned_of_every_element));
+        }
+    }
 
     return largest_on_any_rank(error);
 }
@@ -1066,10 +1174,60 @@ TEST_CASE("A source of one gives the integral of every function, and a "
     check(VecSum(load.vec(), &load_sum));
     check(VecSum(flux.vec(), &flux_sum));
 
+    // On the faces of the grid: a source of one, and g . n with the
+    // outward normal -e_k on the lower side of direction k and +e_k on the
+    // upper one
+    Vector boundary_load = load.duplicate();
+    Vector boundary_flux = load.duplicate();
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < 3; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const LinearForm<3> face_form(space, quadrature, {k, side},
+                                          {{{0, 0, 0}}});
+            const double normal_flux =
+                (side == Side::lower ? -1.0 : 1.0) * g[k];
+
+            assemble(
+                face_form, space,
+                [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+                    values.setOnes();
+                },
+                boundary_load);
+            assemble(
+                face_form, space,
+                [normal_flux](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+                    values.setConstant(normal_flux);
+                },
+                boundary_flux);
+        }
+    }
+
+    boundary_load.finalize();
+    boundary_flux.finalize();
+
+    // The functions add up to one on every face, so their integrals over
+    // the faces add up to the measure of the boundary. A constant vector
+    // has no divergence, so its loads on the faces are those by the
+    // gradients in the volume
+    PetscScalar boundary_sum = 0.0;
+    PetscReal flux_norm = 0.0;
+    PetscReal flux_difference = 0.0;
+    check(VecSum(boundary_load.vec(), &boundary_sum));
+    check(VecNorm(flux.vec(), NORM_INFINITY, &flux_norm));
+    check(VecAXPY(boundary_flux.vec(), -1.0, flux.vec()));
+    check(VecNorm(boundary_flux.vec(), NORM_INFINITY, &flux_difference));
+
     REQUIRE(load_error <= tolerance);
     REQUIRE(flux_error <= tolerance);
     REQUIRE_THAT(load_sum, WithinRel(5.0 * 3.0 * 1.5, tolerance));
     REQUIRE(std::abs(flux_sum) <= 10.0 * tolerance);
+    REQUIRE_THAT(
+        boundary_sum,
+        WithinRel(2.0 * (5.0 * 3.0 + 5.0 * 1.5 + 3.0 * 1.5), tolerance));
+    REQUIRE(flux_norm > 0.0);
+    REQUIRE(flux_difference <= tolerance * flux_norm);
 }
 
 TEST_CASE("Assembling two sources adds them, and assembling twice doubles",
@@ -1210,4 +1368,247 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
                       std::invalid_argument);
     REQUIRE_THROWS_AS(assemble(load_form, test_space, one, load_of_trial_space),
                       std::invalid_argument);
+}
+
+TEST_CASE("A source of one on a face of the grid gives the integral of every "
+          "function over it",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        // The faces are the two ends of 8 elements: from 3 ranks on, some
+        // rank touches neither
+        const std::array<BSpline, 3> all = test_bases(false);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(face_integral_error<1>({all[0].knot_vector()},
+                                       Quadrature<1>({rule}), elements)
+                <= tolerance);
+    }
+
+    SECTION("In two directions")
+    {
+        // Degrees 2 and 1 on 5 x 3 elements
+        const std::array<BSpline, 3> all = test_bases(true);
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(
+            face_integral_error<2>({all[0].knot_vector(), all[1].knot_vector()},
+                                   Quadrature<2>({rule, rule}), elements)
+            <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1 on 5 x 3 x 2 elements
+        const std::array<BSpline, 3> all = test_bases(true);
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(
+            face_integral_error<3>({all[0].knot_vector(), all[1].knot_vector(),
+                                    all[2].knot_vector()},
+                                   Quadrature<3>({rule, rule, rule}), elements)
+            <= tolerance);
+    }
+
+    SECTION("With one element in a direction")
+    {
+        // 8 x 1 elements: the two faces of the second direction lie on
+        // the same elements, each integrated from its own end
+        const std::array<BSpline, 3> all = test_bases(false);
+        const std::vector<double> one_element{0.25, 1.0};
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {8, 1}, {size, 1});
+
+        REQUIRE(face_integral_error<2>(
+                    {all[0].knot_vector(),
+                     basis_over(2, one_element, 1).knot_vector()},
+                    Quadrature<2>({rule, rule}), elements)
+                <= tolerance);
+    }
+}
+
+TEST_CASE("On one element per rank, a source of one on a face of the grid "
+          "gives the integral of every function over it",
+          "[assemble]")
+{
+    if (num_ranks() != 8) {
+        SKIP("Written for 8 ranks");
+    }
+
+    // 2 x 2 x 2 elements on 2 x 2 x 2 ranks: the element of each rank has a
+    // face on three faces of the grid
+    const std::vector<double> two_elements{0.0, 0.5, 1.5};
+    const KnotVector knots = basis_over(2, two_elements, 1).knot_vector();
+    const GaussLegendre rule(num_points);
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {2, 2, 2}, {2, 2, 2});
+
+    REQUIRE(face_integral_error<3>({knots, knots, knots},
+                                   Quadrature<3>({rule, rule, rule}), elements)
+            <= tolerance);
+}
+
+TEST_CASE("The loads of a vector field on the faces of the grid are its "
+          "volume loads with its divergence",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // Degrees 2, 1 and 1 on 5 x 3 x 2 elements of the box
+    // [0, 5] x [-1, 2] x [0, 1.5]
+    const std::array<BSpline, 3> bases = test_bases(true);
+    const std::array<KnotVector, 3> knots{
+        bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const Quadrature<3> quadrature({rule, rule, rule});
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const FunctionSpace<3> space(knots, elements);
+
+    // The field g = (u_0^2 + u_1 u_2, u_0 u_1 - 2 u_2, 1 + u_0 u_2^2), whose
+    // products by the functions the rule integrates exactly
+    const auto g = [](const Eigen::MatrixXd& points, Eigen::Index q, int k) {
+        const double u_0 = points(0, q);
+        const double u_1 = points(1, q);
+        const double u_2 = points(2, q);
+
+        return k == 0
+                   ? u_0 * u_0 + u_1 * u_2
+                   : (k == 1 ? u_0 * u_1 - 2.0 * u_2 : 1.0 + u_0 * u_2 * u_2);
+    };
+
+    // In the volume: the integrals of (div g) N + g . grad N, with
+    // div g = 3 u_0 + 2 u_0 u_2
+    const LinearForm<3> volume_form(
+        space, quadrature,
+        {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}});
+
+    Vector volume(space.index_map());
+    Vector boundary = volume.duplicate();
+
+    assemble(
+        volume_form, space,
+        [&g](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
+            // Loop over the points q of the element
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                values(q, 0) =
+                    3.0 * points(0, q) + 2.0 * points(0, q) * points(2, q);
+                values(q, 1) = g(points, q, 0);
+                values(q, 2) = g(points, q, 1);
+                values(q, 3) = g(points, q, 2);
+            }
+        },
+        volume);
+    volume.finalize();
+
+    // On the faces: the integrals of (g . n) N, with the outward normal
+    // -e_k on the lower side of direction k and +e_k on the upper one. Loop
+    // over the directions k normal to the faces
+    for (int k = 0; k < 3; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const LinearForm<3> face_form(space, quadrature, {k, side},
+                                          {{{0, 0, 0}}});
+            const double sign = side == Side::lower ? -1.0 : 1.0;
+
+            assemble(
+                face_form, space,
+                [&g, k, sign](const Eigen::MatrixXd& points,
+                              Eigen::MatrixXd& values) {
+                    // Loop over the points q of the face
+                    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                        values(q, 0) = sign * g(points, q, k);
+                    }
+                },
+                boundary);
+        }
+    }
+
+    boundary.finalize();
+
+    PetscReal norm = 0.0;
+    PetscReal boundary_norm = 0.0;
+    PetscReal difference = 0.0;
+    check(VecNorm(volume.vec(), NORM_INFINITY, &norm));
+    check(VecNorm(boundary.vec(), NORM_INFINITY, &boundary_norm));
+    check(VecAXPY(boundary.vec(), -1.0, volume.vec()));
+    check(VecNorm(boundary.vec(), NORM_INFINITY, &difference));
+
+    REQUIRE(norm > 1.0);
+    REQUIRE(boundary_norm > 1.0);
+    REQUIRE(difference <= tolerance * norm);
+}
+
+TEST_CASE("A form on faces built on every element of the rank assembles as "
+          "the form of the space",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // Degrees 2, 1 and 1 on 5 x 3 x 2 elements
+    const std::array<BSpline, 3> bases = test_bases(true);
+    const std::array<KnotVector, 3> knots{
+        bases[0].knot_vector(), bases[1].knot_vector(), bases[2].knot_vector()};
+    const GaussLegendre rule(num_points);
+    const Quadrature<3> quadrature({rule, rule, rule});
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const FunctionSpace<3> space(knots, elements);
+    const auto [begin, end] = elements.owned_box();
+
+    const int k = GENERATE(0, 1, 2);
+    const Side side = GENERATE(Side::lower, Side::upper);
+    CAPTURE(k, side == Side::upper);
+
+    // The form of the space holds the elements of the rank on the face of
+    // the grid. The other holds that face of every element of the rank,
+    // and the assembly still takes those of the face of the grid alone
+    const std::vector<LinearTerm<3>> terms{{{0, 0, 0}}, {{1, 0, 1}}};
+    const LinearForm<3> of_space(space, quadrature, {k, side}, terms);
+    const LinearForm<3> of_every_element(TensorBSpline<3>(bases), begin, end,
+                                         quadrature, {k, side}, terms);
+
+    const auto source = [](const Eigen::MatrixXd& points,
+                           Eigen::MatrixXd& values) {
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) =
+                std::cos(points(0, q) + 2.0 * points(1, q)) - points(2, q);
+            values(q, 1) = points(0, q) * points(1, q) + 0.5;
+        }
+    };
+
+    Vector expected(space.index_map());
+    Vector computed = expected.duplicate();
+
+    assemble(of_space, space, source, expected);
+    assemble(of_every_element, space, source, computed);
+
+    expected.finalize();
+    computed.finalize();
+
+    PetscReal norm = 0.0;
+    PetscReal difference = 0.0;
+    check(VecNorm(expected.vec(), NORM_INFINITY, &norm));
+    check(VecAXPY(computed.vec(), -1.0, expected.vec()));
+    check(VecNorm(computed.vec(), NORM_INFINITY, &difference));
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(difference <= tolerance * norm);
 }

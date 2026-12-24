@@ -7,6 +7,7 @@
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/linear_solver.hpp>
 #include <iguanax/linalg/matrix.hpp>
@@ -43,13 +44,14 @@ using iguanax::LinearTerm;
 using iguanax::Matrix;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
+using iguanax::Side;
 using iguanax::Vector;
 
 namespace
 {
 
-/// @brief Error allowed in a coefficient of a direct solve, of the order
-///        of one, which the conditioning of the mass matrix amplifies
+/// @brief Error allowed in a coefficient of a direct solve, which the
+///        conditioning of the matrix amplifies
 constexpr double tolerance = 1e-11;
 
 /// @brief Number of points of the rule of every direction, which integrates
@@ -110,7 +112,10 @@ template<int d> std::array<KnotVector, d> knot_vectors_in()
 {
     const std::array<KnotVector, 3> all = knot_vectors();
 
-    if constexpr (d == 2) {
+    if constexpr (d == 1) {
+        return {all[0]};
+    }
+    else if constexpr (d == 2) {
         return {all[0], all[1]};
     }
     else {
@@ -146,8 +151,8 @@ std::vector<double> greville(const KnotVector& knot_vector)
 ///        abscissae
 template<int d> using Product = std::array<std::array<double, 2>, d>;
 
-/// @brief The mass system of a space, set up by every rank: its space, its
-///        rule and its matrix, with what the tests do on them
+/// @brief A system of a space, set up by every rank: its space, its rule
+///        and its matrix, with what the tests do on them
 template<int d> struct System
 {
     explicit System(const CartesianPartition<d>& elements)
@@ -163,7 +168,10 @@ template<int d> struct System
     {
         const GaussLegendre rule(num_points);
 
-        if constexpr (d == 2) {
+        if constexpr (d == 1) {
+            return {rule};
+        }
+        else if constexpr (d == 2) {
             return {rule, rule};
         }
         else {
@@ -289,6 +297,99 @@ double projection_error(const CartesianPartition<d>& elements,
     return system.error(solution, function, 1.0);
 }
 
+/// @brief Largest error of the coefficients of a function u, a product of
+///        factors linear in each coordinate, that a solver gives for the
+///        problem -Laplacian u + u = f with the flux d_n u given on every
+///        face of the grid. The matrix is the stiffness plus the mass, by
+///        rows. The Laplacian of u vanishes, so the load is that of f = u
+///        on the elements plus, on each face, that of the flux, which is
+///        minus or plus the derivative along the direction of the face
+template<int d>
+double neumann_error(const CartesianPartition<d>& elements,
+                     const Product<d>& function)
+{
+    System<d> system(elements);
+
+    // The mass, and one term of the Laplacian per direction
+    std::vector<BilinearTerm<d>> terms(1 + d, BilinearTerm<d>{{}, {}, 1.0});
+
+    for (int k = 0; k < d; ++k) {
+        terms[1 + k].test_orders[k] = 1;
+        terms[1 + k].trial_orders[k] = 1;
+    }
+
+    const SeparableBilinearForm<d> form(system.space, system.space,
+                                        system.quadrature, terms);
+
+    assemble(form, system.space, system.matrix);
+    system.matrix.finalize();
+
+    std::vector<LinearTerm<d>> load_terms(1);
+    load_terms[0].test_orders.fill(0);
+
+    Vector load(system.space.index_map());
+    Vector solution = load.duplicate();
+
+    // The load on the elements, and then on the faces, before the values
+    // of other ranks are sent
+    const LinearForm<d> load_form(system.space, system.quadrature, load_terms);
+
+    assemble(
+        load_form, system.space,
+        [&function](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
+            // Loop over the points q of the element
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                double value = 1.0;
+
+                for (int k = 0; k < d; ++k) {
+                    value *= function[k][0] + function[k][1] * points(k, q);
+                }
+
+                values(q, 0) = value;
+            }
+        },
+        load);
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const LinearForm<d> flux_form(system.space, system.quadrature,
+                                          {k, side}, load_terms);
+            const double sign = side == Side::lower ? -1.0 : 1.0;
+
+            assemble(
+                flux_form, system.space,
+                [&function, k, sign](const Eigen::MatrixXd& points,
+                                     Eigen::MatrixXd& values) {
+                    // Loop over the points q of the face
+                    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                        // d_n u = +-b_k prod_{l != k} (a_l + b_l u_l)
+                        double value = sign * function[k][1];
+
+                        // Loop over the other directions l
+                        for (int l = 0; l < d; ++l) {
+                            if (l != k) {
+                                value *= function[l][0]
+                                         + function[l][1] * points(l, q);
+                            }
+                        }
+
+                        values(q, 0) = value;
+                    }
+                },
+                load);
+        }
+    }
+
+    load.finalize();
+
+    LinearSolver solver(system.matrix);
+    solver.solve(load, solution);
+
+    return system.error(solution, function, 1.0);
+}
+
 /// @brief Whether a solve throws on every rank, with a reason in its
 ///        message. A solve that threw on some ranks only would leave the
 ///        others waiting in the next collective call, so the exception is
@@ -382,6 +483,53 @@ TEST_CASE("The mass system of a function of the space gives its coefficients",
                                     {{{1.0, 2.0}, {3.0, -1.0}, {0.5, 1.0}}})
                 <= tolerance);
     }
+}
+
+TEST_CASE("A reaction-diffusion problem with the flux given on every face "
+          "gives the coefficients of its solution",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(neumann_error<2>(elements, {{{1.0, 2.0}, {3.0, -1.0}}})
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(
+            neumann_error<3>(elements, {{{1.0, 2.0}, {3.0, -1.0}, {0.5, 1.0}}})
+            <= tolerance);
+    }
+}
+
+TEST_CASE("A reaction-diffusion problem in one direction, with the flux "
+          "given at both ends, gives the coefficients of its solution",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (size > 5) {
+        SKIP("Written for at most 5 ranks");
+    }
+
+    // The faces are the two ends of 5 elements: from 3 ranks on, some rank
+    // touches neither
+    const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+
+    REQUIRE(neumann_error<1>(elements, {{{1.0, 2.0}}}) <= tolerance);
 }
 
 TEST_CASE("With no options, the systems are solved by a direct method",

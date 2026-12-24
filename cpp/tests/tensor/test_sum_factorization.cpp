@@ -163,6 +163,72 @@ TEST_CASE("A sum factorization of square factors of one size equals "
     }
 }
 
+TEST_CASE("A sum factorization with one point in a direction equals "
+          "multiplying by the Kronecker product",
+          "[sum_factorization]")
+{
+    // As on a face of an element, whose rule has one point along the
+    // direction normal to it: each direction in turn has a factor of one
+    // column, and the others have factors of several rows and points
+    const Eigen::MatrixXd larger = Eigen::MatrixXd::Random(8, 9);
+    const Eigen::VectorXd longer = Eigen::VectorXd::Random(5 + 6 * 6);
+
+    Eigen::MatrixXd product;
+    Eigen::VectorXd workspace;
+    Eigen::VectorXd result;
+
+    // Loop over the directions k of the factor of one column
+    for (int k = 0; k < 3; ++k) {
+        // Loop over the numbers of rows a of the factors. From 2 to 5 rows
+        // the other factors are also square, as those that the sums of a
+        // fixed length take, which a factor of one column must not reach
+        for (int a = 1; a <= 6; ++a) {
+            // Loop over the other factors: of 3, 2 and 4 points, or square
+            for (const bool square : {false, true}) {
+                const int n_0 = k == 0 ? 1 : (square ? a : 3);
+                const int n_1 = k == 1 ? 1 : (square ? a : 2);
+                const int n_2 = k == 2 ? 1 : (square ? a : 4);
+
+                const auto factor_0 = larger.block(1, 0, a, n_0);
+                const auto factor_1 = larger.block(0, 2, a, n_1);
+                const auto factor_2 = larger.block(2, 3, a, n_2);
+
+                CAPTURE(k, a, square);
+
+                if (k == 0) {
+                    // In one direction the face is a point
+                    sum_factorization<1>({factor_0}, longer.segment(5, n_0),
+                                         workspace, result);
+                    const Eigen::VectorXd expected_1 =
+                        factor_0 * longer.segment(5, n_0);
+                    REQUIRE(result.size() == expected_1.size());
+                    REQUIRE(difference(result, expected_1) <= tolerance);
+                }
+
+                if (k < 2) {
+                    sum_factorization<2>({factor_0, factor_1},
+                                         longer.segment(5, n_0 * n_1),
+                                         workspace, result);
+                    kronecker_product<2>({factor_0, factor_1}, product);
+                    const Eigen::VectorXd expected_2 =
+                        product * longer.segment(5, n_0 * n_1);
+                    REQUIRE(result.size() == expected_2.size());
+                    REQUIRE(difference(result, expected_2) <= tolerance);
+                }
+
+                sum_factorization<3>({factor_0, factor_1, factor_2},
+                                     longer.segment(5, n_0 * n_1 * n_2),
+                                     workspace, result);
+                kronecker_product<3>({factor_0, factor_1, factor_2}, product);
+                const Eigen::VectorXd expected_3 =
+                    product * longer.segment(5, n_0 * n_1 * n_2);
+                REQUIRE(result.size() == expected_3.size());
+                REQUIRE(difference(result, expected_3) <= tolerance);
+            }
+        }
+    }
+}
+
 TEST_CASE("A sum factorization without points gives zeros",
           "[sum_factorization]")
 {
