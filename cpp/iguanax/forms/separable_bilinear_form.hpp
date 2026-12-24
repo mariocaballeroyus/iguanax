@@ -44,8 +44,8 @@ struct BilinearTerm
     ///        each direction
     std::array<int, d> trial_orders;
 
-    /// @brief Constant coefficient c
-    double coefficient;
+    /// @brief Constant c
+    double constant;
 };
 
 /**

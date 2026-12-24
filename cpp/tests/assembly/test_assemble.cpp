@@ -145,7 +145,7 @@ template<int d> std::vector<BilinearTerm<d>> mass_terms()
     return {BilinearTerm<d>{{}, {}, 1.0}};
 }
 
-/// @brief A form that is not symmetric: a diffusion of coefficient 0.5, a
+/// @brief A form that is not symmetric: a diffusion of constant 0.5, a
 ///        reaction and an advection along direction 0
 template<int d> std::vector<BilinearTerm<d>> general_terms()
 {
@@ -397,7 +397,7 @@ double assembly_error(const std::array<BSpline, d>& test,
             double expected = 0.0;
 
             for (std::size_t t = 0; t < terms.size(); ++t) {
-                double product = terms[t].coefficient;
+                double product = terms[t].constant;
 
                 for (int k = 0; k < d; ++k) {
                     product *= factors[t][k](i[k], j[k]);

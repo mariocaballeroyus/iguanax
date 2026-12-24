@@ -670,7 +670,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
     for (std::size_t t = 0; t < terms.size(); ++t) {
         const std::array<int, 3>& alpha = terms[t].test_orders;
         const std::array<int, 3>& beta = terms[t].trial_orders;
-        const double c = terms[t].coefficient;
+        const double c = terms[t].constant;
 
         CAPTURE(t);
 
@@ -743,7 +743,7 @@ TEST_CASE("The matrix of several terms is the sum of theirs",
     const std::array<int, 3> e{2, 0, 1};
 
     // A reaction first, so that the terms after it need higher orders: a
-    // diffusion of coefficient 0.5, an advection along direction 1 and a
+    // diffusion of constant 0.5, an advection along direction 1 and a
     // second derivative along direction 0
     const std::vector<BilinearTerm<3>> terms{
         {{0, 0, 0}, {0, 0, 0}, 2.0},  {{1, 0, 0}, {1, 0, 0}, 0.5},
