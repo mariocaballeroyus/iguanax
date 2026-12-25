@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -451,4 +453,56 @@ TEST_CASE("A space whose knot vectors have not the elements of the partition "
 
     REQUIRE_THROWS_AS(FunctionSpace<1>({steep}, elements),
                       std::invalid_argument);
+}
+
+TEST_CASE("A space moved into a list keeps its numbering, its lists and its "
+          "stencils",
+          "[function_space]")
+{
+    const int size = num_ranks();
+    const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // A list that grows moves its spaces, which it could not copy
+    static_assert(std::is_nothrow_move_constructible_v<FunctionSpace<2>>);
+    static_assert(!std::is_copy_constructible_v<FunctionSpace<2>>);
+
+    // Two spaces on 5 x 3 elements, with other repeated knots
+    const std::array<KnotVector, 2> knots{
+        KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.5, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0}),
+        KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+    const std::array<KnotVector, 2> other_knots{
+        KnotVector(3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 3.0, 4.0, 4.0, 5.0,
+                       5.0, 5.0, 5.0}),
+        KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+
+    // The first space moves into the list, and again when the list grows
+    FunctionSpace<2> space(knots, elements);
+    std::vector<FunctionSpace<2>> spaces;
+    spaces.push_back(std::move(space));
+    spaces.reserve(spaces.capacity() + 1);
+    spaces.emplace_back(other_knots, elements);
+
+    // Their parts, built on their own
+    const FunctionPartition<2> functions(knots, elements);
+    const FunctionPartition<2> other_functions(other_knots, elements);
+    const DofMap<2> dof_map(knots, elements);
+    const DofMap<2> other_dof_map(other_knots, elements);
+
+    REQUIRE(on_every_rank(spaces[0].has_elements_of(spaces[1])));
+    REQUIRE(on_every_rank(numbering_matches(spaces[0], functions)));
+    REQUIRE(on_every_rank(numbering_matches(spaces[1], other_functions)));
+    REQUIRE(on_every_rank(owned_functions_match(spaces[0], functions)));
+    REQUIRE(on_every_rank(lists_match(spaces[0], dof_map, elements)));
+    REQUIRE(on_every_rank(lists_match(spaces[1], other_dof_map, elements)));
+    REQUIRE(on_every_rank(
+        stencils_match(spaces[0], spaces[1], functions, other_functions)));
+    REQUIRE(on_every_rank(
+        stencils_match(spaces[1], spaces[0], other_functions, functions)));
 }
