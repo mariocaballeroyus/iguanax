@@ -86,6 +86,10 @@ FunctionPartition<d>::FunctionPartition(
             "too many functions per rank for 32-bit indices");
     }
 
+    // The ranks form a grid, so one of them has the widest range of every
+    // direction, and the bound is what it holds
+    largest_num_local_ = static_cast<std::int32_t>(largest_box);
+
     // The calling rank owns, in each direction, from the first function
     // active on its first element to the first one of the next range. It
     // holds up to the last function active on its last element
@@ -142,6 +146,61 @@ IndexMap FunctionPartition<d>::index_map() const
 
     return IndexMap(comm_, num_functions, {first, first + num_owned},
                     std::move(local_to_global));
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+std::int64_t FunctionPartition<d>::first_index_of(int rank) const noexcept
+{
+    // First function of the box of the rank. The ranks are numbered with
+    // direction 0 fastest, so the digits of the rank are the ranges of its
+    // box
+    MultiIndex first;
+    std::int64_t num_functions = 1;
+    int rest = rank;
+
+    for (int k = 0; k < d; ++k) {
+        const int num_ranges = static_cast<int>(cuts_[k].size()) - 1;
+
+        first[k] = cuts_[k][rest % num_ranges];
+        num_functions *= cuts_[k].back();
+        rest /= num_ranges;
+    }
+
+    // Past the last rank there is no box, and all the functions come before
+    if (rest > 0) {
+        return num_functions;
+    }
+
+    return global_index<d>(cuts_, first);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+int FunctionPartition<d>::owner_of(std::int64_t function) const noexcept
+{
+    int num_ranks = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_ranks *= static_cast<int>(cuts_[k].size()) - 1;
+    }
+
+    // The blocks follow one another in rank order, so the owner is the last
+    // rank whose first index is at most that of the function. It is always
+    // in [owner, end), which is halved until one rank is left
+    int owner = 0;
+    int end = num_ranks;
+
+    while (end - owner > 1) {
+        const int middle = owner + (end - owner) / 2;
+
+        if (first_index_of(middle) <= function) {
+            owner = middle;
+        }
+        else {
+            end = middle;
+        }
+    }
+
+    return owner;
 }
 
 template<int d> requires(d >= 1 && d <= 3)
