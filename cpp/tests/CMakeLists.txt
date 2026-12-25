@@ -5,6 +5,7 @@ add_executable(iguanax_tests
     basis/test_bspline_table.cpp
     basis/test_tensor_bspline.cpp
     conditions/test_nitsche_condition.cpp
+    conditions/test_nitsche_convergence.cpp
     dofs/test_dof_map.cpp
     dofs/test_function_partition.cpp
     dofs/test_index_map.cpp
