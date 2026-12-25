@@ -4,6 +4,7 @@
  */
 
 #include <iguanax/assembly/assemble.hpp>
+#include <iguanax/conditions/nitsche_condition.hpp>
 #include <iguanax/forms/bilinear_form.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
@@ -38,6 +39,8 @@ using iguanax::assemble;
 using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::CartesianPartition;
+using iguanax::Flux;
+using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
@@ -45,6 +48,7 @@ using iguanax::LinearForm;
 using iguanax::LinearSolver;
 using iguanax::LinearTerm;
 using iguanax::Matrix;
+using iguanax::NitscheCondition;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::Side;
@@ -516,6 +520,207 @@ double robin_error(const CartesianPartition<d>& elements,
     return system.error(solution, function, 1.0);
 }
 
+/// @brief Conductivity tensor of a diffusion problem, of which a problem
+///        takes the first directions
+using Conductivity = std::array<std::array<double, 3>, 3>;
+
+/// @brief The conductivity of the Laplacian
+constexpr Conductivity identity{
+    {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+
+/// @brief A conductivity tensor that is symmetric and positive definite,
+///        with every entry different from zero, whose flux through a face
+///        has derivatives along the face
+constexpr Conductivity full_tensor{
+    {{2.0, 1.0, 0.5}, {1.0, 3.0, -1.0}, {0.5, -1.0, 2.0}}};
+
+/// @brief Largest error of the coefficients of a function u, a product of
+///        factors linear in each coordinate, that a solver gives for the
+///        problem -div(K grad u) = f with the values of u imposed by
+///        Nitsche's method: on every face of the grid, or on the lower ones
+///        alone, with the flux n.K grad u given on the upper ones. The
+///        matrix is the stiffness of K, by rows, plus the conditions, each
+///        with the flux K grad u, the factor theta and the constant chi
+///        by the conductivity along its normal. The source is minus the
+///        mixed derivatives of u by the entries of K off its diagonal
+template<int d>
+double nitsche_error(const CartesianPartition<d>& elements,
+                     const Product<d>& function,
+                     const Conductivity& conductivity,
+                     double theta,
+                     double chi,
+                     bool flux_on_upper_faces)
+{
+    System<d> system(elements);
+
+    // One term of the stiffness and one of the flux per entry of K, and
+    // none for those that vanish
+    std::vector<BilinearTerm<d>> terms;
+    Flux<d> flux;
+
+    // Loop over the directions k of the derivative of the test function
+    for (int k = 0; k < d; ++k) {
+        // Loop over the directions l of the derivative of the trial one
+        for (int l = 0; l < d; ++l) {
+            if (conductivity[k][l] != 0.0) {
+                BilinearTerm<d> term{{}, {}, conductivity[k][l]};
+                term.test_orders[k] = 1;
+                term.trial_orders[l] = 1;
+                terms.push_back(term);
+
+                FluxTerm<d> flux_term{{}, conductivity[k][l]};
+                flux_term.orders[l] = 1;
+                flux[k].push_back(flux_term);
+            }
+        }
+    }
+
+    const SeparableBilinearForm<d> form(system.space, system.space,
+                                        system.quadrature, terms);
+
+    assemble(form, system.space, system.matrix);
+
+    std::vector<LinearTerm<d>> load_terms(1);
+    load_terms[0].test_orders.fill(0);
+
+    Vector load(system.space.index_map());
+    Vector solution = load.duplicate();
+
+    // The product of the factors of u in every direction but two, or but
+    // one when the two are the same
+    const auto others = [&function](const Eigen::MatrixXd& points,
+                                    Eigen::Index q, int k, int l) {
+        double value = 1.0;
+
+        // Loop over the directions m of the factors
+        for (int m = 0; m < d; ++m) {
+            if (m != k && m != l) {
+                value *= function[m][0] + function[m][1] * points(m, q);
+            }
+        }
+
+        return value;
+    };
+
+    // f = -sum_{k != l} K_kl b_k b_l prod_{m != k, l} (a_m + b_m u_m)
+    const LinearForm<d> load_form(system.space, system.quadrature, load_terms);
+
+    assemble(
+        load_form, system.space,
+        [&function, &conductivity, &others](const Eigen::MatrixXd& points,
+                                            Eigen::MatrixXd& values) {
+            // Loop over the points q of the element
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                double value = 0.0;
+
+                // Loop over the directions k
+                for (int k = 0; k < d; ++k) {
+                    // Loop over the other directions l
+                    for (int l = 0; l < d; ++l) {
+                        if (l != k) {
+                            value -= conductivity[k][l] * function[k][1]
+                                     * function[l][1] * others(points, q, k, l);
+                        }
+                    }
+                }
+
+                values(q, 0) = value;
+            }
+        },
+        load);
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            if (side == Side::upper && flux_on_upper_faces) {
+                // n.K grad u = sum_{l} K_kl b_l prod_{m != l} (a_m + b_m u_m)
+                const LinearForm<d> flux_form(system.space, system.quadrature,
+                                              {k, side}, load_terms);
+
+                assemble(
+                    flux_form, system.space,
+                    [&function, &conductivity, &others,
+                     k](const Eigen::MatrixXd& points,
+                        Eigen::MatrixXd& values) {
+                        // Loop over the points q of the face
+                        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                            double value = 0.0;
+
+                            // Loop over the directions l of the derivative
+                            for (int l = 0; l < d; ++l) {
+                                value += conductivity[k][l] * function[l][1]
+                                         * others(points, q, l, l);
+                            }
+
+                            values(q, 0) = value;
+                        }
+                    },
+                    load);
+            }
+            else {
+                // The values of u, with the constant of the penalty scaled
+                // by the conductivity along the normal
+                const NitscheCondition<d> condition(
+                    system.space, system.quadrature, {k, side}, flux, theta,
+                    chi * conductivity[k][k]);
+
+                assemble(condition, system.space, system.matrix);
+                assemble(
+                    condition, system.space,
+                    [&function](const Eigen::MatrixXd& points,
+                                Eigen::MatrixXd& values) {
+                        // Loop over the points q of the face
+                        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                            double value = 1.0;
+
+                            // Loop over the directions l of the factors
+                            for (int l = 0; l < d; ++l) {
+                                value *= function[l][0]
+                                         + function[l][1] * points(l, q);
+                            }
+
+                            values(q, 0) = value;
+                        }
+                    },
+                    load);
+            }
+        }
+    }
+
+    system.matrix.finalize();
+    load.finalize();
+
+    LinearSolver solver(system.matrix);
+    solver.solve(load, solution);
+
+    return system.error(solution, function, 1.0);
+}
+
+/// @brief Largest of those errors over the methods: symmetric,
+///        skew-symmetric with and without a penalty, and incomplete
+template<int d>
+double largest_nitsche_error(const CartesianPartition<d>& elements,
+                             const Product<d>& function,
+                             const Conductivity& conductivity,
+                             bool flux_on_upper_faces)
+{
+    const std::array<std::array<double, 2>, 4> methods{
+        {{1.0, 2.0}, {-1.0, 2.0}, {-1.0, 0.0}, {0.0, 2.0}}};
+
+    double largest = 0.0;
+
+    // Loop over the methods, each a factor and a constant
+    for (const std::array<double, 2>& method : methods) {
+        largest =
+            std::max(largest, nitsche_error<d>(elements, function, conductivity,
+                                               method[0], method[1],
+                                               flux_on_upper_faces));
+    }
+
+    return largest;
+}
+
 /// @brief Whether a solve throws on every rank, with a reason in its
 ///        message. A solve that threw on some ranks only would leave the
 ///        others waiting in the next collective call, so the exception is
@@ -703,6 +908,98 @@ TEST_CASE("A reaction-diffusion problem in one direction, with a Robin "
     const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
 
     REQUIRE(robin_error<1>(elements, {{{1.0, 2.0}}}) <= tolerance);
+}
+
+TEST_CASE("A diffusion problem with its values imposed by Nitsche's method "
+          "on every face gives the coefficients of its solution",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // The symmetric, the skew-symmetric, the penalty-free and the incomplete
+    // method, for the Laplacian and for a full conductivity tensor, whose
+    // flux through a face has derivatives along the face
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+        const Product<2> function{{{1.0, 0.5}, {2.0, -1.0}}};
+
+        REQUIRE(largest_nitsche_error<2>(elements, function, identity, false)
+                <= tolerance);
+        REQUIRE(largest_nitsche_error<2>(elements, function, full_tensor, false)
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+        const Product<3> function{{{1.0, 0.5}, {2.0, -1.0}, {-0.5, 3.0}}};
+
+        REQUIRE(largest_nitsche_error<3>(elements, function, identity, false)
+                <= tolerance);
+        REQUIRE(largest_nitsche_error<3>(elements, function, full_tensor, false)
+                <= tolerance);
+    }
+}
+
+TEST_CASE("The Laplace problem in one direction, with its values imposed by "
+          "Nitsche's method at both ends, gives the coefficients of its "
+          "solution",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (size > 5) {
+        SKIP("Written for at most 5 ranks");
+    }
+
+    // The ends of 5 elements: from 3 ranks on, some rank touches neither
+    const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+
+    REQUIRE(largest_nitsche_error<1>(elements, {{{1.0, 0.5}}}, identity, false)
+            <= tolerance);
+}
+
+TEST_CASE("A diffusion problem with its values imposed by Nitsche's method "
+          "on the lower faces, and its flux given on the upper ones, gives "
+          "the coefficients of its solution",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+        const Product<2> function{{{1.0, 0.5}, {2.0, -1.0}}};
+
+        REQUIRE(largest_nitsche_error<2>(elements, function, identity, true)
+                <= tolerance);
+        REQUIRE(largest_nitsche_error<2>(elements, function, full_tensor, true)
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+        const Product<3> function{{{1.0, 0.5}, {2.0, -1.0}, {-0.5, 3.0}}};
+
+        REQUIRE(largest_nitsche_error<3>(elements, function, identity, true)
+                <= tolerance);
+        REQUIRE(largest_nitsche_error<3>(elements, function, full_tensor, true)
+                <= tolerance);
+    }
 }
 
 TEST_CASE("With no options, the systems are solved by a direct method",

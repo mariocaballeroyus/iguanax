@@ -6,6 +6,7 @@
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/conditions/nitsche_condition.hpp>
 #include <iguanax/forms/bilinear_form.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
@@ -45,6 +46,9 @@ using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
+using iguanax::Face;
+using iguanax::Flux;
+using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
@@ -52,6 +56,7 @@ using iguanax::KnotVector;
 using iguanax::LinearForm;
 using iguanax::LinearTerm;
 using iguanax::Matrix;
+using iguanax::NitscheCondition;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::Side;
@@ -828,6 +833,213 @@ double face_integral_error(const std::array<KnotVector, d>& knots,
     return largest_on_any_rank(error);
 }
 
+/// @brief Knot vectors of degrees 2, 3 and 1 on 5, 3 and 2 elements, the
+///        first with double knots, or on 8 elements when the first
+///        direction is not shortened. Their end elements have the lengths
+///        0.5 and 1, 0.8 and 1.75, 0.4 and 1.25
+std::array<KnotVector, 3> condition_knots(bool shortened)
+{
+    return {
+        basis_over(2,
+                   shortened ? std::vector<double>{0.0, 0.5, 1.5, 2.0, 3.0, 4.0}
+                             : std::vector<double>{0.0, 0.5, 1.5, 2.0, 3.0,
+                                                   3.25, 4.0, 6.0, 7.0},
+                   2)
+            .knot_vector(),
+        basis_over(3, std::vector<double>{-1.0, -0.2, 0.25, 2.0}, 1)
+            .knot_vector(),
+        basis_over(1, std::vector<double>{0.0, 0.4, 1.65}, 1).knot_vector()};
+}
+
+/// @brief Penalty of a face of the grid for a constant of one, from the
+///        knots: (p + 1)^2 / h_n with the degree and the length, along the
+///        normal, of the first or the last element of that direction
+double unit_penalty(const KnotVector& knot_vector, Side side)
+{
+    const std::span<const double> knots = knot_vector.knots();
+    const int element =
+        side == Side::lower ? 0 : knot_vector.num_elements() - 1;
+    const int span = knot_vector.element_span(element);
+    const double length = knots[span + 1] - knots[span];
+    const double num_active = knot_vector.degree() + 1.0;
+
+    return num_active * num_active / length;
+}
+
+/// @brief Flux of a conductivity tensor: every component has a derivative
+///        along every direction, each with a constant of its own
+template<int d> Flux<d> tensor_flux()
+{
+    const std::array<std::array<double, 3>, 3> conductivity{
+        {{2.0, 1.0, 0.5}, {1.0, 3.0, -1.0}, {0.5, -1.0, 2.0}}};
+
+    Flux<d> flux;
+
+    // Loop over the components k of the flux
+    for (int k = 0; k < d; ++k) {
+        // Loop over the directions l of the derivatives
+        for (int l = 0; l < d; ++l) {
+            FluxTerm<d> term{{}, conductivity[k][l]};
+            term.orders[l] = 1;
+            flux[k].push_back(term);
+        }
+    }
+
+    return flux;
+}
+
+/// @brief Differences, relative to their norms, between the matrix and the
+///        vector of the conditions of a method assembled on every face of
+///        the grid, and the terms of that method written here and assembled
+///        as forms on those faces. The penalty of each face is formed here
+///        from the knots of its normal direction
+template<int d>
+std::array<double, 2> condition_assembly_errors(
+    const std::array<KnotVector, d>& knots,
+    const std::array<GaussLegendre, d>& rules,
+    const CartesianPartition<d>& elements,
+    const Flux<d>& flux,
+    double theta,
+    double chi)
+{
+    const Quadrature<d> quadrature(rules);
+    const FunctionSpace<d> space(knots, elements);
+
+    Matrix matrix(space, space);
+    Matrix expected_matrix(space, space);
+    Vector vector(space.index_map());
+    Vector expected_vector = vector.duplicate();
+
+    // Values to impose, no product of functions of one coordinate
+    const auto data = [](const Eigen::MatrixXd& points,
+                         Eigen::MatrixXd& values) {
+        // Loop over the points q of the face
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            double phase = 0.3;
+
+            // Loop over the coordinates k of the point
+            for (Eigen::Index k = 0; k < points.rows(); ++k) {
+                phase += static_cast<double>(k + 1) * points(k, q);
+            }
+
+            values(q, 0) = 1.5 + std::cos(phase);
+        }
+    };
+
+    // A coefficient of one
+    const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+        values.setOnes();
+    };
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const Face face{k, side};
+            const NitscheCondition<d> condition(space, quadrature, face, flux,
+                                                theta, chi);
+
+            assemble(condition, space, matrix);
+            assemble(condition, space, data, vector);
+
+            // -<F(M), N> - theta <M, F(N)> + beta <M, N> and
+            // -theta <g, F(N)> + beta <g, N>, term by term, with the flux
+            // F = sign sum_{j} c_j D^{gamma_j} along the outward normal
+            const double sign = side == Side::lower ? -1.0 : 1.0;
+            const double beta = chi * unit_penalty(knots[k], side);
+
+            std::vector<BilinearTerm<d>> terms;
+            std::vector<LinearTerm<d>> load_terms;
+            std::vector<double> factors;
+
+            // Loop over the terms of the flux along the normal
+            for (const FluxTerm<d>& term : flux[k]) {
+                terms.push_back({{}, term.orders, -sign * term.constant});
+                terms.push_back(
+                    {term.orders, {}, -theta * sign * term.constant});
+                load_terms.push_back({term.orders});
+                factors.push_back(-theta * sign * term.constant);
+            }
+
+            terms.push_back({{}, {}, beta});
+            load_terms.push_back({{}});
+            factors.push_back(beta);
+
+            const BilinearForm<d> form(space, space, quadrature, face, terms);
+            const LinearForm<d> load_form(space, quadrature, face, load_terms);
+
+            assemble(form, space, space, one, expected_matrix);
+            assemble(
+                load_form, space,
+                [&data, &factors](const Eigen::MatrixXd& points,
+                                  Eigen::MatrixXd& values) {
+                    Eigen::MatrixXd imposed(points.cols(), 1);
+                    data(points, imposed);
+
+                    // Loop over the terms t of the load
+                    for (Eigen::Index t = 0; t < values.cols(); ++t) {
+                        values.col(t) = factors[static_cast<std::size_t>(t)]
+                                        * imposed.col(0);
+                    }
+                },
+                expected_vector);
+        }
+    }
+
+    matrix.finalize();
+    expected_matrix.finalize();
+    vector.finalize();
+    expected_vector.finalize();
+
+    // Differences, which every rank computes alike
+    PetscReal matrix_norm = 0.0;
+    PetscReal matrix_error = 0.0;
+    PetscReal vector_norm = 0.0;
+    PetscReal vector_error = 0.0;
+    check(MatNorm(expected_matrix.mat(), NORM_FROBENIUS, &matrix_norm));
+    check(MatAXPY(expected_matrix.mat(), -1.0, matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(expected_matrix.mat(), NORM_FROBENIUS, &matrix_error));
+    check(VecNorm(expected_vector.vec(), NORM_2, &vector_norm));
+    check(VecAXPY(expected_vector.vec(), -1.0, vector.vec()));
+    check(VecNorm(expected_vector.vec(), NORM_2, &vector_error));
+
+    // Terms too small to compare against would hide a difference, and so
+    // would a difference that is not a number: a failing value for both
+    if (matrix_norm < 1.0 || vector_norm < 1.0 || !std::isfinite(matrix_error)
+        || !std::isfinite(vector_error)) {
+        return {1.0, 1.0};
+    }
+
+    return {matrix_error / matrix_norm, vector_error / vector_norm};
+}
+
+/// @brief Largest of those differences over the methods: symmetric,
+///        skew-symmetric with and without a penalty, incomplete, and one
+///        with a factor that is none of the three
+template<int d>
+std::array<double, 2> largest_condition_errors(
+    const std::array<KnotVector, d>& knots,
+    const std::array<GaussLegendre, d>& rules,
+    const CartesianPartition<d>& elements)
+{
+    const std::array<std::array<double, 2>, 5> methods{
+        {{1.0, 2.0}, {-1.0, 0.5}, {-1.0, 0.0}, {0.0, 1.5}, {0.3, 1.0}}};
+
+    std::array<double, 2> largest{0.0, 0.0};
+
+    // Loop over the methods, each a factor and a constant
+    for (const std::array<double, 2>& method : methods) {
+        const std::array<double, 2> errors = condition_assembly_errors<d>(
+            knots, rules, elements, tensor_flux<d>(), method[0], method[1]);
+
+        largest[0] = std::max(largest[0], errors[0]);
+        largest[1] = std::max(largest[1], errors[1]);
+    }
+
+    return largest;
+}
+
 } // namespace
 
 TEST_CASE("An assembled form is the sum of the Kronecker products of its "
@@ -1552,6 +1764,24 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
     REQUIRE_THROWS_AS(
         assemble(face_form, test_space, trial_space, one, of_test_space),
         std::invalid_argument);
+
+    // A condition of the test space, with a matrix that has other columns,
+    // one that has other rows, and a vector of another size
+    Flux<2> flux;
+    flux[0] = {FluxTerm<2>{{1, 0}, 1.0}};
+    flux[1] = {FluxTerm<2>{{0, 1}, 1.0}};
+
+    const NitscheCondition<2> condition(test_space, quadrature,
+                                        {0, Side::upper}, flux, 1.0, 2.0);
+    Matrix with_other_columns(test_space, trial_space);
+    Matrix with_other_rows(trial_space, test_space);
+
+    REQUIRE_THROWS_AS(assemble(condition, test_space, with_other_columns),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, test_space, with_other_rows),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, test_space, one, load_of_trial_space),
+                      std::invalid_argument);
 }
 
 TEST_CASE("A source of one on a face of the grid gives the integral of every "
@@ -2052,4 +2282,111 @@ TEST_CASE("The fluxes of the trial functions through the faces of the grid "
     INFO("residual " << residual << " against " << norm);
     REQUIRE(norm > 1.0);
     REQUIRE(residual <= tolerance * norm);
+}
+
+TEST_CASE("A condition assembled on the faces of the grid gives the terms of "
+          "its method, assembled as forms on those faces",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // A different degree in every direction, a rule that integrates its
+    // products exactly, and end elements of six different lengths
+    const std::array<KnotVector, 3> knots = condition_knots(true);
+    const std::array<GaussLegendre, 3> rules{GaussLegendre(3), GaussLegendre(4),
+                                             GaussLegendre(2)};
+
+    SECTION("The penalty of a face is that of no other degree or length")
+    {
+        // The square of the number of functions of each degree over the
+        // length of each end element: the penalty of a face is one of
+        // them, and a penalty with the degree or the length of another
+        // direction or of the other end is another
+        std::vector<double> candidates;
+
+        // Loop over the directions k of the degree
+        for (int k = 0; k < 3; ++k) {
+            const double num_active_k = knots[k].degree() + 1.0;
+
+            // Loop over the directions l of the length
+            for (int l = 0; l < 3; ++l) {
+                const double num_active_l = knots[l].degree() + 1.0;
+
+                // Loop over the two ends of direction l
+                for (const Side side : {Side::lower, Side::upper}) {
+                    candidates.push_back(num_active_k * num_active_k
+                                         * unit_penalty(knots[l], side)
+                                         / (num_active_l * num_active_l));
+                }
+            }
+        }
+
+        std::ranges::sort(candidates);
+
+        bool distinct = true;
+
+        // Loop over the candidates n, each against the one before it
+        for (std::size_t n = 1; n < candidates.size(); ++n) {
+            distinct =
+                distinct
+                && candidates[n] - candidates[n - 1] > 1e-3 * candidates[n];
+        }
+
+        REQUIRE(candidates.size() == 18);
+        REQUIRE(distinct);
+    }
+
+    SECTION("In one direction")
+    {
+        // The faces are the two ends of 8 elements: from 3 ranks on, some
+        // rank touches neither
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+        const std::array<double, 2> errors = largest_condition_errors<1>(
+            {condition_knots(false)[0]}, {rules[0]}, elements);
+
+        REQUIRE(errors[0] <= tolerance);
+        REQUIRE(errors[1] <= tolerance);
+    }
+
+    SECTION("In two directions")
+    {
+        // 5 x 3 elements
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+        const std::array<double, 2> errors = largest_condition_errors<2>(
+            {knots[0], knots[1]}, {rules[0], rules[1]}, elements);
+
+        REQUIRE(errors[0] <= tolerance);
+        REQUIRE(errors[1] <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        // 5 x 3 x 2 elements
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+        const std::array<double, 2> errors =
+            largest_condition_errors<3>(knots, rules, elements);
+
+        REQUIRE(errors[0] <= tolerance);
+        REQUIRE(errors[1] <= tolerance);
+    }
+
+    SECTION("With one element in a direction")
+    {
+        // 8 x 1 elements: the two faces of the second direction lie on
+        // the same elements, each with the flux of its own side
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {8, 1}, {size, 1});
+        const std::array<double, 2> errors = largest_condition_errors<2>(
+            {condition_knots(false)[0],
+             basis_over(3, std::vector<double>{0.25, 1.0}, 1).knot_vector()},
+            {rules[0], rules[1]}, elements);
+
+        REQUIRE(errors[0] <= tolerance);
+        REQUIRE(errors[1] <= tolerance);
+    }
 }
