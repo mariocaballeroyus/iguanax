@@ -16,6 +16,7 @@ add_library(iguanax
     linalg/vector.cpp
     quadrature/gauss_legendre.cpp
     quadrature/quadrature.cpp
+    spaces/divergence_conforming.cpp
     spaces/function_space.cpp
     tensor/global_index.cpp
     tensor/kronecker_product.cpp
