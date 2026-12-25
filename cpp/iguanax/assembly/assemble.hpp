@@ -10,6 +10,7 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/conditions/nitsche_condition.hpp"
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
@@ -42,6 +43,18 @@ using Source =
  * per term, which the caller has already sized
  */
 using Coefficient =
+    std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
+
+/**
+ * @brief Data of a condition at the points of a face, such as the values
+ *        that it imposes
+ *
+ * It is called once per face with the coordinates of all its points, of
+ * size (d,num_points) with one column per point, and fills the values of
+ * the data there, of size (num_points,1), which the caller has already
+ * sized
+ */
+using ConditionData =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
 
 /**
@@ -168,6 +181,65 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
+              Vector& vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a condition, on the elements of
+ *        the calling rank that touch the face of the grid of the condition
+ *
+ * Every rank adds the matrix of the condition on the face of each of those
+ * elements to the rows and the columns of the functions active on the
+ * element. A rank away from that face of the grid adds nothing. It does not
+ * communicate: the rows of the functions that other ranks own are kept by
+ * the matrix, and Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on a face of the grid
+ * @param space Space of the test and the trial functions
+ * @param matrix Matrix of the space with itself
+ *
+ * @throws std::invalid_argument If the matrix has not the size of the space
+ *         in rows and in columns
+ *
+ * @pre @p condition and @p matrix were built on @p space
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const NitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              Matrix& matrix);
+
+/**
+ * @brief Adds to a vector the vectors of a condition, on the elements of
+ *        the calling rank that touch the face of the grid of the condition
+ *
+ * Every rank evaluates the data at the points of the face of each of those
+ * elements, the values that the condition imposes there, and adds the
+ * vector of the condition on the face to the functions active on the
+ * element. A rank away from that face of the grid adds nothing. It does not
+ * communicate: the values of the functions that other ranks own are kept by
+ * the vector, and Vector::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on a face of the grid
+ * @param space Space of the test functions
+ * @param data Values that the condition imposes, at the points of a face
+ * @param vector Vector of the index map of the space
+ *
+ * @throws std::invalid_argument If the vector has not the size of the space
+ *
+ * @pre @p condition was built on @p space, and @p vector on its index map
+ * @pre @p data does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const NitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ConditionData& data,
               Vector& vector);
 
 } // namespace iguanax
