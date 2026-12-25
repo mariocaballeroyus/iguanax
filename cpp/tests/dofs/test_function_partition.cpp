@@ -272,6 +272,66 @@ bool stencils_match(const std::array<KnotVector, d>& row_knots,
     return on_every_rank(match);
 }
 
+/// @brief Whether a partition gives, on every rank, the first index of each
+///        rank and the owner of every function, also of those that the
+///        calling rank does not hold: the ranks in order, each numbering the
+///        functions whose last element it owns
+template<int d>
+bool blocks_match(const std::array<KnotVector, d>& knots,
+                  const CartesianPartition<d>& elements)
+{
+    const int size = num_ranks();
+    const FunctionPartition<d> functions(knots, elements);
+
+    std::array<int, d> functions_in;
+    int num_functions = 1;
+
+    for (int k = 0; k < d; ++k) {
+        functions_in[k] = knots[k].num_functions();
+        num_functions *= functions_in[k];
+    }
+
+    std::int64_t next = 0;
+    bool match = true;
+
+    // Loop over the ranks
+    for (int rank = 0; rank < size; ++rank) {
+        match = match && functions.first_index_of(rank) == next;
+
+        // Loop over the functions i, keeping those that the rank owns
+        for (int i = 0; i < num_functions; ++i) {
+            const std::array<int, d> function = multi_index<d>(i, functions_in);
+
+            if (owner_of<d>(function, knots, elements) == rank) {
+                match = match && functions.owner_of(next) == rank;
+                ++next;
+            }
+        }
+    }
+
+    // The functions end where the block of a rank after the last one would
+    // start
+    match = match && next == num_functions
+            && functions.first_index_of(size) == num_functions;
+
+    return on_every_rank(match);
+}
+
+/// @brief Whether a partition gives, on every rank, the largest number of
+///        functions that a rank holds
+template<int d>
+bool largest_num_local_matches(const std::array<KnotVector, d>& knots,
+                               const CartesianPartition<d>& elements)
+{
+    const FunctionPartition<d> functions(knots, elements);
+    std::int32_t largest = functions.index_map().num_local();
+
+    MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_INT32_T, MPI_MAX,
+                  MPI_COMM_WORLD);
+
+    return on_every_rank(functions.largest_num_local() == largest);
+}
+
 } // namespace
 
 TEST_CASE("Each function belongs to the rank of the last element of its "
@@ -638,4 +698,87 @@ TEST_CASE("A space that does not match the partition is rejected",
     REQUIRE_NOTHROW(FunctionPartition<1>({four_elements}, elements));
     REQUIRE_THROWS_AS(FunctionPartition<1>({five_elements}, elements),
                       std::invalid_argument);
+}
+
+TEST_CASE("A partition knows the first function of every rank, the owner of "
+          "every function and the most that a rank holds",
+          "[function_partition]")
+{
+    const int size = num_ranks();
+
+    // A grid of ranks on 5 x 3 and on 4 x 3 x 2 elements for each number of
+    // ranks the tests run on
+    const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+        {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+    const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+        {1, {1, 1, 1}},
+        {2, {1, 2, 1}},
+        {3, {3, 1, 1}},
+        {4, {2, 1, 2}},
+        {8, {2, 2, 2}}};
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(blocks_match<2>(space(), elements));
+        REQUIRE(largest_num_local_matches<2>(space(), elements));
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1, with a double knot
+        const std::array<KnotVector, 3> knots{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(blocks_match<3>(knots, elements));
+        REQUIRE(largest_num_local_matches<3>(knots, elements));
+    }
+
+    SECTION("On one element per rank, with functions that span four of them")
+    {
+        std::vector<double> knots(4, 0.0);
+
+        for (int e = 1; e < size; ++e) {
+            knots.push_back(static_cast<double>(e));
+        }
+
+        knots.insert(knots.end(), 4, static_cast<double>(size));
+
+        const KnotVector cubic(3, knots);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(blocks_match<1>({cubic}, elements));
+        REQUIRE(largest_num_local_matches<1>({cubic}, elements));
+
+        // From 3 ranks on, a rank holds functions of ranks after the next
+        // one. In one direction the global index is that of the function
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+        const IndexMap map =
+            FunctionPartition<1>({cubic}, elements).index_map();
+        int num_far = 0;
+
+        for (const std::int64_t function : map.local_to_global()) {
+            const int owner =
+                owner_of<1>({static_cast<int>(function)}, {cubic}, elements);
+
+            num_far += owner > rank + 1 ? 1 : 0;
+        }
+
+        MPI_Allreduce(MPI_IN_PLACE, &num_far, 1, MPI_INT, MPI_SUM,
+                      MPI_COMM_WORLD);
+
+        REQUIRE((num_far > 0) == (size >= 3));
+    }
 }

@@ -37,7 +37,8 @@ namespace iguanax
  * numbering, which a space of another kind could give as well
  *
  * The space is not copied, since a copy would repeat its index map and its
- * lists
+ * lists. It can be moved, so that a std::vector can hold several spaces. A
+ * space that was moved from can only be destroyed
  *
  * Distributed: each rank holds the index map and the lists of its own
  * elements. The basis and the partition of the elements are replicated
@@ -78,6 +79,10 @@ public:
 
     FunctionSpace(const FunctionSpace&) = delete;
     FunctionSpace& operator=(const FunctionSpace&) = delete;
+
+    /// @brief Takes the parts of another space, which can then only be
+    ///        destroyed
+    FunctionSpace(FunctionSpace&&) = default;
 
     /// @brief Basis of the space, which a form integrates
     const TensorBSpline<d>& basis() const noexcept { return basis_; }

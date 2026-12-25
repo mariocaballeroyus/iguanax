@@ -94,6 +94,34 @@ public:
     IndexMap index_map() const;
 
     /**
+     * @brief First global index of the functions of a rank
+     *
+     * @param rank Rank of the communicator, or the number of ranks
+     * @return First index of the block of the rank, which ends where that
+     *         of the next rank starts, or the number of functions for the
+     *         number of ranks
+     *
+     * @pre @p rank lies in [0, number of ranks]
+     */
+    std::int64_t first_index_of(int rank) const noexcept;
+
+    /**
+     * @brief Rank that owns a function, which the calling rank may not hold
+     *
+     * @param function Global index of the function
+     *
+     * @pre @p function lies in [0, number of functions)
+     */
+    int owner_of(std::int64_t function) const noexcept;
+
+    /// @brief Largest number of functions that a rank holds, owned and
+    ///        ghost, which is the same on every rank
+    std::int32_t largest_num_local() const noexcept
+    {
+        return largest_num_local_;
+    }
+
+    /**
      * @brief Stencil of a function that the calling rank owns: the
      *        functions of another space that share an element with it
      *
@@ -137,6 +165,9 @@ private:
     /// @brief One past the last function that the calling rank holds in each
     ///        direction
     MultiIndex local_end_;
+
+    /// @brief Largest number of functions that a rank holds
+    std::int32_t largest_num_local_;
 };
 
 extern template class FunctionPartition<1>;
