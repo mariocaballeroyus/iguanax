@@ -10,6 +10,7 @@
 #include "iguanax/basis/bspline.hpp"
 #include "iguanax/basis/bspline_table.hpp"
 #include "iguanax/basis/tensor_bspline.hpp"
+#include "iguanax/conditions/nitsche_condition.hpp"
 #include "iguanax/dofs/dof_map.hpp"
 #include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/dofs/index_map.hpp"

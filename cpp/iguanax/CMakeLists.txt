@@ -3,6 +3,7 @@ add_library(iguanax
     basis/bspline.cpp
     basis/bspline_table.cpp
     basis/tensor_bspline.cpp
+    conditions/nitsche_condition.cpp
     dofs/dof_map.cpp
     dofs/function_partition.cpp
     forms/bilinear_form.cpp
