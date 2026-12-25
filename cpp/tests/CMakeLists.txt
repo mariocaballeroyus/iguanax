@@ -21,6 +21,7 @@ add_executable(iguanax_tests
     quadrature/test_quadrature.cpp
     spaces/test_divergence_conforming.cpp
     spaces/test_function_space.cpp
+    spaces/test_mixed_function_space.cpp
     tensor/test_global_index.cpp
     tensor/test_kronecker_product.cpp
     tensor/test_sum_factorization.cpp)
