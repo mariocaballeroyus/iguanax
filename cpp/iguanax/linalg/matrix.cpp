@@ -38,9 +38,71 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
             "the two spaces must have the same elements");
     }
 
-    const IndexMap& row_map = rows.index_map();
-    const IndexMap& column_map = columns.index_map();
+    // One field each way, whose indices are those of the matrix, and one
+    // block
+    const FunctionSpace<d>* const row_field = &rows;
+    const FunctionSpace<d>* const column_field = &columns;
+    const std::span<const std::int64_t> no_shifts;
+    const std::array<int, 2> pair{0, 0};
 
+    create<d>(rows.index_map(), columns.index_map(), {&row_field, 1},
+              {&column_field, 1}, {&no_shifts, 1}, {&pair, 1});
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+Matrix::Matrix(const MixedFunctionSpace<d>& space,
+               const std::vector<std::array<int, 2>>& coupled)
+    : comm_(MPI_COMM_NULL),
+      mat_(nullptr),
+      diagonal_(nullptr),
+      off_diagonal_(nullptr),
+      diagonal_values_(nullptr),
+      off_diagonal_values_(nullptr)
+{
+    const int num_fields = space.num_fields();
+
+    // The pairs by the field of their rows and then by that of their
+    // columns, which is the order of the blocks
+    std::vector<std::array<int, 2>> pairs = coupled;
+    std::ranges::sort(pairs);
+
+    // The pairs are the same on every rank, so that all of them throw alike
+    for (std::size_t pair = 0; pair < pairs.size(); ++pair) {
+        const auto [f, g] = pairs[pair];
+
+        if (f < 0 || f >= num_fields || g < 0 || g >= num_fields) {
+            throw std::invalid_argument(
+                "Matrix: "
+                "the fields of a pair must be fields of the space");
+        }
+
+        if (pair > 0 && pairs[pair] == pairs[pair - 1]) {
+            throw std::invalid_argument("Matrix: "
+                                        "a pair of fields must be listed once");
+        }
+    }
+
+    // The fields are those of the rows and of the columns alike
+    std::vector<const FunctionSpace<d>*> fields(num_fields);
+    std::vector<std::span<const std::int64_t>> shifts(num_fields);
+
+    for (int f = 0; f < num_fields; ++f) {
+        fields[f] = &space.field(f);
+        shifts[f] = space.shifts_of(f);
+    }
+
+    create<d>(space.index_map(), space.index_map(), fields, fields, shifts,
+              pairs);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void Matrix::create(const IndexMap& row_map,
+                    const IndexMap& column_map,
+                    std::span<const FunctionSpace<d>* const> row_fields,
+                    std::span<const FunctionSpace<d>* const> column_fields,
+                    std::span<const std::span<const std::int64_t>> shifts,
+                    std::span<const std::array<int, 2>> coupled)
+{
     // The communicator of the matrix is that of its rows: that of the
     // columns has the same ranks in the same order
     comm_ = row_map.comm();
@@ -90,29 +152,121 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
                               comm_, 1, num_local_columns, global.data(),
                               PETSC_COPY_VALUES, &column_mapping));
 
-    // Nonzeros of every row that the rank owns: those of its stencil in the
-    // columns that the rank owns, and those in the other columns, as PETSc
-    // preallocates
-    const std::array<std::int64_t, 2> owned_columns = column_map.owned_range();
-    std::vector<PetscInt> diagonal(row_map.num_owned());
-    std::vector<PetscInt> off_diagonal(row_map.num_owned());
-    std::vector<std::int64_t> stencil;
+    const std::size_t num_row_fields = row_fields.size();
+    const std::size_t num_column_fields = column_fields.size();
 
-    // Loop over the rows r that the rank owns
-    for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-        rows.stencil_of(r, columns, {}, stencil);
+    // First pair of each field of the rows, followed by their number: the
+    // pairs of a field are its blocks, in the order of their columns
+    std::vector<std::size_t> pairs_begin(num_row_fields + 1, 0);
 
-        PetscInt num_own = 0;
+    for (const std::array<int, 2>& pair : coupled) {
+        ++pairs_begin[static_cast<std::size_t>(pair[0]) + 1];
+    }
 
-        // Loop over the columns of the stencil
-        for (const std::int64_t column : stencil) {
-            if (column >= owned_columns[0] && column < owned_columns[1]) {
-                ++num_own;
-            }
+    for (std::size_t f = 0; f < num_row_fields; ++f) {
+        pairs_begin[f + 1] += pairs_begin[f];
+    }
+
+    // The local functions of the fields follow one another in the index
+    // map of the matrix, and so do the ones that the rank owns
+    std::vector<std::int32_t> first_local_column(num_column_fields);
+    std::int32_t num_local_before = 0;
+
+    for (std::size_t g = 0; g < num_column_fields; ++g) {
+        first_local_column[g] = num_local_before;
+        num_local_before += column_fields[g]->index_map().num_local();
+    }
+
+    // A piece is a row that the rank owns with one of its blocks. The
+    // pieces follow one another row after row, and in a row in the order
+    // of its blocks
+    blocks_.reserve(coupled.size());
+    num_local_before = 0;
+
+    std::int32_t num_owned_before = 0;
+    std::int64_t num_pieces = 0;
+
+    // Loop over the fields f of the rows
+    for (std::size_t f = 0; f < num_row_fields; ++f) {
+        const IndexMap& field_map = row_fields[f]->index_map();
+        const std::size_t first_pair = pairs_begin[f];
+        const std::size_t pairs_end = pairs_begin[f + 1];
+        const std::int64_t num_pieces_per_row =
+            static_cast<std::int64_t>(pairs_end - first_pair);
+
+        // Loop over the pairs of field f
+        for (std::size_t pair = first_pair; pair < pairs_end; ++pair) {
+            const std::size_t g = static_cast<std::size_t>(coupled[pair][1]);
+
+            blocks_.push_back(
+                {.row_field = coupled[pair][0],
+                 .column_field = coupled[pair][1],
+                 .num_rows = field_map.num_global(),
+                 .num_columns = column_fields[g]->index_map().num_global(),
+                 .first_local_row = num_local_before,
+                 .first_local_column = first_local_column[g],
+                 .first_owned_row = num_owned_before,
+                 .first_piece =
+                     num_pieces + static_cast<std::int64_t>(pair - first_pair),
+                 .num_pieces_per_row = num_pieces_per_row});
         }
 
-        diagonal[r] = num_own;
-        off_diagonal[r] = static_cast<PetscInt>(stencil.size()) - num_own;
+        num_local_before += field_map.num_local();
+        num_owned_before += field_map.num_owned();
+        num_pieces += num_pieces_per_row * field_map.num_owned();
+    }
+
+    // Nonzeros of every piece: those of its stencil in the columns that
+    // the rank owns, and those in the other columns. A column belongs to
+    // the rank in the matrix when it does in the space of its field, so the
+    // stencils need no shifts here. Those of a row add up to what PETSc
+    // preallocates
+    std::vector<PetscInt> piece_diagonal(num_pieces);
+    std::vector<PetscInt> piece_off_diagonal(num_pieces);
+    std::vector<PetscInt> diagonal(row_map.num_owned(), 0);
+    std::vector<PetscInt> off_diagonal(row_map.num_owned(), 0);
+    std::vector<std::int64_t> stencil;
+    std::size_t piece = 0;
+    std::size_t row = 0;
+
+    // Loop over the fields f of the rows
+    for (std::size_t f = 0; f < num_row_fields; ++f) {
+        const std::int32_t num_owned = row_fields[f]->index_map().num_owned();
+        const std::size_t first_pair = pairs_begin[f];
+        const std::size_t pairs_end = pairs_begin[f + 1];
+
+        // Loop over the rows r_f of field f that the rank owns
+        for (std::int32_t r_f = 0; r_f < num_owned; ++r_f) {
+            // Loop over the pairs of field f
+            for (std::size_t pair = first_pair; pair < pairs_end; ++pair) {
+                const FunctionSpace<d>& columns =
+                    *column_fields[static_cast<std::size_t>(coupled[pair][1])];
+                const std::array<std::int64_t, 2> owned =
+                    columns.index_map().owned_range();
+
+                row_fields[f]->stencil_of(r_f, columns, {}, stencil);
+
+                PetscInt num_own = 0;
+
+                // Loop over the columns of the stencil
+                for (const std::int64_t column : stencil) {
+                    if (column >= owned[0] && column < owned[1]) {
+                        ++num_own;
+                    }
+                }
+
+                const PetscInt num_others =
+                    static_cast<PetscInt>(stencil.size()) - num_own;
+
+                piece_diagonal[piece] = num_own;
+                piece_off_diagonal[piece] = num_others;
+                diagonal[row] += num_own;
+                off_diagonal[row] += num_others;
+                ++piece;
+            }
+
+            ++row;
+        }
     }
 
     PetscCallAbort(comm_, MatCreate(comm_, &mat_));
@@ -127,29 +281,54 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
         comm_, MatSetLocalToGlobalMapping(mat_, row_mapping, column_mapping));
 
     // A zero in every nonzero, so that the pattern is complete whatever is
-    // assembled first
+    // assembled first. The columns of a row are the stencils of its
+    // blocks, one after another, each with the shifts of its field
     std::vector<PetscInt> columns_of_row;
     std::vector<PetscScalar> zeros;
 
-    // Loop over the rows r that the rank owns
-    for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-        rows.stencil_of(r, columns, {}, stencil);
+    piece = 0;
+    row = 0;
 
-        assert(off_diagonal[r] > 0 || std::ranges::is_sorted(stencil));
+    // Loop over the fields f of the rows
+    for (std::size_t f = 0; f < num_row_fields; ++f) {
+        const std::int32_t num_owned = row_fields[f]->index_map().num_owned();
+        const std::size_t first_pair = pairs_begin[f];
+        const std::size_t pairs_end = pairs_begin[f + 1];
 
-        columns_of_row.resize(stencil.size());
-        zeros.assign(stencil.size(), 0.0);
+        // Loop over the rows r_f of field f that the rank owns
+        for (std::int32_t r_f = 0; r_f < num_owned; ++r_f) {
+            columns_of_row.clear();
 
-        for (std::size_t c = 0; c < stencil.size(); ++c) {
-            columns_of_row[c] = static_cast<PetscInt>(stencil[c]);
+            // Loop over the pairs of field f
+            for (std::size_t pair = first_pair; pair < pairs_end; ++pair) {
+                const std::size_t g =
+                    static_cast<std::size_t>(coupled[pair][1]);
+
+                row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
+                                          stencil);
+
+                assert(piece_off_diagonal[piece] > 0
+                       || std::ranges::is_sorted(stencil));
+
+                // Loop over the columns of the stencil
+                for (const std::int64_t column : stencil) {
+                    columns_of_row.push_back(static_cast<PetscInt>(column));
+                }
+
+                ++piece;
+            }
+
+            zeros.assign(columns_of_row.size(), 0.0);
+
+            const PetscInt global_row = first_row + static_cast<PetscInt>(row);
+
+            PetscCallAbort(
+                comm_, MatSetValues(
+                           mat_, 1, &global_row,
+                           static_cast<PetscInt>(columns_of_row.size()),
+                           columns_of_row.data(), zeros.data(), INSERT_VALUES));
+            ++row;
         }
-
-        const PetscInt row = first_row + r;
-
-        PetscCallAbort(
-            comm_,
-            MatSetValues(mat_, 1, &row, static_cast<PetscInt>(stencil.size()),
-                         columns_of_row.data(), zeros.data(), INSERT_VALUES));
     }
 
     PetscCallAbort(comm_, MatAssemblyBegin(mat_, MAT_FINAL_ASSEMBLY));
@@ -193,37 +372,59 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
                        MatGetSize(off_diagonal_, nullptr, &num_ghost_columns));
     }
 
-    places_begin_.resize(row_map.num_owned() + 1);
+    places_begin_.resize(num_pieces + 1);
 
-    // Nonzeros of every row, and of the rows that have some in the columns
-    // of other ranks
+    // Nonzeros of every piece, and of the pieces that have some in the
+    // columns of other ranks
     std::size_t num_nonzeros = 0;
     std::size_t num_places = 0;
 
-    for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-        num_nonzeros += diagonal[r] + off_diagonal[r];
+    for (piece = 0; piece < piece_diagonal.size(); ++piece) {
+        num_nonzeros += piece_diagonal[piece] + piece_off_diagonal[piece];
 
-        if (off_diagonal[r] > 0) {
-            num_places += diagonal[r] + off_diagonal[r];
+        if (piece_off_diagonal[piece] > 0) {
+            num_places += piece_diagonal[piece] + piece_off_diagonal[piece];
         }
     }
+
+    piece = 0;
+    row = 0;
 
     if (diagonal_ == nullptr) {
         // A matrix of another type takes its rows through PETSc, which
         // needs their global columns
         columns_.reserve(num_nonzeros);
 
-        for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-            rows.stencil_of(r, columns, {}, stencil);
+        // Loop over the fields f of the rows
+        for (std::size_t f = 0; f < num_row_fields; ++f) {
+            const std::int32_t num_owned =
+                row_fields[f]->index_map().num_owned();
+            const std::size_t first_pair = pairs_begin[f];
+            const std::size_t pairs_end = pairs_begin[f + 1];
 
-            places_begin_[r] = std::ssize(columns_);
+            // Loop over the rows r_f of field f that the rank owns
+            for (std::int32_t r_f = 0; r_f < num_owned; ++r_f) {
+                // Loop over the pairs of field f
+                for (std::size_t pair = first_pair; pair < pairs_end; ++pair) {
+                    const std::size_t g =
+                        static_cast<std::size_t>(coupled[pair][1]);
 
-            for (const std::int64_t column : stencil) {
-                columns_.push_back(static_cast<PetscInt>(column));
+                    row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
+                                              stencil);
+
+                    places_begin_[piece] = std::ssize(columns_);
+
+                    // Loop over the columns of the stencil
+                    for (const std::int64_t column : stencil) {
+                        columns_.push_back(static_cast<PetscInt>(column));
+                    }
+
+                    ++piece;
+                }
             }
         }
 
-        places_begin_[row_map.num_owned()] = std::ssize(columns_);
+        places_begin_[piece] = std::ssize(columns_);
     }
     else {
         // First nonzero of every row and column of every nonzero, in each
@@ -246,74 +447,111 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
                                               &off_diagonal_columns, &done));
         }
 
-        diagonal_begin_.assign(diagonal_starts,
-                               diagonal_starts + row_map.num_owned() + 1);
+        const std::array<std::int64_t, 2> owned_columns =
+            column_map.owned_range();
+
+        diagonal_begin_.resize(num_pieces + 1);
         places_.reserve(num_places);
 
-        // PETSc sorts the columns of a row in each block, and the columns
-        // of a stencil that one rank owns increase along it. So a row whose
-        // columns the rank owns lies in the diagonal block in the order of
-        // its stencil, and the others need the place of each nonzero
+        // PETSc sorts the columns of a row in each block. The columns that
+        // the rank owns lie field after field, and those of a stencil
+        // increase along it. So the nonzeros of a row in the diagonal block
+        // are those of its pieces, one piece after another, each in the
+        // order of its stencil, and only the pieces with columns of other
+        // ranks need the place of each nonzero
 
-        // Loop over the rows r that the rank owns
-        for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-            assert(diagonal_starts[r + 1] - diagonal_starts[r] == diagonal[r]);
+        // Loop over the fields f of the rows
+        for (std::size_t f = 0; f < num_row_fields; ++f) {
+            const std::int32_t num_owned =
+                row_fields[f]->index_map().num_owned();
+            const std::size_t first_pair = pairs_begin[f];
+            const std::size_t pairs_end = pairs_begin[f + 1];
 
-            places_begin_[r] = std::ssize(places_);
+            // Loop over the rows r_f of field f that the rank owns
+            for (std::int32_t r_f = 0; r_f < num_owned; ++r_f) {
+                assert(diagonal_starts[row + 1] - diagonal_starts[row]
+                       == diagonal[row]);
 
-            if (off_diagonal[r] > 0) {
-                rows.stencil_of(r, columns, {}, stencil);
+                // Place in the diagonal block of the first nonzero of the
+                // next piece of the row
+                PetscInt diagonal_place = diagonal_starts[row];
 
-                // Columns of the row in each block. Those of the diagonal
-                // one are met in order, and those of the off-diagonal one
-                // mostly: the place after the last one found is tried
-                // before searching
-                const PetscInt* const first_ghost =
-                    off_diagonal_columns + off_diagonal_starts[r];
-                const PetscInt* const last_ghost =
-                    off_diagonal_columns + off_diagonal_starts[r + 1];
-                const PetscInt* place = diagonal_columns + diagonal_starts[r];
-                const PetscInt* ghost_place = first_ghost;
+                // Loop over the pairs of field f
+                for (std::size_t pair = first_pair; pair < pairs_end; ++pair) {
+                    diagonal_begin_[piece] = diagonal_place;
+                    places_begin_[piece] = std::ssize(places_);
 
-                // Loop over the columns of the stencil
-                for (const std::int64_t column : stencil) {
-                    if (column >= owned_columns[0]
-                        && column < owned_columns[1]) {
-                        // The diagonal block numbers its columns from the
-                        // first one that the rank owns
-                        assert(*place == column - owned_columns[0]);
+                    if (piece_off_diagonal[piece] > 0) {
+                        const std::size_t g =
+                            static_cast<std::size_t>(coupled[pair][1]);
 
-                        places_.push_back(
-                            static_cast<PetscInt>(place - diagonal_columns));
-                        ++place;
-                    }
-                    else {
-                        // The off-diagonal block numbers the columns it
-                        // holds in increasing order of their global indices
-                        if (ghost_place == last_ghost
-                            || ghost_columns[*ghost_place] != column) {
-                            const PetscInt* const ghost = std::lower_bound(
-                                ghost_columns,
-                                ghost_columns + num_ghost_columns, column);
+                        row_fields[f]->stencil_of(r_f, *column_fields[g],
+                                                  shifts[g], stencil);
 
-                            ghost_place = std::lower_bound(
-                                first_ghost, last_ghost, ghost - ghost_columns);
+                        // Columns of the row in each block. Those of the
+                        // diagonal one are met in order, and those of the
+                        // off-diagonal one mostly: the place after the
+                        // last one found is tried before searching
+                        const PetscInt* const first_ghost =
+                            off_diagonal_columns + off_diagonal_starts[row];
+                        const PetscInt* const last_ghost =
+                            off_diagonal_columns + off_diagonal_starts[row + 1];
+                        const PetscInt* place =
+                            diagonal_columns + diagonal_place;
+                        const PetscInt* ghost_place = first_ghost;
+
+                        // Loop over the columns of the stencil
+                        for (const std::int64_t column : stencil) {
+                            if (column >= owned_columns[0]
+                                && column < owned_columns[1]) {
+                                // The diagonal block numbers its columns
+                                // from the first one that the rank owns
+                                assert(*place == column - owned_columns[0]);
+
+                                places_.push_back(static_cast<PetscInt>(
+                                    place - diagonal_columns));
+                                ++place;
+                            }
+                            else {
+                                // The off-diagonal block numbers the
+                                // columns it holds in increasing order of
+                                // their global indices
+                                if (ghost_place == last_ghost
+                                    || ghost_columns[*ghost_place] != column) {
+                                    const PetscInt* const ghost =
+                                        std::lower_bound(
+                                            ghost_columns,
+                                            ghost_columns + num_ghost_columns,
+                                            column);
+
+                                    ghost_place = std::lower_bound(
+                                        first_ghost, last_ghost,
+                                        ghost - ghost_columns);
+                                }
+
+                                assert(ghost_place != last_ghost
+                                       && ghost_columns[*ghost_place]
+                                              == column);
+
+                                places_.push_back(
+                                    -static_cast<PetscInt>(
+                                        ghost_place - off_diagonal_columns)
+                                    - 1);
+                                ++ghost_place;
+                            }
                         }
-
-                        assert(ghost_place != last_ghost
-                               && ghost_columns[*ghost_place] == column);
-
-                        places_.push_back(
-                            -static_cast<PetscInt>(ghost_place
-                                                   - off_diagonal_columns)
-                            - 1);
-                        ++ghost_place;
                     }
+
+                    diagonal_place += piece_diagonal[piece];
+                    ++piece;
                 }
+
+                ++row;
             }
         }
 
-        places_begin_[row_map.num_owned()] = std::ssize(places_);
+        diagonal_begin_[piece] = diagonal_starts[row];
+        places_begin_[piece] = std::ssize(places_);
 
         if (off_diagonal_ != nullptr) {
             PetscCallAbort(comm_,
@@ -363,16 +601,32 @@ void Matrix::finalize()
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 }
 
-MatrixBlock::MatrixBlock(Matrix& matrix)
-    : matrix_(&matrix), num_rows_(0), num_columns_(0)
+MatrixBlock Matrix::block(int f, int g)
 {
-    PetscInt num_rows = 0;
-    PetscInt num_columns = 0;
-    PetscCallAbort(matrix.comm_,
-                   MatGetSize(matrix.mat_, &num_rows, &num_columns));
+    // The blocks are the same on every rank, so that all of them throw
+    // alike
+    for (const Block& block : blocks_) {
+        if (block.row_field == f && block.column_field == g) {
+            return MatrixBlock(*this, block);
+        }
+    }
 
-    num_rows_ = num_rows;
-    num_columns_ = num_columns;
+    throw std::invalid_argument(
+        "Matrix: "
+        "the matrix has no block of that pair of fields");
+}
+
+MatrixBlock::MatrixBlock(Matrix& matrix)
+    : matrix_(&matrix), block_{}
+{
+    // The blocks are the same on every rank, so that all of them throw
+    // alike
+    if (matrix.blocks_.size() != 1) {
+        throw std::invalid_argument("MatrixBlock: "
+                                    "the matrix must have one block");
+    }
+
+    block_ = matrix.blocks_.front();
 }
 
 void MatrixBlock::add(std::span<const std::int32_t> rows,
@@ -384,14 +638,22 @@ void MatrixBlock::add(std::span<const std::int32_t> rows,
 
     Matrix& matrix = *matrix_;
 
-    // Local indices as PETSc takes them, the rows and then the columns
+    // Local indices in the matrix as PETSc takes them, the rows and then
+    // the columns: those of the two fields, past the local functions of
+    // the fields before each
     std::vector<PetscInt>& indices = matrix.indices_;
     indices.resize(rows.size() + columns.size());
-    std::ranges::copy(rows, indices.begin());
-    std::ranges::copy(columns, indices.begin() + std::ssize(rows));
 
     const PetscInt num_rows = static_cast<PetscInt>(rows.size());
     const PetscInt num_columns = static_cast<PetscInt>(columns.size());
+
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        indices[r] = block_.first_local_row + rows[r];
+    }
+
+    for (std::size_t c = 0; c < columns.size(); ++c) {
+        indices[rows.size() + c] = block_.first_local_column + columns[c];
+    }
 
     // PETSc adds to the rows that the rank owns and keeps the others
     PetscCallAbort(matrix.comm_,
@@ -404,19 +666,22 @@ void MatrixBlock::add_row(std::int32_t row, std::span<const double> values)
 {
     Matrix& matrix = *matrix_;
 
-    const std::size_t r = static_cast<std::size_t>(row);
-    const std::int64_t first_place = matrix.places_begin_[r];
+    // Piece of the row with this block
+    const std::size_t piece = static_cast<std::size_t>(
+        block_.first_piece + block_.num_pieces_per_row * row);
+    const std::int64_t first_place = matrix.places_begin_[piece];
 
     if (matrix.diagonal_ == nullptr) {
         // A matrix of another type takes the row through PETSc, with the
         // global columns of its stencil
-        assert(std::ssize(values) == matrix.places_begin_[r + 1] - first_place);
+        assert(std::ssize(values)
+               == matrix.places_begin_[piece + 1] - first_place);
 
         PetscInt first_row = 0;
         PetscCallAbort(matrix.comm_,
                        MatGetOwnershipRange(matrix.mat_, &first_row, nullptr));
 
-        const PetscInt global_row = first_row + row;
+        const PetscInt global_row = first_row + block_.first_owned_row + row;
         const PetscInt num_columns = static_cast<PetscInt>(values.size());
 
         PetscCallAbort(matrix.comm_,
@@ -441,21 +706,23 @@ void MatrixBlock::add_row(std::int32_t row, std::span<const double> values)
         }
     }
 
-    if (first_place == matrix.places_begin_[r + 1]) {
-        // The nonzeros of the row follow one another in the diagonal block,
-        // in the order of its stencil
+    if (first_place == matrix.places_begin_[piece + 1]) {
+        // The nonzeros of the piece follow one another in the diagonal
+        // block, in the order of its stencil
         assert(std::ssize(values)
-               == matrix.diagonal_begin_[r + 1] - matrix.diagonal_begin_[r]);
+               == matrix.diagonal_begin_[piece + 1]
+                      - matrix.diagonal_begin_[piece]);
 
         PetscScalar* const nonzeros =
-            matrix.diagonal_values_ + matrix.diagonal_begin_[r];
+            matrix.diagonal_values_ + matrix.diagonal_begin_[piece];
 
         for (std::size_t c = 0; c < values.size(); ++c) {
             nonzeros[c] += values[c];
         }
     }
     else {
-        assert(std::ssize(values) == matrix.places_begin_[r + 1] - first_place);
+        assert(std::ssize(values)
+               == matrix.places_begin_[piece + 1] - first_place);
 
         const PetscInt* const places = matrix.places_.data() + first_place;
         PetscScalar* const diagonal_values = matrix.diagonal_values_;
@@ -477,5 +744,11 @@ void MatrixBlock::add_row(std::int32_t row, std::span<const double> values)
 template Matrix::Matrix(const FunctionSpace<1>&, const FunctionSpace<1>&);
 template Matrix::Matrix(const FunctionSpace<2>&, const FunctionSpace<2>&);
 template Matrix::Matrix(const FunctionSpace<3>&, const FunctionSpace<3>&);
+template Matrix::Matrix(const MixedFunctionSpace<1>&,
+                        const std::vector<std::array<int, 2>>&);
+template Matrix::Matrix(const MixedFunctionSpace<2>&,
+                        const std::vector<std::array<int, 2>>&);
+template Matrix::Matrix(const MixedFunctionSpace<3>&,
+                        const std::vector<std::array<int, 2>>&);
 
 } // namespace iguanax
