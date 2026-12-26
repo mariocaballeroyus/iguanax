@@ -125,18 +125,25 @@ public:
      * @param row Number of the function among those that the calling rank
      *        owns, in the order of their global indices
      * @param columns Space of the other functions
-     * @param stencil Global index of each function of the stencil, with
-     *        direction 0 fastest. It is resized when necessary
+     * @param shifts What is added to the index of a function of the
+     *        stencil, for each rank that may own it, as a space of several
+     *        fields numbers the functions of one of them. Nothing is added
+     *        when it is empty
+     * @param stencil Global index of each function of the stencil, plus
+     *        the shift of its owner, with direction 0 fastest. It is
+     *        resized when necessary
      *
      * @pre @p row lies in [0, number of functions that the calling rank
      *      owns)
      * @pre has_elements_of(columns)
+     * @pre @p shifts is empty, or has one value per rank
      */
     void stencil_of(std::int32_t row,
                     const FunctionSpace& columns,
+                    std::span<const std::int64_t> shifts,
                     std::vector<std::int64_t>& stencil) const
     {
-        functions_.stencil_of(row, columns.functions_, stencil);
+        functions_.stencil_of(row, columns.functions_, shifts, stencil);
     }
 
     /**

@@ -340,7 +340,7 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
     for (int pass = 0; pass < 3; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            rows.stencil_of(row - first_row, columns, stencil);
+            rows.stencil_of(row - first_row, columns, {}, stencil);
 
             const PetscInt num_columns = static_cast<PetscInt>(stencil.size());
 
@@ -414,7 +414,8 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
     for (int pass = 0; pass < 2; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            function_space.stencil_of(row - first_row, function_space, stencil);
+            function_space.stencil_of(row - first_row, function_space, {},
+                                      stencil);
             values.resize(stencil.size());
 
             // Loop over the columns c of the stencil
@@ -446,7 +447,7 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
 
     // Loop over the rows that the rank owns
     for (PetscInt row = first_row; row < last_row; ++row) {
-        function_space.stencil_of(row - first_row, function_space, stencil);
+        function_space.stencil_of(row - first_row, function_space, {}, stencil);
 
         const bool was_zeroed = (row - first_row) % 2 == 0;
 

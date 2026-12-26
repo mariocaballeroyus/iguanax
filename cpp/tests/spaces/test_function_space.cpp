@@ -119,8 +119,8 @@ bool stencils_match(const FunctionSpace<d>& rows,
     bool match = true;
 
     for (std::int32_t r = 0; match && r < num_rows; ++r) {
-        rows.stencil_of(r, columns, stencil);
-        row_functions.stencil_of(r, column_functions, expected);
+        rows.stencil_of(r, columns, {}, stencil);
+        row_functions.stencil_of(r, column_functions, {}, expected);
 
         match = stencil == expected;
     }

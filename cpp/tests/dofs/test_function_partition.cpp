@@ -262,7 +262,7 @@ bool stencils_match(const std::array<KnotVector, d>& row_knots,
             }
         }
 
-        rows.stencil_of(owned_row, columns, stencil);
+        rows.stencil_of(owned_row, columns, {}, stencil);
         std::ranges::sort(stencil);
 
         match = std::ranges::equal(stencil, expected);

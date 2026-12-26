@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <mpi.h>
@@ -129,18 +130,29 @@ public:
      * the other space active on the first element of the support to the
      * last one active on its last element
      *
+     * A shift per rank can be added to the index of each function, that of
+     * the rank that owns it, which numbers the functions among those of
+     * several spaces. The stencil is walked range by range, so the rank
+     * that owns a run of functions is known without a search
+     *
      * @param row Number of the function among those that the calling rank
      *        owns, in the order of their global indices
      * @param columns Partition of the functions of the other space
-     * @param stencil Global index of each function of the stencil, with
-     *        direction 0 fastest. It is resized when necessary
+     * @param shifts What is added to the index of a function of the
+     *        stencil, for each rank that may own it, or nothing when it is
+     *        empty
+     * @param stencil Global index of each function of the stencil, plus
+     *        the shift of its owner, with direction 0 fastest. It is
+     *        resized when necessary
      *
      * @pre @p row lies in [0, number of functions that the calling rank
      *      owns)
      * @pre @p columns partitions its functions after the same elements
+     * @pre @p shifts is empty, or has one value per rank
      */
     void stencil_of(std::int32_t row,
                     const FunctionPartition& columns,
+                    std::span<const std::int64_t> shifts,
                     std::vector<std::int64_t>& stencil) const;
 
 private:

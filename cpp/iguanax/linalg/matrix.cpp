@@ -100,7 +100,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
 
     // Loop over the rows r that the rank owns
     for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-        rows.stencil_of(r, columns, stencil);
+        rows.stencil_of(r, columns, {}, stencil);
 
         PetscInt num_own = 0;
 
@@ -133,7 +133,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
 
     // Loop over the rows r that the rank owns
     for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-        rows.stencil_of(r, columns, stencil);
+        rows.stencil_of(r, columns, {}, stencil);
 
         assert(off_diagonal[r] > 0 || std::ranges::is_sorted(stencil));
 
@@ -214,7 +214,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
         columns_.reserve(num_nonzeros);
 
         for (std::int32_t r = 0; r < row_map.num_owned(); ++r) {
-            rows.stencil_of(r, columns, stencil);
+            rows.stencil_of(r, columns, {}, stencil);
 
             places_begin_[r] = std::ssize(columns_);
 
@@ -262,7 +262,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
             places_begin_[r] = std::ssize(places_);
 
             if (off_diagonal[r] > 0) {
-                rows.stencil_of(r, columns, stencil);
+                rows.stencil_of(r, columns, {}, stencil);
 
                 // Columns of the row in each block. Those of the diagonal
                 // one are met in order, and those of the off-diagonal one
