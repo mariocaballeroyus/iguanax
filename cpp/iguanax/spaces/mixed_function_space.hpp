@@ -8,6 +8,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <vector>
 
 #include "iguanax/dofs/index_map.hpp"
@@ -53,7 +55,8 @@ namespace iguanax
  * copied, as they are not
  *
  * Distributed: each rank holds its own share of the space of every field and
- * of the index map
+ * of the index map. The shifts of the fields are replicated: one per field
+ * and rank, as PETSc keeps the first index of every rank
  *
  * @tparam d Number of parametric directions, from 1 to 3
  */
@@ -111,12 +114,42 @@ public:
     ///        fields, from which a vector of all of them is built
     const IndexMap& index_map() const noexcept { return index_map_; }
 
+    /**
+     * @brief Shifts of a field: for each rank, what is added to the index
+     *        of a function of the field that the rank owns, in the space of
+     *        the field alone, to give its index among those of all the
+     *        fields
+     *
+     * In the notation of the class, the shift of field f on rank r is
+     *
+     *     sum_{g < f} b_g(r + 1) + sum_{g > f} b_g(r)
+     *
+     * FunctionSpace::stencil_of() takes them, so that the stencil of a
+     * function in the space of field f is numbered among the functions of
+     * all the fields, also where the calling rank does not hold them
+     *
+     * @param f Place of the field in the list
+     * @return Shift of each rank of the communicator
+     *
+     * @pre @p f lies in [0, num_fields())
+     */
+    std::span<const std::int64_t> shifts_of(int f) const noexcept
+    {
+        const std::size_t num_ranks = shifts_.size() / fields_.size();
+
+        return {shifts_.data() + static_cast<std::size_t>(f) * num_ranks,
+                num_ranks};
+    }
+
 private:
     /// @brief Space of each field
     std::vector<FunctionSpace<d>> fields_;
 
     /// @brief Index map of the functions of all the fields
     IndexMap index_map_;
+
+    /// @brief Shift of each rank, for field 0, then for field 1, and so on
+    std::vector<std::int64_t> shifts_;
 };
 
 extern template class MixedFunctionSpace<1>;

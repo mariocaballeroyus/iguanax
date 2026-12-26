@@ -68,6 +68,45 @@ MixedFunctionSpace<d>::MixedFunctionSpace(
         }
     }
 
+    // Shift of each field on each rank: the functions of the other fields
+    // that come before those that the rank owns of the field. They are the
+    // ones of the ranks before it and, for the fields before, also its own
+    std::size_t num_ranks = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_ranks *= static_cast<std::size_t>(elements.num_ranks(k));
+    }
+
+    shifts_.resize(num_fields * num_ranks);
+
+    // First index of each field on a rank, and on the next one
+    std::vector<std::int64_t> first_of(num_fields);
+    std::vector<std::int64_t> next_of(num_fields);
+
+    // Loop over the ranks r
+    for (std::size_t r = 0; r < num_ranks; ++r) {
+        const int rank = static_cast<int>(r);
+
+        // Functions of the fields after f on the ranks before r, and of
+        // the fields before f on the ranks up to r
+        std::int64_t after = 0;
+        std::int64_t before = 0;
+
+        // Loop over the fields g
+        for (std::size_t g = 0; g < num_fields; ++g) {
+            first_of[g] = functions[g].first_index_of(rank);
+            next_of[g] = functions[g].first_index_of(rank + 1);
+            after += first_of[g];
+        }
+
+        // Loop over the fields f
+        for (std::size_t f = 0; f < num_fields; ++f) {
+            after -= first_of[f];
+            shifts_[f * num_ranks + r] = before + after;
+            before += next_of[f];
+        }
+    }
+
     // The block of the calling rank starts after the functions of every
     // field that the ranks before it own
     std::int64_t num_global = 0;
@@ -106,22 +145,13 @@ MixedFunctionSpace<d>::MixedFunctionSpace(
             }
 
             // For one that another rank owns, its index in the space of
-            // field f counts the functions of that field before it. Those
-            // of the other fields before it are the ones of the ranks
-            // before its owner and, for the fields before f, also the ones
-            // of its owner
-            const int owner = functions[f].owner_of(function);
-            std::int64_t index = function;
+            // field f counts the functions of that field before it, and
+            // the shift of its owner those of the other fields
+            const std::size_t owner =
+                static_cast<std::size_t>(functions[f].owner_of(function));
 
-            // Loop over the other fields g
-            for (std::size_t g = 0; g < num_fields; ++g) {
-                if (g != f) {
-                    index +=
-                        functions[g].first_index_of(g < f ? owner + 1 : owner);
-                }
-            }
-
-            local_to_global.push_back(index);
+            local_to_global.push_back(function
+                                      + shifts_[f * num_ranks + owner]);
         }
 
         first_of_field += map.num_owned();
