@@ -19,6 +19,8 @@
 namespace iguanax
 {
 
+class MatrixBlock;
+
 /**
  * @brief Sparse matrix between two spaces, distributed among the ranks as
  *        their functions are
@@ -29,15 +31,14 @@ namespace iguanax
  * rows are zeroed through PETSc. The matrix owns its PETSc handle, which it
  * destroys with itself
  *
- * Values are added by blocks with add(), from any rank that holds the rows,
- * and finalize() then brings them to the ranks that own them. PETSc reads a
- * block of values column by column, also in calls on mat()
+ * Values are added through the block of the matrix, a MatrixBlock, to
+ * which the matrix converts, and finalize() then brings them to the ranks
+ * that own them. PETSc reads a block of values column by column, also in
+ * calls on mat()
  *
- * A rank adds a whole row that it owns with add_row(), which writes to the
- * storage of PETSc when the type of the matrix is AIJ. PETSc holds the rows
- * of a rank in two blocks, the diagonal one with the columns that the rank
- * owns and the off-diagonal one with the others, each row with its columns
- * in increasing order
+ * PETSc holds the rows of a rank in two blocks, the diagonal one with the
+ * columns that the rank owns and the off-diagonal one with the others, each
+ * row with its columns in increasing order
  *
  * A PETSc call that fails aborts every rank, since its error is known to
  * the calling rank alone
@@ -56,9 +57,9 @@ public:
      * indices of its rows and columns are those of the index maps of the
      * two spaces. Its type is AIJ unless the PETSc options choose another
      *
-     * For add_row(), the place of each nonzero is kept for the rows with
-     * nonzeros in the columns of other ranks, which PETSc does not hold in
-     * the order of their stencils
+     * For MatrixBlock::add_row(), the place of each nonzero is kept for the
+     * rows with nonzeros in the columns of other ranks, which PETSc does
+     * not hold in the order of their stencils
      *
      * @tparam d Number of parametric directions, from 1 to 3
      *
@@ -89,46 +90,6 @@ public:
     ~Matrix();
 
     /**
-     * @brief Adds a block of values to the nonzeros of some rows and columns
-     *
-     * The values added to rows that other ranks own are kept, and reach
-     * their owners with finalize()
-     *
-     * @param rows Local index of each row, as the index map of the rows
-     *        numbers it
-     * @param columns Local index of each column, as the index map of the
-     *        columns numbers it
-     * @param values Block of size (rows.size(),columns.size())
-     *
-     * @pre Every pair of a row and a column is a nonzero of the matrix
-     * @pre finalize() is called before the matrix is used
-     */
-    void add(std::span<const std::int32_t> rows,
-             std::span<const std::int32_t> columns,
-             const Eigen::MatrixXd& values);
-
-    /**
-     * @brief Adds a value to every nonzero of a row that the calling rank
-     *        owns
-     *
-     * A row whose columns all belong to the rank has its nonzeros in the
-     * diagonal block of PETSc in the order of its stencil, and takes its
-     * values in one pass. Any other row takes each value at the place of
-     * its nonzero, which the matrix found at construction. A matrix of a
-     * type other than AIJ takes the row through PETSc
-     *
-     * @param row Number of the row among those that the calling rank owns,
-     *        in the order of their global indices
-     * @param values Value for each column of the stencil of the row, in the
-     *        order of FunctionSpace::stencil_of()
-     *
-     * @pre @p row lies in [0, number of rows that the calling rank owns)
-     * @pre @p values has the size of the stencil of the row
-     * @pre finalize() is called before the matrix is used
-     */
-    void add_row(std::int32_t row, std::span<const double> values);
-
-    /**
      * @brief Sends the values added to the rows of other ranks to their
      *        owners, which add them, and leaves the matrix ready for use
      *
@@ -143,6 +104,8 @@ public:
     Mat mat() const noexcept { return mat_; }
 
 private:
+    friend class MatrixBlock;
+
     /// @brief Communicator among whose ranks the matrix is distributed
     MPI_Comm comm_;
 
@@ -161,8 +124,8 @@ private:
     ///        It is null when the type is not AIJ, and on a single rank
     Mat off_diagonal_;
 
-    /// @brief Values of the diagonal block, held from the first row added
-    ///        until finalize()
+    /// @brief Values of the diagonal block, held from the first row that a
+    ///        block adds until finalize()
     PetscScalar* diagonal_values_;
 
     /// @brief Values of the off-diagonal block, held as those of the
@@ -188,6 +151,91 @@ private:
     /// @brief Global column of each nonzero of every row, in the order of
     ///        the stencil, when the type of the matrix is not AIJ
     std::vector<PetscInt> columns_;
+};
+
+/**
+ * @brief Block of a matrix, through which values are added to it
+ *
+ * Values are added by blocks of rows and columns with add(), from any rank
+ * that holds the rows, and Matrix::finalize() then brings them to the ranks
+ * that own them
+ *
+ * A rank adds a whole row that it owns with add_row(), which writes to the
+ * storage of PETSc when the type of the matrix is AIJ
+ *
+ * A block keeps a reference to its matrix and nothing else of its own, so
+ * it is copied freely
+ *
+ * Rank-local: a handle on the share of the matrix of the calling rank
+ */
+class MatrixBlock
+{
+public:
+    /**
+     * @brief Takes the block of a matrix, so that a matrix is given where
+     *        its block is expected
+     *
+     * @param matrix Matrix of two spaces
+     *
+     * @pre @p matrix outlives the block
+     */
+    MatrixBlock(Matrix& matrix);
+
+    /// @brief Number of rows of the block, on all the ranks
+    std::int64_t num_rows() const noexcept { return num_rows_; }
+
+    /// @brief Number of columns of the block, on all the ranks
+    std::int64_t num_columns() const noexcept { return num_columns_; }
+
+    /**
+     * @brief Adds a block of values to the nonzeros of some rows and columns
+     *
+     * The values added to rows that other ranks own are kept, and reach
+     * their owners with Matrix::finalize()
+     *
+     * @param rows Local index of each row, as the index map of the rows
+     *        numbers it
+     * @param columns Local index of each column, as the index map of the
+     *        columns numbers it
+     * @param values Block of size (rows.size(),columns.size())
+     *
+     * @pre Every pair of a row and a column is a nonzero of the matrix
+     * @pre Matrix::finalize() is called before the matrix is used
+     */
+    void add(std::span<const std::int32_t> rows,
+             std::span<const std::int32_t> columns,
+             const Eigen::MatrixXd& values);
+
+    /**
+     * @brief Adds a value to every nonzero of a row that the calling rank
+     *        owns
+     *
+     * A row whose columns all belong to the rank has its nonzeros in the
+     * diagonal block of PETSc in the order of its stencil, and takes its
+     * values in one pass. Any other row takes each value at the place of
+     * its nonzero, which the matrix found at construction. A matrix of a
+     * type other than AIJ takes the row through PETSc
+     *
+     * @param row Number of the row among those that the calling rank owns,
+     *        in the order of their global indices
+     * @param values Value for each column of the stencil of the row, in the
+     *        order of FunctionSpace::stencil_of()
+     *
+     * @pre @p row lies in [0, number of rows that the calling rank owns)
+     * @pre @p values has the size of the stencil of the row
+     * @pre Matrix::finalize() is called before the matrix is used
+     */
+    void add_row(std::int32_t row, std::span<const double> values);
+
+private:
+    /// @brief Matrix of the block
+    Matrix* matrix_;
+
+    /// @brief Number of rows of the block, on all the ranks
+    std::int64_t num_rows_;
+
+    /// @brief Number of columns of the block, on all the ranks
+    std::int64_t num_columns_;
 };
 
 } // namespace iguanax

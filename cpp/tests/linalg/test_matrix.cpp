@@ -40,6 +40,7 @@ using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
 using iguanax::Matrix;
+using iguanax::MatrixBlock;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 
@@ -235,7 +236,7 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
         const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
             std::ssize(row_dofs), std::ssize(column_dofs));
 
-        matrix.add(row_dofs, column_dofs, ones);
+        MatrixBlock(matrix).add(row_dofs, column_dofs, ones);
     }
 
     // The ones added to the rows of other ranks reach them here
@@ -355,7 +356,7 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
                                + static_cast<double>(stencil[c] + 1));
             }
 
-            matrix.add_row(row - first_row, values);
+            MatrixBlock(matrix).add_row(row - first_row, values);
             check(MatSetValues(reference.mat(), 1, &row, num_columns,
                                stencil_columns.data(), values.data(),
                                ADD_VALUES));
@@ -370,8 +371,8 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
                 const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
                     std::ssize(row_dofs), std::ssize(column_dofs));
 
-                matrix.add(row_dofs, column_dofs, ones);
-                reference.add(row_dofs, column_dofs, ones);
+                MatrixBlock(matrix).add(row_dofs, column_dofs, ones);
+                MatrixBlock(reference).add(row_dofs, column_dofs, ones);
             }
         }
         else {
@@ -425,7 +426,7 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
                                + static_cast<double>(stencil[c] + 1));
             }
 
-            matrix.add_row(row - first_row, values);
+            MatrixBlock(matrix).add_row(row - first_row, values);
         }
 
         matrix.finalize();
@@ -842,7 +843,7 @@ TEST_CASE("Matrices are assembled into the pattern", "[matrix]")
                 columns.dofs_on(element);
             ++element;
 
-            matrix.add(row_dofs, column_dofs, block);
+            MatrixBlock(matrix).add(row_dofs, column_dofs, block);
         }
     }
 

@@ -71,12 +71,14 @@ using ConditionData =
  * @param form Form, built on a box that holds the elements of the rank
  * @param test Space of the test functions, the rows
  * @param trial Space of the trial functions, the columns
- * @param matrix Matrix of the two spaces
+ * @param matrix Block of the two spaces in a matrix, to which their own
+ *        matrix converts
  *
- * @throws std::invalid_argument If the matrix has not the sizes of the two
+ * @throws std::invalid_argument If the block has not the sizes of the two
  *         spaces
  *
- * @pre @p form and @p matrix were built on @p test and @p trial
+ * @pre @p form was built on @p test and @p trial, and @p matrix is their
+ *      block: the sizes do not tell two spaces of equal sizes apart
  *
  * @note Collective
  */
@@ -84,7 +86,7 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
               const FunctionSpace<d>& trial,
-              Matrix& matrix);
+              MatrixBlock matrix);
 
 /**
  * @brief Adds to a matrix the rows of a form, for the test functions that
@@ -99,19 +101,22 @@ void assemble(const SeparableBilinearForm<d>& form,
  *
  * @param form Form, built on a box that holds the elements of the rank
  * @param test Space of the test functions, the rows
- * @param matrix Matrix of the test space and the trial space of the form
+ * @param matrix Block of the test space and the trial space of the form
+ *        in a matrix, to which their own matrix converts
  *
- * @throws std::invalid_argument If the matrix has not the rows of the test
+ * @throws std::invalid_argument If the block has not the rows of the test
  *         space
  *
- * @pre @p form and @p matrix were built on @p test and on one trial space
+ * @pre @p form was built on @p test and on one trial space, and @p matrix
+ *      is the block of those two: the sizes do not tell two spaces of equal
+ *      sizes apart
  *
  * @note Collective
  */
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
-              Matrix& matrix);
+              MatrixBlock matrix);
 
 /**
  * @brief Adds to a matrix the matrices of a form on faces, on the elements
@@ -131,12 +136,14 @@ void assemble(const SeparableBilinearForm<d>& form,
  * @param trial Space of the trial functions, the columns
  * @param coefficient Coefficients of the terms of the form at the points
  *        of a face
- * @param matrix Matrix of the two spaces
+ * @param matrix Block of the two spaces in a matrix, to which their own
+ *        matrix converts
  *
- * @throws std::invalid_argument If the matrix has not the sizes of the two
+ * @throws std::invalid_argument If the block has not the sizes of the two
  *         spaces
  *
- * @pre @p form and @p matrix were built on @p test and @p trial
+ * @pre @p form was built on @p test and @p trial, and @p matrix is their
+ *      block: the sizes do not tell two spaces of equal sizes apart
  * @pre @p coefficient does not throw
  *
  * @note Collective
@@ -146,7 +153,7 @@ void assemble(const BilinearForm<d>& form,
               const FunctionSpace<d>& test,
               const FunctionSpace<d>& trial,
               const Coefficient& coefficient,
-              Matrix& matrix);
+              MatrixBlock matrix);
 
 /**
  * @brief Adds to a vector the element vectors of a form, on the elements of
@@ -197,19 +204,21 @@ void assemble(const LinearForm<d>& form,
  *
  * @param condition Condition on a face of the grid
  * @param space Space of the test and the trial functions
- * @param matrix Matrix of the space with itself
+ * @param matrix Block of the space with itself in a matrix, to which its
+ *        own matrix converts
  *
- * @throws std::invalid_argument If the matrix has not the size of the space
+ * @throws std::invalid_argument If the block has not the size of the space
  *         in rows and in columns
  *
- * @pre @p condition and @p matrix were built on @p space
+ * @pre @p condition was built on @p space, and @p matrix is its block with
+ *      itself: the sizes do not tell two spaces of equal sizes apart
  *
  * @note Collective
  */
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
-              Matrix& matrix);
+              MatrixBlock matrix);
 
 /**
  * @brief Adds to a vector the vectors of a condition, on the elements of

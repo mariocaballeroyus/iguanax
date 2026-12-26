@@ -156,7 +156,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
 
     // From now on PETSc refuses any other nonzero, and keeps every one in
-    // its place when rows are zeroed, as add_row() relies on
+    // its place when rows are zeroed, as MatrixBlock::add_row() relies on
     PetscCallAbort(
         comm_, MatSetOption(mat_, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE));
     PetscCallAbort(comm_,
@@ -332,7 +332,7 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
 
 Matrix::~Matrix()
 {
-    // The values that add_row() holds go back to PETSc
+    // The values that MatrixBlock::add_row() holds go back to PETSc
     if (diagonal_values_ != nullptr) {
         PetscCallAbort(comm_,
                        MatSeqAIJRestoreArray(diagonal_, &diagonal_values_));
@@ -346,95 +346,9 @@ Matrix::~Matrix()
     PetscCallAbort(comm_, MatDestroy(&mat_));
 }
 
-void Matrix::add(std::span<const std::int32_t> rows,
-                 std::span<const std::int32_t> columns,
-                 const Eigen::MatrixXd& values)
-{
-    assert(values.rows() == std::ssize(rows));
-    assert(values.cols() == std::ssize(columns));
-
-    // Local indices as PETSc takes them, the rows and then the columns
-    indices_.resize(rows.size() + columns.size());
-    std::ranges::copy(rows, indices_.begin());
-    std::ranges::copy(columns, indices_.begin() + std::ssize(rows));
-
-    const PetscInt num_rows = static_cast<PetscInt>(rows.size());
-    const PetscInt num_columns = static_cast<PetscInt>(columns.size());
-
-    // PETSc adds to the rows that the rank owns and keeps the others
-    PetscCallAbort(comm_,
-                   MatSetValuesLocal(mat_, num_rows, indices_.data(),
-                                     num_columns, indices_.data() + num_rows,
-                                     values.data(), ADD_VALUES));
-}
-
-void Matrix::add_row(std::int32_t row, std::span<const double> values)
-{
-    const std::size_t r = static_cast<std::size_t>(row);
-    const std::int64_t first_place = places_begin_[r];
-
-    if (diagonal_ == nullptr) {
-        // A matrix of another type takes the row through PETSc, with the
-        // global columns of its stencil
-        assert(std::ssize(values) == places_begin_[r + 1] - first_place);
-
-        PetscInt first_row = 0;
-        PetscCallAbort(comm_, MatGetOwnershipRange(mat_, &first_row, nullptr));
-
-        const PetscInt global_row = first_row + row;
-        const PetscInt num_columns = static_cast<PetscInt>(values.size());
-
-        PetscCallAbort(comm_, MatSetValues(mat_, 1, &global_row, num_columns,
-                                           columns_.data() + first_place,
-                                           values.data(), ADD_VALUES));
-
-        return;
-    }
-
-    // The values of the two blocks are taken from PETSc at the first row
-    // added, and go back to it in finalize()
-    if (diagonal_values_ == nullptr) {
-        PetscCallAbort(comm_, MatSeqAIJGetArray(diagonal_, &diagonal_values_));
-
-        if (off_diagonal_ != nullptr) {
-            PetscCallAbort(
-                comm_, MatSeqAIJGetArray(off_diagonal_, &off_diagonal_values_));
-        }
-    }
-
-    if (first_place == places_begin_[r + 1]) {
-        // The nonzeros of the row follow one another in the diagonal block,
-        // in the order of its stencil
-        assert(std::ssize(values)
-               == diagonal_begin_[r + 1] - diagonal_begin_[r]);
-
-        PetscScalar* const nonzeros = diagonal_values_ + diagonal_begin_[r];
-
-        for (std::size_t c = 0; c < values.size(); ++c) {
-            nonzeros[c] += values[c];
-        }
-    }
-    else {
-        assert(std::ssize(values) == places_begin_[r + 1] - first_place);
-
-        const PetscInt* const places = places_.data() + first_place;
-
-        // Loop over the columns c of the stencil, each with the place of
-        // its nonzero in one of the two blocks
-        for (std::size_t c = 0; c < values.size(); ++c) {
-            if (places[c] >= 0) {
-                diagonal_values_[places[c]] += values[c];
-            }
-            else {
-                off_diagonal_values_[-(places[c] + 1)] += values[c];
-            }
-        }
-    }
-}
-
 void Matrix::finalize()
 {
-    // The values that add_row() holds go back to PETSc
+    // The values that MatrixBlock::add_row() holds go back to PETSc
     if (diagonal_values_ != nullptr) {
         PetscCallAbort(comm_,
                        MatSeqAIJRestoreArray(diagonal_, &diagonal_values_));
@@ -447,6 +361,117 @@ void Matrix::finalize()
 
     PetscCallAbort(comm_, MatAssemblyBegin(mat_, MAT_FINAL_ASSEMBLY));
     PetscCallAbort(comm_, MatAssemblyEnd(mat_, MAT_FINAL_ASSEMBLY));
+}
+
+MatrixBlock::MatrixBlock(Matrix& matrix)
+    : matrix_(&matrix), num_rows_(0), num_columns_(0)
+{
+    PetscInt num_rows = 0;
+    PetscInt num_columns = 0;
+    PetscCallAbort(matrix.comm_,
+                   MatGetSize(matrix.mat_, &num_rows, &num_columns));
+
+    num_rows_ = num_rows;
+    num_columns_ = num_columns;
+}
+
+void MatrixBlock::add(std::span<const std::int32_t> rows,
+                      std::span<const std::int32_t> columns,
+                      const Eigen::MatrixXd& values)
+{
+    assert(values.rows() == std::ssize(rows));
+    assert(values.cols() == std::ssize(columns));
+
+    Matrix& matrix = *matrix_;
+
+    // Local indices as PETSc takes them, the rows and then the columns
+    std::vector<PetscInt>& indices = matrix.indices_;
+    indices.resize(rows.size() + columns.size());
+    std::ranges::copy(rows, indices.begin());
+    std::ranges::copy(columns, indices.begin() + std::ssize(rows));
+
+    const PetscInt num_rows = static_cast<PetscInt>(rows.size());
+    const PetscInt num_columns = static_cast<PetscInt>(columns.size());
+
+    // PETSc adds to the rows that the rank owns and keeps the others
+    PetscCallAbort(matrix.comm_,
+                   MatSetValuesLocal(matrix.mat_, num_rows, indices.data(),
+                                     num_columns, indices.data() + num_rows,
+                                     values.data(), ADD_VALUES));
+}
+
+void MatrixBlock::add_row(std::int32_t row, std::span<const double> values)
+{
+    Matrix& matrix = *matrix_;
+
+    const std::size_t r = static_cast<std::size_t>(row);
+    const std::int64_t first_place = matrix.places_begin_[r];
+
+    if (matrix.diagonal_ == nullptr) {
+        // A matrix of another type takes the row through PETSc, with the
+        // global columns of its stencil
+        assert(std::ssize(values) == matrix.places_begin_[r + 1] - first_place);
+
+        PetscInt first_row = 0;
+        PetscCallAbort(matrix.comm_,
+                       MatGetOwnershipRange(matrix.mat_, &first_row, nullptr));
+
+        const PetscInt global_row = first_row + row;
+        const PetscInt num_columns = static_cast<PetscInt>(values.size());
+
+        PetscCallAbort(matrix.comm_,
+                       MatSetValues(matrix.mat_, 1, &global_row, num_columns,
+                                    matrix.columns_.data() + first_place,
+                                    values.data(), ADD_VALUES));
+
+        return;
+    }
+
+    // The values of the two blocks are taken from PETSc at the first row
+    // added, and go back to it in Matrix::finalize()
+    if (matrix.diagonal_values_ == nullptr) {
+        PetscCallAbort(
+            matrix.comm_,
+            MatSeqAIJGetArray(matrix.diagonal_, &matrix.diagonal_values_));
+
+        if (matrix.off_diagonal_ != nullptr) {
+            PetscCallAbort(matrix.comm_,
+                           MatSeqAIJGetArray(matrix.off_diagonal_,
+                                             &matrix.off_diagonal_values_));
+        }
+    }
+
+    if (first_place == matrix.places_begin_[r + 1]) {
+        // The nonzeros of the row follow one another in the diagonal block,
+        // in the order of its stencil
+        assert(std::ssize(values)
+               == matrix.diagonal_begin_[r + 1] - matrix.diagonal_begin_[r]);
+
+        PetscScalar* const nonzeros =
+            matrix.diagonal_values_ + matrix.diagonal_begin_[r];
+
+        for (std::size_t c = 0; c < values.size(); ++c) {
+            nonzeros[c] += values[c];
+        }
+    }
+    else {
+        assert(std::ssize(values) == matrix.places_begin_[r + 1] - first_place);
+
+        const PetscInt* const places = matrix.places_.data() + first_place;
+        PetscScalar* const diagonal_values = matrix.diagonal_values_;
+        PetscScalar* const off_diagonal_values = matrix.off_diagonal_values_;
+
+        // Loop over the columns c of the stencil, each with the place of
+        // its nonzero in one of the two blocks
+        for (std::size_t c = 0; c < values.size(); ++c) {
+            if (places[c] >= 0) {
+                diagonal_values[places[c]] += values[c];
+            }
+            else {
+                off_diagonal_values[-(places[c] + 1)] += values[c];
+            }
+        }
+    }
 }
 
 template Matrix::Matrix(const FunctionSpace<1>&, const FunctionSpace<1>&);
