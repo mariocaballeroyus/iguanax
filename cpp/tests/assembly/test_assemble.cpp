@@ -7,6 +7,7 @@
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/conditions/nitsche_condition.hpp>
+#include <iguanax/dofs/index_map.hpp>
 #include <iguanax/forms/bilinear_form.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
@@ -18,13 +19,16 @@
 #include <iguanax/linalg/vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/divergence_conforming.hpp>
 #include <iguanax/spaces/function_space.hpp>
+#include <iguanax/spaces/mixed_function_space.hpp>
 #include <iguanax/tensor/global_index.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <span>
@@ -46,16 +50,19 @@ using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
+using iguanax::divergence_conforming;
 using iguanax::Face;
 using iguanax::Flux;
 using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
+using iguanax::IndexMap;
 using iguanax::KnotVector;
 using iguanax::LinearForm;
 using iguanax::LinearTerm;
 using iguanax::Matrix;
+using iguanax::MixedFunctionSpace;
 using iguanax::NitscheCondition;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
@@ -1038,6 +1045,351 @@ std::array<double, 2> largest_condition_errors(
     }
 
     return largest;
+}
+
+/// @brief Knot vectors of the fields of a velocity and a pressure on the
+///        shortened elements: the pressure has the degrees 2, 1 and 1 of the
+///        test bases, with double knots in direction 0
+template<int d> std::vector<std::array<KnotVector, d>> velocity_and_pressure()
+{
+    const std::array<BSpline, 3> bases = test_bases(true);
+
+    if constexpr (d == 1) {
+        return divergence_conforming<1>({bases[0].knot_vector()});
+    }
+    else if constexpr (d == 2) {
+        return divergence_conforming<2>(
+            {bases[0].knot_vector(), bases[1].knot_vector()});
+    }
+    else {
+        return divergence_conforming<3>({bases[0].knot_vector(),
+                                         bases[1].knot_vector(),
+                                         bases[2].knot_vector()});
+    }
+}
+
+/// @brief Value that the tests give to a function of a field, by its global
+///        index in the space of the field: no two alike
+double coefficient_of(int field, std::int64_t function)
+{
+    return std::sin(1.0 + 0.7 * static_cast<double>(function) + field);
+}
+
+/// @brief A function of the coordinates of a point that is no product of
+///        functions of one coordinate
+double value_at(const Eigen::MatrixXd& points, Eigen::Index q)
+{
+    double phase = 0.3;
+
+    // Loop over the coordinates k of the point
+    for (Eigen::Index k = 0; k < points.rows(); ++k) {
+        phase += static_cast<double>(k + 1) * points(k, q);
+    }
+
+    return 1.5 + std::cos(phase);
+}
+
+/// @brief Difference between a matrix of several fields in which the block
+///        of two fields alone took values, and the matrix of those two
+///        fields with the same values, relative to the largest entry of
+///        their products by a vector. The matrix of all the fields
+///        multiplies a vector with a value at every function of every
+///        field: the result must be, at the functions of the field of the
+///        rows, that of the matrix of the two fields by the values of the
+///        field of the columns, and zero at the functions of the other
+///        fields. A rank finds the values of a field after those that it
+///        owns of the fields before, as the space lays them out
+template<int d>
+double block_error(const MixedFunctionSpace<d>& mixed,
+                   int f,
+                   int g,
+                   const Matrix& of_all,
+                   const Matrix& of_two)
+{
+    Vector values_of_all(mixed);
+    Vector product_of_all = values_of_all.duplicate();
+    Vector values_of_two(mixed.field(g).index_map());
+    Vector product_of_two(mixed.field(f).index_map());
+
+    PetscScalar* owned = nullptr;
+    check(VecGetArray(values_of_all.vec(), &owned));
+
+    std::int32_t first_owned = 0;
+
+    // Loop over the fields h
+    for (int h = 0; h < mixed.num_fields(); ++h) {
+        const IndexMap& map = mixed.field(h).index_map();
+
+        // Loop over the functions r of field h that the rank owns
+        for (std::int32_t r = 0; r < map.num_owned(); ++r) {
+            owned[first_owned + r] =
+                coefficient_of(h, map.owned_range()[0] + r);
+        }
+
+        first_owned += map.num_owned();
+    }
+
+    check(VecRestoreArray(values_of_all.vec(), &owned));
+    check(VecGetArray(values_of_two.vec(), &owned));
+
+    const IndexMap& column_map = mixed.field(g).index_map();
+
+    // Loop over the functions r of field g that the rank owns
+    for (std::int32_t r = 0; r < column_map.num_owned(); ++r) {
+        owned[r] = coefficient_of(g, column_map.owned_range()[0] + r);
+    }
+
+    check(VecRestoreArray(values_of_two.vec(), &owned));
+
+    check(MatMult(of_all.mat(), values_of_all.vec(), product_of_all.vec()));
+    check(MatMult(of_two.mat(), values_of_two.vec(), product_of_two.vec()));
+
+    const PetscScalar* held = nullptr;
+    const PetscScalar* expected = nullptr;
+    check(VecGetArrayRead(product_of_all.vec(), &held));
+    check(VecGetArrayRead(product_of_two.vec(), &expected));
+
+    double error = 0.0;
+    double largest = 0.0;
+
+    first_owned = 0;
+
+    // Loop over the fields h
+    for (int h = 0; h < mixed.num_fields(); ++h) {
+        const std::int32_t num_owned = mixed.field(h).index_map().num_owned();
+
+        // Loop over the functions r of field h that the rank owns
+        for (std::int32_t r = 0; r < num_owned; ++r) {
+            const double value = (h == f) ? expected[r] : 0.0;
+
+            error = std::max(error, std::abs(held[first_owned + r] - value));
+            largest = std::max(largest, std::abs(value));
+        }
+
+        first_owned += num_owned;
+    }
+
+    check(VecRestoreArrayRead(product_of_two.vec(), &expected));
+    check(VecRestoreArrayRead(product_of_all.vec(), &held));
+
+    error = largest_on_any_rank(error);
+    largest = largest_on_any_rank(largest);
+
+    // A product too small to compare against would hide a difference, and
+    // so would a difference that is not a number: a failing value for both
+    if (largest < 1e-2 || !std::isfinite(error)) {
+        return 1.0;
+    }
+
+    return error / largest;
+}
+
+/// @brief Largest of those differences over some pairs of fields of a
+///        space of several and over the ways of assembling into a block: a
+///        form by rows, the same form by elements, a form on a face of the
+///        grid and, for a field with itself, a condition on that face. Each
+///        is assembled alike into the block of the pair, in a matrix with a
+///        block for every pair given, and into the matrix of the two fields
+template<int d>
+double largest_block_error(const std::vector<std::array<KnotVector, d>>& fields,
+                           const std::array<GaussLegendre, d>& rules,
+                           const CartesianPartition<d>& elements,
+                           const std::vector<std::array<int, 2>>& pairs)
+{
+    const MixedFunctionSpace<d> mixed(fields, elements);
+    const Quadrature<d> quadrature(rules);
+
+    // A coefficient that changes along the face, for each term
+    const auto coefficient = [](const Eigen::MatrixXd& points,
+                                Eigen::MatrixXd& values) {
+        // Loop over the terms t, and over the points q of the face
+        for (Eigen::Index t = 0; t < values.cols(); ++t) {
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                values(q, t) =
+                    (1.0 + static_cast<double>(t)) * value_at(points, q);
+            }
+        }
+    };
+
+    double error = 0.0;
+
+    // Loop over the pairs of fields f and g
+    for (const auto [f, g] : pairs) {
+        const FunctionSpace<d>& test = mixed.field(f);
+        const FunctionSpace<d>& trial = mixed.field(g);
+
+        // A face of the grid that changes with the pair
+        const Face face{(f + g) % d, f % 2 == 0 ? Side::lower : Side::upper};
+
+        const SeparableBilinearForm<d> form(test, trial, quadrature,
+                                            general_terms<d>());
+        const BilinearForm<d> face_form(test, trial, quadrature, face,
+                                        face_terms<d>(face.direction));
+
+        // Loop over the ways of assembling
+        for (int way = 0; way < 4; ++way) {
+            if (way == 3 && f != g) {
+                continue;
+            }
+
+            Matrix of_all(mixed, pairs);
+            Matrix of_two(test, trial);
+
+            if (way == 0) {
+                assemble(form, test, of_all.block(f, g));
+                assemble(form, test, of_two);
+            }
+            else if (way == 1) {
+                assemble(form, test, trial, of_all.block(f, g));
+                assemble(form, test, trial, of_two);
+            }
+            else if (way == 2) {
+                assemble(face_form, test, trial, coefficient,
+                         of_all.block(f, g));
+                assemble(face_form, test, trial, coefficient, of_two);
+            }
+            else {
+                const NitscheCondition<d> condition(test, quadrature, face,
+                                                    tensor_flux<d>(), 1.0, 2.0);
+
+                assemble(condition, test, of_all.block(f, f));
+                assemble(condition, test, of_two);
+            }
+
+            of_all.finalize();
+            of_two.finalize();
+
+            error =
+                std::max(error, block_error<d>(mixed, f, g, of_all, of_two));
+        }
+    }
+
+    return error;
+}
+
+/// @brief Largest difference, over the fields of a space of several, between
+///        the loads assembled into the block of a field of a vector of the
+///        space and into the vector of that field alone, relative to the
+///        largest of them: a source on the elements, one on a face of the
+///        grid and the data of a condition on that face. The values of the
+///        other fields must stay zero
+template<int d>
+double largest_load_block_error(
+    const std::vector<std::array<KnotVector, d>>& fields,
+    const std::array<GaussLegendre, d>& rules,
+    const CartesianPartition<d>& elements)
+{
+    const MixedFunctionSpace<d> mixed(fields, elements);
+    const Quadrature<d> quadrature(rules);
+
+    const auto source = [](const Eigen::MatrixXd& points,
+                           Eigen::MatrixXd& values) {
+        // Loop over the points q
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) = value_at(points, q);
+        }
+    };
+
+    double error = 0.0;
+    double smallest_load = 1.0;
+
+    // Loop over the fields f
+    for (int f = 0; f < mixed.num_fields(); ++f) {
+        const FunctionSpace<d>& test = mixed.field(f);
+        const Face face{f % d, f % 2 == 0 ? Side::upper : Side::lower};
+
+        const LinearForm<d> load_form(test, quadrature, {LinearTerm<d>{{}}});
+        const LinearForm<d> face_load_form(test, quadrature, face,
+                                           {LinearTerm<d>{{}}});
+        const NitscheCondition<d> condition(test, quadrature, face,
+                                            tensor_flux<d>(), 1.0, 2.0);
+
+        Vector of_all(mixed);
+        Vector alone(test.index_map());
+
+        assemble(load_form, test, source, of_all.block(f));
+        assemble(load_form, test, source, alone);
+        assemble(face_load_form, test, source, of_all.block(f));
+        assemble(face_load_form, test, source, alone);
+        assemble(condition, test, source, of_all.block(f));
+        assemble(condition, test, source, alone);
+
+        of_all.finalize();
+        alone.finalize();
+
+        const PetscScalar* held = nullptr;
+        const PetscScalar* expected = nullptr;
+        check(VecGetArrayRead(of_all.vec(), &held));
+        check(VecGetArrayRead(alone.vec(), &expected));
+
+        double largest = 0.0;
+        double difference = 0.0;
+        std::int32_t first_owned = 0;
+
+        // Loop over the fields h
+        for (int h = 0; h < mixed.num_fields(); ++h) {
+            const std::int32_t num_owned =
+                mixed.field(h).index_map().num_owned();
+
+            // Loop over the functions r of field h that the rank owns
+            for (std::int32_t r = 0; r < num_owned; ++r) {
+                const double value = (h == f) ? expected[r] : 0.0;
+
+                difference = std::max(difference,
+                                      std::abs(held[first_owned + r] - value));
+                largest = std::max(largest, std::abs(value));
+            }
+
+            first_owned += num_owned;
+        }
+
+        check(VecRestoreArrayRead(alone.vec(), &expected));
+        check(VecRestoreArrayRead(of_all.vec(), &held));
+
+        difference = largest_on_any_rank(difference);
+        largest = largest_on_any_rank(largest);
+
+        smallest_load = std::min(smallest_load, largest);
+        error = std::max(error, difference / std::max(largest, 1e-300));
+    }
+
+    // Loads too small to compare against would hide a difference, and so
+    // would one that is not a number: a failing value for both
+    if (smallest_load < 1e-2 || !std::isfinite(error)) {
+        return 1.0;
+    }
+
+    return error;
+}
+
+/// @brief Every pair of the fields of a space
+std::vector<std::array<int, 2>> every_pair(int num_fields)
+{
+    std::vector<std::array<int, 2>> pairs;
+
+    for (int f = 0; f < num_fields; ++f) {
+        for (int g = 0; g < num_fields; ++g) {
+            pairs.push_back({f, g});
+        }
+    }
+
+    return pairs;
+}
+
+/// @brief The pairs of each field but the last with itself and with the
+///        last one, both ways: those of a velocity and a pressure when the
+///        components of the velocity are not coupled
+std::vector<std::array<int, 2>> each_with_itself_and_last(int num_fields)
+{
+    std::vector<std::array<int, 2>> pairs;
+
+    for (int f = 0; f + 1 < num_fields; ++f) {
+        pairs.push_back({f, f});
+        pairs.push_back({f, num_fields - 1});
+        pairs.push_back({num_fields - 1, f});
+    }
+
+    return pairs;
 }
 
 } // namespace
@@ -2389,4 +2741,318 @@ TEST_CASE("A condition assembled on the faces of the grid gives the terms of "
         REQUIRE(errors[0] <= tolerance);
         REQUIRE(errors[1] <= tolerance);
     }
+}
+
+TEST_CASE("A form assembled into a block of a matrix of several fields is "
+          "the form in the matrix of its two fields",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        // The 5 elements of the shortened direction, cut as evenly as the
+        // ranks allow, with more ranks than elements left out
+        if (size > 5) {
+            SKIP("Written for at most 5 ranks");
+        }
+
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+
+        REQUIRE(largest_block_error<1>(velocity_and_pressure<1>(), {rule},
+                                       elements, every_pair(2))
+                <= tolerance);
+    }
+
+    SECTION("In two directions, with every pair of fields")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(largest_block_error<2>(velocity_and_pressure<2>(), {rule, rule},
+                                       elements, every_pair(3))
+                <= tolerance);
+    }
+
+    SECTION("In three directions, without the pairs of different components")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(largest_block_error<3>(velocity_and_pressure<3>(),
+                                       {rule, rule, rule}, elements,
+                                       each_with_itself_and_last(4))
+                <= tolerance);
+    }
+}
+
+TEST_CASE("A load assembled into a block of a vector of several fields is "
+          "the load in the vector of its field",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        REQUIRE(largest_load_block_error<2>(velocity_and_pressure<2>(),
+                                            {rule, rule}, elements)
+                <= tolerance);
+    }
+
+    SECTION("In three directions")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(largest_load_block_error<3>(velocity_and_pressure<3>(),
+                                            {rule, rule, rule}, elements)
+                <= tolerance);
+    }
+}
+
+TEST_CASE("The blocks of a matrix of several fields take rows, elements and "
+          "faces in any order, and rows keep no values for other ranks",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // A velocity and a pressure on 5 x 3 x 2 elements
+    const GaussLegendre rule(num_points);
+    const Quadrature<3> quadrature({rule, rule, rule});
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const MixedFunctionSpace<3> mixed(velocity_and_pressure<3>(), elements);
+    const std::vector<std::array<int, 2>> pairs = each_with_itself_and_last(4);
+
+    Matrix by_rows(mixed, pairs);
+    Matrix by_elements(mixed, pairs);
+    Matrix forwards(mixed, pairs);
+    Matrix backwards(mixed, pairs);
+
+    // A form on a face of the grid between the first component of the
+    // velocity and the pressure, with a coefficient that changes along it
+    const FunctionSpace<3>& component = mixed.field(0);
+    const FunctionSpace<3>& pressure = mixed.field(3);
+    const BilinearForm<3> face_form(component, pressure, quadrature,
+                                    {0, Side::lower}, face_terms<3>(0));
+    const auto coefficient = [](const Eigen::MatrixXd& points,
+                                Eigen::MatrixXd& values) {
+        // Loop over the terms t, and over the points q of the face
+        for (Eigen::Index t = 0; t < values.cols(); ++t) {
+            for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                values(q, t) =
+                    (1.0 + static_cast<double>(t)) * value_at(points, q);
+            }
+        }
+    };
+
+    // Loop over the pairs, by their place in the list
+    for (std::size_t pair = 0; pair < pairs.size(); ++pair) {
+        const auto [f, g] = pairs[pair];
+        const FunctionSpace<3>& test = mixed.field(f);
+        const FunctionSpace<3>& trial = mixed.field(g);
+        const SeparableBilinearForm<3> form(test, trial, quadrature,
+                                            general_terms<3>());
+
+        assemble(form, test, by_rows.block(f, g));
+        assemble(form, test, trial, by_elements.block(f, g));
+
+        // Rows and elements in turn
+        if (pair % 2 == 0) {
+            assemble(form, test, forwards.block(f, g));
+        }
+        else {
+            assemble(form, test, trial, forwards.block(f, g));
+        }
+    }
+
+    // The faces first, and then the same blocks from the last to the
+    // first, with rows where the elements were
+    assemble(face_form, component, pressure, coefficient,
+             backwards.block(0, 3));
+
+    for (std::size_t pair = pairs.size(); pair-- > 0;) {
+        const auto [f, g] = pairs[pair];
+        const FunctionSpace<3>& test = mixed.field(f);
+        const FunctionSpace<3>& trial = mixed.field(g);
+        const SeparableBilinearForm<3> form(test, trial, quadrature,
+                                            general_terms<3>());
+
+        if (pair % 2 == 0) {
+            assemble(form, test, trial, backwards.block(f, g));
+        }
+        else {
+            assemble(form, test, backwards.block(f, g));
+        }
+    }
+
+    // Values that each rank keeps for the rows of other ranks, before they
+    // are sent
+    PetscInt kept_by_elements = 0;
+    PetscInt kept_by_rows = 0;
+    check(MatStashGetInfo(by_elements.mat(), &kept_by_elements, nullptr,
+                          nullptr, nullptr));
+    check(MatStashGetInfo(by_rows.mat(), &kept_by_rows, nullptr, nullptr,
+                          nullptr));
+
+    // A matrix stays assembled until PETSc inserts a value into it, which
+    // the rows written to its storage do not need
+    PetscBool rows_bypass_petsc = PETSC_FALSE;
+    check(MatAssembled(by_rows.mat(), &rows_bypass_petsc));
+
+    // The faces after the rows and the elements
+    assemble(face_form, component, pressure, coefficient, by_rows.block(0, 3));
+    assemble(face_form, component, pressure, coefficient,
+             by_elements.block(0, 3));
+    assemble(face_form, component, pressure, coefficient, forwards.block(0, 3));
+
+    by_rows.finalize();
+    by_elements.finalize();
+    forwards.finalize();
+    backwards.finalize();
+
+    // All four give the same matrix. The matrices share their pattern,
+    // built alike, so their values are compared in place
+    PetscReal norm = 0.0;
+    PetscReal error_of_rows = 0.0;
+    PetscReal error_forwards = 0.0;
+    PetscReal error_backwards = 0.0;
+    check(MatNorm(by_elements.mat(), NORM_FROBENIUS, &norm));
+    check(
+        MatAXPY(by_rows.mat(), -1.0, by_elements.mat(), SAME_NONZERO_PATTERN));
+    check(
+        MatAXPY(forwards.mat(), -1.0, by_elements.mat(), SAME_NONZERO_PATTERN));
+    check(MatAXPY(backwards.mat(), -1.0, by_elements.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(by_rows.mat(), NORM_FROBENIUS, &error_of_rows));
+    check(MatNorm(forwards.mat(), NORM_FROBENIUS, &error_forwards));
+    check(MatNorm(backwards.mat(), NORM_FROBENIUS, &error_backwards));
+
+    // Reduced across the ranks before asserting, so that all agree
+    double most_kept_by_elements = static_cast<double>(kept_by_elements);
+    double most_kept_by_rows = static_cast<double>(kept_by_rows);
+    double inserted_by_petsc = rows_bypass_petsc == PETSC_TRUE ? 0.0 : 1.0;
+
+    most_kept_by_elements = largest_on_any_rank(most_kept_by_elements);
+    most_kept_by_rows = largest_on_any_rank(most_kept_by_rows);
+    inserted_by_petsc = largest_on_any_rank(inserted_by_petsc);
+
+    REQUIRE(norm > 0.0);
+    REQUIRE(error_of_rows <= tolerance * norm);
+    REQUIRE(error_forwards <= tolerance * norm);
+    REQUIRE(error_backwards <= tolerance * norm);
+    REQUIRE(most_kept_by_rows == 0.0);
+    REQUIRE((most_kept_by_elements > 0.0) == (size > 1));
+    REQUIRE(inserted_by_petsc == 0.0);
+}
+
+TEST_CASE("A block of other fields, or a matrix or a vector of several "
+          "fields taken whole, is refused",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // A velocity and a pressure on 5 x 3 elements, whose three fields have
+    // different numbers of functions
+    const GaussLegendre rule(num_points);
+    const Quadrature<2> quadrature({rule, rule});
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const MixedFunctionSpace<2> mixed(velocity_and_pressure<2>(), elements);
+    const FunctionSpace<2>& velocity = mixed.field(0);
+    const FunctionSpace<2>& pressure = mixed.field(2);
+
+    REQUIRE(velocity.index_map().num_global()
+            != pressure.index_map().num_global());
+    REQUIRE(mixed.field(1).index_map().num_global()
+            != pressure.index_map().num_global());
+
+    const SeparableBilinearForm<2> form(velocity, pressure, quadrature,
+                                        mass_terms<2>());
+    const BilinearForm<2> face_form(velocity, pressure, quadrature,
+                                    {0, Side::upper}, mass_terms<2>());
+    const LinearForm<2> load_form(velocity, quadrature, {{{0, 0}}});
+
+    Flux<2> flux;
+    flux[0] = {FluxTerm<2>{{1, 0}, 1.0}};
+    flux[1] = {FluxTerm<2>{{0, 1}, 1.0}};
+
+    const NitscheCondition<2> condition(velocity, quadrature, {0, Side::upper},
+                                        flux, 1.0, 2.0);
+
+    // A source, or a coefficient, of one
+    const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+        values.setOnes();
+    };
+
+    Matrix matrix(mixed, every_pair(3));
+    Vector vector(mixed);
+
+    // The sizes and the blocks are the same on every rank, so all the ranks
+    // throw alike, before anything is added
+
+    // The block of the two fields the other way, and blocks with one field
+    // that is not of the form
+    REQUIRE_THROWS_AS(assemble(form, velocity, pressure, matrix.block(2, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, velocity, pressure, matrix.block(0, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, velocity, pressure, matrix.block(2, 2)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, velocity, matrix.block(2, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        assemble(face_form, velocity, pressure, one, matrix.block(2, 0)),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, velocity, matrix.block(0, 2)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, velocity, matrix.block(2, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(load_form, velocity, one, vector.block(2)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, velocity, one, vector.block(2)),
+                      std::invalid_argument);
+
+    // A matrix or a vector of several blocks, given where one is expected
+    REQUIRE_THROWS_AS(assemble(form, velocity, pressure, matrix),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, velocity, matrix), std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(face_form, velocity, pressure, one, matrix),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, velocity, matrix),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(load_form, velocity, one, vector),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, velocity, one, vector),
+                      std::invalid_argument);
+
+    // The right blocks are taken
+    REQUIRE_NOTHROW(assemble(form, velocity, pressure, matrix.block(0, 2)));
+    REQUIRE_NOTHROW(assemble(load_form, velocity, one, vector.block(0)));
+
+    matrix.finalize();
+    vector.finalize();
 }
