@@ -43,6 +43,13 @@ public:
      * factorization, of MUMPS when PETSc has it. Otherwise the options and
      * the defaults of PETSc decide both
      *
+     * MUMPS, when the solver picks it, is left three times the workspace
+     * that it estimates, in place of its default. It delays the pivots that
+     * it finds too small, of which a matrix with zeros on its diagonal, such
+     * as that of a saddle point, has many, and its default leaves too little
+     * room for them on some partitions, where the factorization fails. The
+     * option -mat_mumps_icntl_14 replaces that value
+     *
      * The options of the method and of the preconditioner are read here.
      * Those of the solvers that PETSc creates inside them, such as the
      * blocks of a preconditioner or the package of a factorization, are
@@ -58,7 +65,8 @@ public:
      *      the solver
      * @pre Without such options, PETSc has a package that factorizes the
      *      matrix on its communicator, as MUMPS does on several ranks:
-     *      otherwise the first solve() aborts
+     *      otherwise the constructor aborts with MUMPS, which is given the
+     *      matrix here, and the first solve() without it
      *
      * @note Collective
      */

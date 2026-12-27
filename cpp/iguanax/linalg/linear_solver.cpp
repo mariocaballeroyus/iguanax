@@ -39,15 +39,16 @@ LinearSolver::LinearSolver(const Matrix& matrix)
     PetscCallAbort(comm_, PetscOptionsHasName(nullptr, nullptr, "-pc_type",
                                               &has_preconditioner));
 
+    PC pc = nullptr;
+    PetscBool has_mumps = PETSC_FALSE;
+    PetscCallAbort(comm_, KSPGetPC(ksp_, &pc));
+
     if (has_method == PETSC_FALSE && has_preconditioner == PETSC_FALSE) {
-        PC pc = nullptr;
         PetscCallAbort(comm_, KSPSetType(ksp_, KSPPREONLY));
-        PetscCallAbort(comm_, KSPGetPC(ksp_, &pc));
         PetscCallAbort(comm_, PCSetType(pc, PCLU));
 
         // Without MUMPS, PETSc picks a package that factorizes the matrix,
         // if it has one
-        PetscBool has_mumps = PETSC_FALSE;
         PetscCallAbort(comm_, PetscHasExternalPackage("mumps", &has_mumps));
 
         if (has_mumps == PETSC_TRUE) {
@@ -56,6 +57,28 @@ LinearSolver::LinearSolver(const Matrix& matrix)
     }
 
     PetscCallAbort(comm_, KSPSetFromOptions(ksp_));
+
+    // MUMPS delays the pivots that it finds too small, of which a matrix
+    // with zeros on its diagonal, such as that of a saddle point, has many.
+    // The room that it leaves for them by default, a fraction of the
+    // workspace that it estimates, is too little on some partitions, and
+    // the factorization then fails. ICNTL(14) is that room, in hundredths
+    // of the estimate. The options are read by MUMPS after this value, so
+    // -mat_mumps_icntl_14 replaces it
+    if (has_mumps == PETSC_TRUE) {
+        MatSolverType package = nullptr;
+        PetscBool is_mumps = PETSC_FALSE;
+        PetscCallAbort(comm_, PCFactorGetMatSolverType(pc, &package));
+        PetscCallAbort(comm_, PetscStrcmp(package, MATSOLVERMUMPS, &is_mumps));
+
+        // The options may have named another package
+        if (is_mumps == PETSC_TRUE) {
+            Mat factor = nullptr;
+            PetscCallAbort(comm_, PCFactorSetUpMatSolverType(pc));
+            PetscCallAbort(comm_, PCFactorGetMatrix(pc, &factor));
+            PetscCallAbort(comm_, MatMumpsSetIcntl(factor, 14, 200));
+        }
+    }
 }
 
 LinearSolver::~LinearSolver()

@@ -1062,6 +1062,77 @@ TEST_CASE("With no options, the systems are solved by a direct method",
     REQUIRE(residual_norm <= 1e-13 * load_norm);
 }
 
+TEST_CASE("MUMPS is left three times the workspace that it estimates, unless "
+          "its option says how much",
+          "[linear_solver]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    PetscBool has_mumps = PETSC_FALSE;
+    check(PetscHasExternalPackage("mumps", &has_mumps));
+
+    if (has_mumps == PETSC_FALSE) {
+        SKIP("PETSc has no MUMPS");
+    }
+
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const Product<2> function{{{1.0, 2.0}, {3.0, -1.0}}};
+
+    System<2> system(elements);
+
+    system.add_mass();
+    system.matrix.finalize();
+
+    Vector load(system.space.index_map());
+    Vector solution = load.duplicate();
+
+    system.load(function, load);
+
+    // ICNTL(14) of MUMPS: the room that it adds to the workspace that it
+    // estimates, in hundredths of it, read once the matrix is factorized
+    PC pc = nullptr;
+    Mat factor = nullptr;
+    PetscInt workspace = 0;
+
+    SECTION("Without options")
+    {
+        LinearSolver solver(system.matrix);
+        solver.solve(load, solution);
+
+        check(KSPGetPC(solver.ksp(), &pc));
+        check(PCFactorGetMatrix(pc, &factor));
+        check(MatMumpsGetIcntl(factor, 14, &workspace));
+
+        REQUIRE(on_every_rank(workspace == 200));
+        REQUIRE(system.error(solution, function, 1.0) <= tolerance);
+    }
+
+    SECTION("With the option of MUMPS")
+    {
+        // MUMPS reads its options when the matrix is factorized, in the
+        // first solve
+        const std::vector<std::array<std::string, 2>> options{
+            {"-mat_mumps_icntl_14", "50"}};
+
+        set_options(options);
+        LinearSolver solver(system.matrix);
+        solver.solve(load, solution);
+        clear_options(options);
+
+        check(KSPGetPC(solver.ksp(), &pc));
+        check(PCFactorGetMatrix(pc, &factor));
+        check(MatMumpsGetIcntl(factor, 14, &workspace));
+
+        REQUIRE(on_every_rank(workspace == 50));
+        REQUIRE(system.error(solution, function, 1.0) <= tolerance);
+    }
+}
+
 TEST_CASE("A solver serves every right-hand side, and the new values of a "
           "matrix assembled again",
           "[linear_solver]")
