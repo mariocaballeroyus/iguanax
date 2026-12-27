@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -206,6 +207,7 @@ int FunctionPartition<d>::owner_of(std::int64_t function) const noexcept
 template<int d> requires(d >= 1 && d <= 3)
 void FunctionPartition<d>::stencil_of(std::int32_t row,
                                       const FunctionPartition& columns,
+                                      std::span<const std::int64_t> shifts,
                                       std::vector<std::int64_t>& stencil) const
 {
     // Columns in each direction: from the first one active on the first
@@ -230,29 +232,103 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
 
     stencil.resize(size);
 
+    // The global index combines, in each direction, the start s_k and width
+    // w_k of the range of j_k and its place l_k in it. Only the range of
+    // the first column is searched: the others follow forward
+    const std::array<std::vector<int>, d>& cuts = columns.cuts_;
+    std::array<std::size_t, d> first_range;
+
+    for (int k = 0; k < d; ++k) {
+        const auto next = std::ranges::upper_bound(cuts[k], first[k]);
+
+        first_range[k] = (next - cuts[k].begin()) - 1;
+    }
+
+    // Along direction 0, the columns of one range follow one another in
+    // the block of one rank: their index is j_0 plus a base that the run
+    // shares, which takes the shift of that rank. The ranks are numbered
+    // with direction 0 fastest, so the ranges of a column are the digits
+    // of its owner
+    const bool shifted = !shifts.empty();
     std::size_t c = 0;
 
     if constexpr (d == 1) {
-        // In one direction, the global index is the function index
-        for (int j_0 = first[0]; j_0 < end[0]; ++j_0) {
-            stencil[c++] = j_0;
+        int j_0 = first[0];
+        std::size_t range_0 = first_range[0];
+
+        // Loop over the ranges of direction 0 that the columns cross
+        while (j_0 < end[0]) {
+            const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
+
+            // In one direction, the global index is the function index
+            const std::int64_t base = shifted ? shifts[range_0] : 0;
+
+            // Loop over the columns j_0 of the run
+            for (; j_0 < run_end; ++j_0) {
+                stencil[c++] = base + j_0;
+            }
+
+            ++range_0;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int64_t n_0 = cuts[0].back();
+        const std::size_t num_ranges_0 = cuts[0].size() - 1;
+        std::size_t range_1 = first_range[1];
+
+        // Loop over the columns j_1 in direction 1
+        for (int j_1 = first[1]; j_1 < end[1]; ++j_1) {
+            while (j_1 >= cuts[1][range_1 + 1]) {
+                ++range_1;
+            }
+
+            const std::int64_t s_1 = cuts[1][range_1];
+            const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
+            const std::int64_t l_1 = j_1 - s_1;
+
+            int j_0 = first[0];
+            std::size_t range_0 = first_range[0];
+
+            // Loop over the ranges of direction 0 that the columns cross
+            while (j_0 < end[0]) {
+                const std::int64_t s_0 = cuts[0][range_0];
+                const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
+                const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
+
+                // The index of column j_0 is base + j_0, since l_0 is
+                // j_0 - s_0
+                std::int64_t base = s_1 * n_0 + w_1 * s_0 - s_0 + w_0 * l_1;
+
+                if (shifted) {
+                    base += shifts[range_0 + num_ranges_0 * range_1];
+                }
+
+                // Loop over the columns j_0 of the run
+                for (; j_0 < run_end; ++j_0) {
+                    stencil[c++] = base + j_0;
+                }
+
+                ++range_0;
+            }
         }
     }
     else {
-        // The global index combines, in each direction, the start s_k and
-        // width w_k of the range of j_k and its place l_k in it. Only the
-        // range of the first column is searched: the others follow forward
-        const std::array<std::vector<int>, d>& cuts = columns.cuts_;
-        std::array<std::size_t, d> first_range;
+        const std::int64_t n_0 = cuts[0].back();
+        const std::int64_t n_1 = cuts[1].back();
+        const std::size_t num_ranges_0 = cuts[0].size() - 1;
+        const std::size_t num_ranges_1 = cuts[1].size() - 1;
+        std::size_t range_2 = first_range[2];
 
-        for (int k = 0; k < d; ++k) {
-            const auto next = std::ranges::upper_bound(cuts[k], first[k]);
+        // Loop over the columns j_2 in direction 2
+        for (int j_2 = first[2]; j_2 < end[2]; ++j_2) {
+            while (j_2 >= cuts[2][range_2 + 1]) {
+                ++range_2;
+            }
 
-            first_range[k] = (next - cuts[k].begin()) - 1;
-        }
+            const std::int64_t s_2 = cuts[2][range_2];
+            const std::int64_t w_2 = cuts[2][range_2 + 1] - s_2;
+            const std::int64_t l_2 = j_2 - s_2;
 
-        if constexpr (d == 2) {
-            const std::int64_t n_0 = cuts[0].back();
             std::size_t range_1 = first_range[1];
 
             // Loop over the columns j_1 in direction 1
@@ -265,68 +341,36 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
                 const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
                 const std::int64_t l_1 = j_1 - s_1;
 
+                // The terms that do not depend on the range of j_0
+                const std::int64_t before = s_2 * n_0 * n_1 + w_2 * s_1 * n_0;
+                const std::size_t ranges_before =
+                    num_ranges_0 * (range_1 + num_ranges_1 * range_2);
+
+                int j_0 = first[0];
                 std::size_t range_0 = first_range[0];
 
-                // Loop over the columns j_0 in direction 0
-                for (int j_0 = first[0]; j_0 < end[0]; ++j_0) {
-                    while (j_0 >= cuts[0][range_0 + 1]) {
-                        ++range_0;
-                    }
-
+                // Loop over the ranges of direction 0 that the columns
+                // cross
+                while (j_0 < end[0]) {
                     const std::int64_t s_0 = cuts[0][range_0];
                     const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
-                    const std::int64_t l_0 = j_0 - s_0;
+                    const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
 
-                    stencil[c++] = s_1 * n_0 + w_1 * s_0 + l_0 + w_0 * l_1;
-                }
-            }
-        }
-        else {
-            const std::int64_t n_0 = cuts[0].back();
-            const std::int64_t n_1 = cuts[1].back();
-            std::size_t range_2 = first_range[2];
+                    // The index of column j_0 is base + j_0, since l_0 is
+                    // j_0 - s_0
+                    std::int64_t base = before + w_2 * w_1 * s_0 - s_0
+                                        + w_0 * (l_1 + w_1 * l_2);
 
-            // Loop over the columns j_2 in direction 2
-            for (int j_2 = first[2]; j_2 < end[2]; ++j_2) {
-                while (j_2 >= cuts[2][range_2 + 1]) {
-                    ++range_2;
-                }
-
-                const std::int64_t s_2 = cuts[2][range_2];
-                const std::int64_t w_2 = cuts[2][range_2 + 1] - s_2;
-                const std::int64_t l_2 = j_2 - s_2;
-
-                std::size_t range_1 = first_range[1];
-
-                // Loop over the columns j_1 in direction 1
-                for (int j_1 = first[1]; j_1 < end[1]; ++j_1) {
-                    while (j_1 >= cuts[1][range_1 + 1]) {
-                        ++range_1;
+                    if (shifted) {
+                        base += shifts[range_0 + ranges_before];
                     }
 
-                    const std::int64_t s_1 = cuts[1][range_1];
-                    const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
-                    const std::int64_t l_1 = j_1 - s_1;
-
-                    // The terms that do not depend on j_0
-                    const std::int64_t before =
-                        s_2 * n_0 * n_1 + w_2 * s_1 * n_0;
-
-                    std::size_t range_0 = first_range[0];
-
-                    // Loop over the columns j_0 in direction 0
-                    for (int j_0 = first[0]; j_0 < end[0]; ++j_0) {
-                        while (j_0 >= cuts[0][range_0 + 1]) {
-                            ++range_0;
-                        }
-
-                        const std::int64_t s_0 = cuts[0][range_0];
-                        const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
-                        const std::int64_t l_0 = j_0 - s_0;
-
-                        stencil[c++] = before + w_2 * w_1 * s_0 + l_0
-                                       + w_0 * (l_1 + w_1 * l_2);
+                    // Loop over the columns j_0 of the run
+                    for (; j_0 < run_end; ++j_0) {
+                        stencil[c++] = base + j_0;
                     }
+
+                    ++range_0;
                 }
             }
         }

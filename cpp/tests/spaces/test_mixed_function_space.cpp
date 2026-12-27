@@ -41,6 +41,7 @@ using iguanax::KnotVector;
 using iguanax::MixedFunctionSpace;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
+using iguanax::VectorBlock;
 
 namespace
 {
@@ -297,6 +298,34 @@ bool numbering_matches(const IndexMap& map,
                                                  num_before + num_owned};
 }
 
+/// @brief Whether the shifts of a mixed space take every function of every
+///        field, also those that the calling rank does not hold, from its
+///        index in its field to its index among all the fields, as they are
+///        numbered one by one
+template<int d>
+bool shifts_match(const MixedFunctionSpace<d>& space,
+                  const std::vector<std::vector<Function<d>>>& functions)
+{
+    bool match = true;
+
+    // Loop over the fields f
+    for (std::size_t f = 0; f < functions.size(); ++f) {
+        const std::span<const std::int64_t> shifts =
+            space.shifts_of(static_cast<int>(f));
+
+        match = match && std::ssize(shifts) == num_ranks();
+
+        // Loop over the functions of the field
+        for (const Function<d>& function : functions[f]) {
+            match = match
+                    && function.of_field + shifts[function.owner]
+                           == function.of_all;
+        }
+    }
+
+    return match;
+}
+
 /// @brief Writes a value for each function that the calling rank owns, at
 ///        its place in the block of the rank, and brings those of the ghosts
 template<int d>
@@ -493,7 +522,8 @@ bool supports_match(const MixedFunctionSpace<d>& space,
                 indices.push_back(offset + dof);
             }
 
-            vector.add(indices, Eigen::VectorXd::Ones(std::ssize(indices)));
+            VectorBlock(vector).add(indices,
+                                    Eigen::VectorXd::Ones(std::ssize(indices)));
         }
 
         offset += space.field(f).index_map().num_local();
@@ -545,6 +575,7 @@ void require_mixed_space(const Fields<d>& fields,
 
     REQUIRE(on_every_rank(fields_match<d>(space, fields, elements)));
     REQUIRE(on_every_rank(numbering_matches<d>(space.index_map(), functions)));
+    REQUIRE(on_every_rank(shifts_match<d>(space, functions)));
     REQUIRE(
         on_every_rank(ghosts_match_owners<d>(space.index_map(), functions)));
     REQUIRE(on_every_rank(value_error<d>(space, fields, elements, functions)
@@ -668,6 +699,9 @@ TEST_CASE("A mixed space of one field has the numbering of that field",
                           && map.owned_range() == expected.owned_range()
                           && std::ranges::equal(map.local_to_global(),
                                                 expected.local_to_global())));
+
+    // Nothing is added to the indices of the only field
+    REQUIRE(std::ranges::count(space.shifts_of(0), 0) == size);
 }
 
 TEST_CASE("Fields that make no mixed space are refused",

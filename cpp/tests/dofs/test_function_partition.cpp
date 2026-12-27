@@ -262,11 +262,79 @@ bool stencils_match(const std::array<KnotVector, d>& row_knots,
             }
         }
 
-        rows.stencil_of(owned_row, columns, stencil);
+        rows.stencil_of(owned_row, columns, {}, stencil);
         std::ranges::sort(stencil);
 
         match = std::ranges::equal(stencil, expected);
         ++owned_row;
+    }
+
+    return on_every_rank(match);
+}
+
+/// @brief Whether the stencil of every function that the calling rank owns,
+///        taken with a shift per rank, is its stencil without shifts plus,
+///        for each function, the shift of the rank that owns it. The owner
+///        of every global index is found by numbering the functions one by
+///        one, and the shifts are no linear function of the rank
+template<int d>
+bool shifted_stencils_match(const std::array<KnotVector, d>& row_knots,
+                            const std::array<KnotVector, d>& column_knots,
+                            const CartesianPartition<d>& elements)
+{
+    const int size = num_ranks();
+
+    std::array<int, d> columns_in;
+    int num_columns = 1;
+
+    for (int k = 0; k < d; ++k) {
+        columns_in[k] = column_knots[k].num_functions();
+        num_columns *= columns_in[k];
+    }
+
+    // Owner of every global index of a column: the ranks in order, each
+    // numbering the functions it owns with direction 0 fastest
+    std::vector<int> owner_of_index;
+    owner_of_index.reserve(num_columns);
+
+    // Loop over the ranks, and over the columns j
+    for (int owner = 0; owner < size; ++owner) {
+        for (int j = 0; j < num_columns; ++j) {
+            const std::array<int, d> column = multi_index<d>(j, columns_in);
+
+            if (owner_of<d>(column, column_knots, elements) == owner) {
+                owner_of_index.push_back(owner);
+            }
+        }
+    }
+
+    std::vector<std::int64_t> shifts(size);
+
+    for (int r = 0; r < size; ++r) {
+        shifts[r] = 1000 * (r + 1) * (r + 1) + 7 * r;
+    }
+
+    const FunctionPartition<d> rows(row_knots, elements);
+    const FunctionPartition<d> columns(column_knots, elements);
+    const std::int32_t num_owned = rows.index_map().num_owned();
+
+    std::vector<std::int64_t> stencil;
+    std::vector<std::int64_t> shifted;
+    bool match = true;
+
+    // Loop over the rows that the rank owns
+    for (std::int32_t row = 0; match && row < num_owned; ++row) {
+        rows.stencil_of(row, columns, {}, stencil);
+        rows.stencil_of(row, columns, shifts, shifted);
+
+        match = shifted.size() == stencil.size();
+
+        // Loop over the columns c of the stencil
+        for (std::size_t c = 0; match && c < stencil.size(); ++c) {
+            const int owner = owner_of_index[stencil[c]];
+
+            match = shifted[c] == stencil[c] + shifts[owner];
+        }
     }
 
     return on_every_rank(match);
@@ -678,6 +746,108 @@ TEST_CASE("The stencil of a function is the functions that share an element "
         REQUIRE(stencils_match<3>(mixed, mixed, elements));
         REQUIRE(stencils_match<3>(mixed, linear, elements));
         REQUIRE(stencils_match<3>(linear, mixed, elements));
+    }
+}
+
+TEST_CASE("The stencil of a function takes, for each of its functions, the "
+          "shift of the rank that owns it",
+          "[function_partition]")
+{
+    const int size = num_ranks();
+
+    SECTION("In one direction")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degrees 3 and 2 on the same 8 elements, the second with a double
+        // knot
+        const KnotVector cubic(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+                                   6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
+        const KnotVector quadratic(2, {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0,
+                                       5.0, 6.0, 7.0, 8.0, 8.0, 8.0});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(shifted_stencils_match<1>({cubic}, {cubic}, elements));
+        REQUIRE(shifted_stencils_match<1>({cubic}, {quadratic}, elements));
+        REQUIRE(shifted_stencils_match<1>({quadratic}, {cubic}, elements));
+    }
+
+    SECTION("On one element per rank, with functions that span four of them")
+    {
+        // From 3 ranks on, a stencil reaches functions of ranks after the
+        // next one
+        std::vector<double> knots(4, 0.0);
+
+        for (int e = 1; e < size; ++e) {
+            knots.push_back(static_cast<double>(e));
+        }
+
+        knots.insert(knots.end(), 4, static_cast<double>(size));
+
+        const KnotVector cubic(3, knots);
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(shifted_stencils_match<1>({cubic}, {cubic}, elements));
+    }
+
+    SECTION("In two directions")
+    {
+        // The space of the other tests, and one of degree 3 in direction 0
+        // with other repeated knots on the same 5 x 3 elements, so that the
+        // ranks cut its functions elsewhere
+        const std::array<KnotVector, 2> other{
+            KnotVector(3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.5, 3.0, 4.0, 4.0,
+                           5.0, 5.0, 5.0, 5.0}),
+            KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+        const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+            {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(shifted_stencils_match<2>(space(), space(), elements));
+        REQUIRE(shifted_stencils_match<2>(other, space(), elements));
+        REQUIRE(shifted_stencils_match<2>(space(), other, elements));
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot, and
+        // degree 1 in every direction on the same elements
+        const std::array<KnotVector, 3> mixed{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const std::array<KnotVector, 3> linear{
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 2.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        // With 4 ranks the directions have 1, 2 and 2 ranges, so that
+        // taking the ranges of one direction for those of another gives the
+        // shift of another rank
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {1, 2, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(shifted_stencils_match<3>(mixed, mixed, elements));
+        REQUIRE(shifted_stencils_match<3>(mixed, linear, elements));
+        REQUIRE(shifted_stencils_match<3>(linear, mixed, elements));
     }
 }
 

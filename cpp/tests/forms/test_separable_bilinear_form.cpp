@@ -18,6 +18,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <span>
@@ -872,6 +873,36 @@ TEST_CASE("The row of a function adds up its rows in the matrices of the "
                  {{0, 1, 1}, {1, 1, 0}, 0.75}});
 
     REQUIRE(row_error<3>(form_3d, test, trial) <= tolerance);
+}
+
+TEST_CASE("A form knows the number of its trial functions on the whole "
+          "grid",
+          "[separable_bilinear_form]")
+{
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+
+    const std::int64_t trial_0 = trial[0].knot_vector().num_functions();
+    const std::int64_t trial_1 = trial[1].knot_vector().num_functions();
+    const std::int64_t trial_2 = trial[2].knot_vector().num_functions();
+
+    // The test functions are fewer or more, so they are not taken for the
+    // trial ones
+    REQUIRE(test[0].knot_vector().num_functions() != trial_0);
+    REQUIRE(test[1].knot_vector().num_functions() != trial_1);
+
+    // On all the elements of the grid, and on a box of one element, which
+    // holds fewer functions
+    const SeparableBilinearForm<3> on_the_grid =
+        form_of(test, trial, {{{0, 0, 0}, {0, 0, 0}, 1.0}});
+    const SeparableBilinearForm<2> on_a_box(
+        TensorBSpline<2>({test[0], test[1]}),
+        TensorBSpline<2>({trial[0], trial[1]}), {1, 0}, {2, 1},
+        Quadrature<2>({GaussLegendre(4), GaussLegendre(3)}),
+        {{{0, 0}, {0, 0}, 1.0}});
+
+    REQUIRE(on_the_grid.num_trial_functions() == trial_0 * trial_1 * trial_2);
+    REQUIRE(on_a_box.num_trial_functions() == trial_0 * trial_1);
 }
 
 TEST_CASE("The form of a box of elements gives the rows of the whole",

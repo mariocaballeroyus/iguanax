@@ -11,8 +11,6 @@
 #include <vector>
 
 #include <Eigen/Core>
-#include <petscmat.h>
-#include <petscvec.h>
 
 namespace iguanax
 {
@@ -21,19 +19,14 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
               const FunctionSpace<d>& trial,
-              Matrix& matrix)
+              MatrixBlock matrix)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_rows = 0;
-    PetscInt num_columns = 0;
-    PetscCallAbort(matrix.comm(),
-                   MatGetSize(matrix.mat(), &num_rows, &num_columns));
-
-    if (num_rows != test.index_map().num_global()
-        || num_columns != trial.index_map().num_global()) {
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != trial.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the matrix must have the sizes of the two spaces");
+            "the block must have the sizes of the two spaces");
     }
 
     const auto [begin, end] = test.elements().owned_box();
@@ -85,16 +78,17 @@ void assemble(const SeparableBilinearForm<d>& form,
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
-              Matrix& matrix)
+              MatrixBlock matrix)
 {
-    // The size is the same on every rank, so that all of them throw alike
-    PetscInt num_rows = 0;
-    PetscCallAbort(matrix.comm(), MatGetSize(matrix.mat(), &num_rows, nullptr));
-
-    if (num_rows != test.index_map().num_global()) {
+    // The sizes are the same on every rank, so that all of them throw
+    // alike. The columns are checked against the form, the only one here to
+    // know the trial space: a row added to a block of other columns would
+    // be written past its nonzeros
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != form.num_trial_functions()) {
         throw std::invalid_argument(
             "assemble: "
-            "the matrix must have the rows of the test space");
+            "the block must have the sizes of the two spaces");
     }
 
     const auto [begin, end] = test.owned_functions();
@@ -147,19 +141,14 @@ void assemble(const BilinearForm<d>& form,
               const FunctionSpace<d>& test,
               const FunctionSpace<d>& trial,
               const Coefficient& coefficient,
-              Matrix& matrix)
+              MatrixBlock matrix)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_rows = 0;
-    PetscInt num_columns = 0;
-    PetscCallAbort(matrix.comm(),
-                   MatGetSize(matrix.mat(), &num_rows, &num_columns));
-
-    if (num_rows != test.index_map().num_global()
-        || num_columns != trial.index_map().num_global()) {
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != trial.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the matrix must have the sizes of the two spaces");
+            "the block must have the sizes of the two spaces");
     }
 
     // Elements of the rank, which the spaces number as their box with
@@ -245,17 +234,13 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
-              Vector& vector)
+              VectorBlock vector)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_values = 0;
-    PetscCallAbort(test.index_map().comm(),
-                   VecGetSize(vector.vec(), &num_values));
-
-    if (num_values != test.index_map().num_global()) {
+    if (vector.num_global() != test.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the vector must have the size of the test space");
+            "the block must have the size of the test space");
     }
 
     // Elements of the rank, which the space numbers as their box with
@@ -343,19 +328,14 @@ void assemble(const LinearForm<d>& form,
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
-              Matrix& matrix)
+              MatrixBlock matrix)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_rows = 0;
-    PetscInt num_columns = 0;
-    PetscCallAbort(matrix.comm(),
-                   MatGetSize(matrix.mat(), &num_rows, &num_columns));
-
-    if (num_rows != space.index_map().num_global()
-        || num_columns != space.index_map().num_global()) {
+    if (matrix.num_rows() != space.index_map().num_global()
+        || matrix.num_columns() != space.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the matrix must have the size of the space");
+            "the block must have the size of the space");
     }
 
     // Elements of the rank, which the space numbers as their box with
@@ -429,17 +409,13 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
               const ConditionData& data,
-              Vector& vector)
+              VectorBlock vector)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_values = 0;
-    PetscCallAbort(space.index_map().comm(),
-                   VecGetSize(vector.vec(), &num_values));
-
-    if (num_values != space.index_map().num_global()) {
+    if (vector.num_global() != space.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the vector must have the size of the space");
+            "the block must have the size of the space");
     }
 
     // Elements of the rank, which the space numbers as their box with
@@ -524,71 +500,71 @@ void assemble(const NitscheCondition<d>& condition,
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const FunctionSpace<1>&,
                           const FunctionSpace<1>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const FunctionSpace<1>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<1>(const BilinearForm<1>&,
                           const FunctionSpace<1>&,
                           const FunctionSpace<1>&,
                           const Coefficient&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<1>(const LinearForm<1>&,
                           const FunctionSpace<1>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<2>(const SeparableBilinearForm<2>&,
                           const FunctionSpace<2>&,
                           const FunctionSpace<2>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<2>(const SeparableBilinearForm<2>&,
                           const FunctionSpace<2>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<2>(const BilinearForm<2>&,
                           const FunctionSpace<2>&,
                           const FunctionSpace<2>&,
                           const Coefficient&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<2>(const LinearForm<2>&,
                           const FunctionSpace<2>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionSpace<3>&,
                           const FunctionSpace<3>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionSpace<3>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<3>(const BilinearForm<3>&,
                           const FunctionSpace<3>&,
                           const FunctionSpace<3>&,
                           const Coefficient&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<3>(const LinearForm<3>&,
                           const FunctionSpace<3>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,
-                          Matrix&);
+                          MatrixBlock);
 template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 
 } // namespace iguanax
