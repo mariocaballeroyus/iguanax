@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -26,7 +27,8 @@ Vector::Vector(const IndexMap& index_map)
     : comm_(index_map.comm()),
       vec_(nullptr),
       star_forest_(nullptr),
-      local_values_(index_map.num_local(), 0.0)
+      local_values_(index_map.num_local(), 0.0),
+      blocks_{{.num_global = index_map.num_global(), .first_local = 0}}
 {
     // Sizes as PETSc takes them, which may be narrower
     PetscInt num_owned = 0;
@@ -70,14 +72,35 @@ Vector::Vector(const IndexMap& index_map)
                                                 global.data()));
 }
 
+template<int d> requires(d >= 1 && d <= 3)
+Vector::Vector(const MixedFunctionSpace<d>& space)
+    : Vector(space.index_map())
+{
+    // The local functions of the fields follow one another in the index
+    // map of the space
+    blocks_.clear();
+
+    std::int32_t num_local_before = 0;
+
+    for (int f = 0; f < space.num_fields(); ++f) {
+        const IndexMap& field_map = space.field(f).index_map();
+
+        blocks_.push_back({.num_global = field_map.num_global(),
+                           .first_local = num_local_before});
+        num_local_before += field_map.num_local();
+    }
+}
+
 Vector::Vector(MPI_Comm comm,
                Vec vec,
                PetscSF star_forest,
-               std::size_t num_local)
+               std::size_t num_local,
+               const std::vector<Block>& blocks)
     : comm_(comm),
       vec_(vec),
       star_forest_(star_forest),
-      local_values_(num_local, 0.0)
+      local_values_(num_local, 0.0),
+      blocks_(blocks)
 {
 }
 
@@ -99,7 +122,7 @@ Vector Vector::duplicate() const
     PetscCallAbort(comm_, PetscObjectReference(
                               reinterpret_cast<PetscObject>(star_forest_)));
 
-    return Vector(comm_, vec, star_forest_, local_values_.size());
+    return Vector(comm_, vec, star_forest_, local_values_.size(), blocks_);
 }
 
 void Vector::finalize()
@@ -135,13 +158,29 @@ void Vector::update_ghosts()
     PetscCallAbort(comm_, VecRestoreArrayRead(vec_, &owned));
 }
 
-VectorBlock::VectorBlock(Vector& vector)
-    : vector_(&vector), num_global_(0)
+VectorBlock Vector::block(int f)
 {
-    PetscInt num_global = 0;
-    PetscCallAbort(vector.comm_, VecGetSize(vector.vec_, &num_global));
+    // The blocks are the same on every rank, so that all of them throw
+    // alike
+    if (f < 0 || f >= std::ssize(blocks_)) {
+        throw std::invalid_argument("Vector: "
+                                    "the vector has no block of that field");
+    }
 
-    num_global_ = num_global;
+    return VectorBlock(*this, blocks_[static_cast<std::size_t>(f)]);
+}
+
+VectorBlock::VectorBlock(Vector& vector)
+    : vector_(&vector), block_{}
+{
+    // The blocks are the same on every rank, so that all of them throw
+    // alike
+    if (vector.blocks_.size() != 1) {
+        throw std::invalid_argument("VectorBlock: "
+                                    "the vector must have one block");
+    }
+
+    block_ = vector.blocks_.front();
 }
 
 void VectorBlock::add(std::span<const std::int32_t> indices,
@@ -152,10 +191,19 @@ void VectorBlock::add(std::span<const std::int32_t> indices,
     std::vector<double>& added = vector_->added_;
     added.resize(vector_->local_values_.size(), 0.0);
 
+    // Local indices in the vector: those of the field, past the local
+    // functions of the fields before it
+    const std::size_t first_local =
+        static_cast<std::size_t>(block_.first_local);
+
     for (std::size_t n = 0; n < indices.size(); ++n) {
-        added[static_cast<std::size_t>(indices[n])] +=
+        added[first_local + static_cast<std::size_t>(indices[n])] +=
             values[static_cast<Eigen::Index>(n)];
     }
 }
+
+template Vector::Vector(const MixedFunctionSpace<1>&);
+template Vector::Vector(const MixedFunctionSpace<2>&);
+template Vector::Vector(const MixedFunctionSpace<3>&);
 
 } // namespace iguanax

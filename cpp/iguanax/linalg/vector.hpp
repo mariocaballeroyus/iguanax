@@ -17,6 +17,7 @@
 #include <petscvec.h>
 
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/spaces/mixed_function_space.hpp"
 
 namespace iguanax
 {
@@ -32,9 +33,11 @@ class VectorBlock;
  * local order of the index map, which update_ghosts() brings from their
  * owners. The vector owns its PETSc handles, which it destroys with itself
  *
- * Values are added through the block of the vector, a VectorBlock, to
- * which the vector converts, and finalize() then brings them to the PETSc
- * vectors of the ranks that own them
+ * The vector is made of blocks: one for an index map, and one for each
+ * field of a space of several, with the values of the functions of that
+ * field. Values are added through a block, a VectorBlock, which block()
+ * gives and to which a vector of one block converts, and finalize() then
+ * brings them to the PETSc vectors of the ranks that own them
  *
  * A PETSc call that fails aborts every rank, since its error is known to
  * the calling rank alone
@@ -60,6 +63,25 @@ public:
      */
     explicit Vector(const IndexMap& index_map);
 
+    /**
+     * @brief Creates the vector of a space of several fields, with a block
+     *        for each field and every value zero
+     *
+     * It is the vector of the index map of the space, whose local indices
+     * hold the functions of the fields one field after another
+     *
+     * @tparam d Number of parametric directions, from 1 to 3
+     *
+     * @param space Space of the fields
+     *
+     * @pre PETSc is initialized, and the communicator of @p space stays
+     *      valid for the lifetime of the vector
+     *
+     * @note Collective
+     */
+    template<int d> requires(d >= 1 && d <= 3)
+    explicit Vector(const MixedFunctionSpace<d>& space);
+
     Vector(const Vector&) = delete;
     Vector& operator=(const Vector&) = delete;
 
@@ -80,11 +102,26 @@ public:
      * mapping, which PETSc destroys with the last vector that holds them,
      * so neither is built again
      *
-     * @return Vector with values of its own
+     * @return Vector with values of its own, and the same blocks
      *
      * @note Collective
      */
     Vector duplicate() const;
+
+    /**
+     * @brief Block of the values of a field
+     *
+     * The only block of the vector of an index map is that of the field 0
+     *
+     * @param f Place of the field in the list of the space
+     * @return Block, which keeps a reference to the vector
+     *
+     * @throws std::invalid_argument If the vector has no block of that
+     *         field, which every rank finds alike
+     *
+     * @pre The vector outlives the block
+     */
+    VectorBlock block(int f);
 
     /**
      * @brief Adds to the PETSc vector the values added to every local index,
@@ -119,9 +156,24 @@ public:
 private:
     friend class VectorBlock;
 
+    /// @brief Where a block lies in the vector, for the calling rank
+    struct Block
+    {
+        /// @brief Number of values of the block, on all the ranks
+        std::int64_t num_global;
+
+        /// @brief Local index in the vector of the first local value of
+        ///        the block
+        std::int32_t first_local;
+    };
+
     /// @brief Takes a PETSc vector and a star forest, which it then owns,
-    ///        with the local values zero
-    Vector(MPI_Comm comm, Vec vec, PetscSF star_forest, std::size_t num_local);
+    ///        with the local values zero, and the blocks of another vector
+    Vector(MPI_Comm comm,
+           Vec vec,
+           PetscSF star_forest,
+           std::size_t num_local,
+           const std::vector<Block>& blocks);
 
     /// @brief Communicator among whose ranks the vector is distributed
     MPI_Comm comm_;
@@ -140,17 +192,24 @@ private:
     /// @brief Values added to the local indices of the calling rank since
     ///        the last finalize(), empty until the first one is added
     std::vector<double> added_;
+
+    /// @brief Blocks of the vector, one per field
+    std::vector<Block> blocks_;
 };
 
 /**
- * @brief Block of a vector, through which values are added to it
+ * @brief Block of a vector, with the values of one field, through which
+ *        values are added to it
  *
  * Values are added by local index with add(), to owned and ghost indices
  * alike, and Vector::finalize() then brings them to the PETSc vectors of
  * the ranks that own them
  *
- * A block keeps a reference to its vector and nothing else of its own, so
- * it is copied freely
+ * The indices are those of the space of the field, as it numbers its own
+ * functions: the block finds them in the vector
+ *
+ * A block keeps a reference to its vector and where it lies in it, so it
+ * is copied freely
  *
  * Rank-local: a handle on the share of the vector of the calling rank
  */
@@ -158,17 +217,22 @@ class VectorBlock
 {
 public:
     /**
-     * @brief Takes the block of a vector, so that a vector is given where
-     *        its block is expected
+     * @brief Takes the only block of a vector, so that the vector of an
+     *        index map is given where its block is expected
      *
-     * @param vector Vector of an index map
+     * @param vector Vector of one block
+     *
+     * @throws std::invalid_argument If the vector has not exactly one
+     *         block, which every rank finds alike. The blocks of a vector
+     *         of several are given by Vector::block()
      *
      * @pre @p vector outlives the block
      */
     VectorBlock(Vector& vector);
 
-    /// @brief Number of values of the block, on all the ranks
-    std::int64_t num_global() const noexcept { return num_global_; }
+    /// @brief Number of values of the block, on all the ranks: the
+    ///        functions of its field
+    std::int64_t num_global() const noexcept { return block_.num_global; }
 
     /**
      * @brief Adds values to some local indices, owned or ghost
@@ -176,7 +240,8 @@ public:
      * The values are kept by the calling rank, and reach the PETSc vector
      * with Vector::finalize()
      *
-     * @param indices Local index of each value, as the index map numbers it
+     * @param indices Local index of each value, as the index map of the
+     *        field of the block numbers it
      * @param values Value added to each index
      *
      * @pre @p values has as many entries as @p indices
@@ -186,11 +251,19 @@ public:
              const Eigen::VectorXd& values);
 
 private:
+    friend class Vector;
+
+    /// @brief Takes a block of a vector
+    VectorBlock(Vector& vector, const Vector::Block& block)
+        : vector_(&vector), block_(block)
+    {
+    }
+
     /// @brief Vector of the block
     Vector* vector_;
 
-    /// @brief Number of values of the block, on all the ranks
-    std::int64_t num_global_;
+    /// @brief Where the block lies in its vector
+    Vector::Block block_;
 };
 
 } // namespace iguanax

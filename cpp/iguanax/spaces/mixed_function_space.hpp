@@ -111,7 +111,8 @@ public:
     }
 
     /// @brief Distribution among the ranks of the functions of all the
-    ///        fields, from which a vector of all of them is built
+    ///        fields: the rows and the columns of a matrix of the space,
+    ///        and the values of a vector of it
     const IndexMap& index_map() const noexcept { return index_map_; }
 
     /**
