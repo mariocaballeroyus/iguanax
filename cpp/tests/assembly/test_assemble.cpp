@@ -2108,6 +2108,8 @@ TEST_CASE("A matrix or a vector of another space is refused", "[assemble]")
                       std::invalid_argument);
     REQUIRE_THROWS_AS(assemble(form, test_space, of_trial_space),
                       std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, test_space, of_test_space),
+                      std::invalid_argument);
     REQUIRE_THROWS_AS(assemble(load_form, test_space, one, load_of_trial_space),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(
@@ -3023,6 +3025,13 @@ TEST_CASE("A block of other fields, or a matrix or a vector of several "
     REQUIRE_THROWS_AS(assemble(form, velocity, pressure, matrix.block(2, 2)),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(assemble(form, velocity, matrix.block(2, 0)),
+                      std::invalid_argument);
+
+    // By rows, a block with the rows of the form and other columns, to
+    // which a row would be written past its nonzeros
+    REQUIRE_THROWS_AS(assemble(form, velocity, matrix.block(0, 0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(form, velocity, matrix.block(0, 1)),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(
         assemble(face_form, velocity, pressure, one, matrix.block(2, 0)),
