@@ -41,6 +41,7 @@ using iguanax::KnotVector;
 using iguanax::MixedFunctionSpace;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
+using iguanax::VectorBlock;
 
 namespace
 {
@@ -521,7 +522,8 @@ bool supports_match(const MixedFunctionSpace<d>& space,
                 indices.push_back(offset + dof);
             }
 
-            vector.add(indices, Eigen::VectorXd::Ones(std::ssize(indices)));
+            VectorBlock(vector).add(indices,
+                                    Eigen::VectorXd::Ones(std::ssize(indices)));
         }
 
         offset += space.field(f).index_map().num_local();

@@ -174,12 +174,14 @@ void assemble(const BilinearForm<d>& form,
  * @param test Space of the test functions
  * @param source Sources of the terms of the form at the points of an
  *        element, or of its face
- * @param vector Vector of the index map of the test space
+ * @param vector Block of the test space in a vector, to which the vector
+ *        of its index map converts
  *
- * @throws std::invalid_argument If the vector has not the size of the test
+ * @throws std::invalid_argument If the block has not the size of the test
  *         space
  *
- * @pre @p form was built on @p test, and @p vector on its index map
+ * @pre @p form was built on @p test, and @p vector is its block: the size
+ *      does not tell two spaces of equal sizes apart
  * @pre @p source does not throw
  *
  * @note Collective
@@ -188,7 +190,7 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
-              Vector& vector);
+              VectorBlock vector);
 
 /**
  * @brief Adds to a matrix the matrices of a condition, on the elements of
@@ -236,11 +238,13 @@ void assemble(const NitscheCondition<d>& condition,
  * @param condition Condition on a face of the grid
  * @param space Space of the test functions
  * @param data Values that the condition imposes, at the points of a face
- * @param vector Vector of the index map of the space
+ * @param vector Block of the space in a vector, to which the vector of
+ *        its index map converts
  *
- * @throws std::invalid_argument If the vector has not the size of the space
+ * @throws std::invalid_argument If the block has not the size of the space
  *
- * @pre @p condition was built on @p space, and @p vector on its index map
+ * @pre @p condition was built on @p space, and @p vector is its block: the
+ *      size does not tell two spaces of equal sizes apart
  * @pre @p data does not throw
  *
  * @note Collective
@@ -249,7 +253,7 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
               const ConditionData& data,
-              Vector& vector);
+              VectorBlock vector);
 
 } // namespace iguanax
 

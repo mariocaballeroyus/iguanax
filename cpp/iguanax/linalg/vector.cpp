@@ -102,19 +102,6 @@ Vector Vector::duplicate() const
     return Vector(comm_, vec, star_forest_, local_values_.size());
 }
 
-void Vector::add(std::span<const std::int32_t> indices,
-                 const Eigen::VectorXd& values)
-{
-    assert(values.size() == std::ssize(indices));
-
-    added_.resize(local_values_.size(), 0.0);
-
-    for (std::size_t n = 0; n < indices.size(); ++n) {
-        added_[static_cast<std::size_t>(indices[n])] +=
-            values[static_cast<Eigen::Index>(n)];
-    }
-}
-
 void Vector::finalize()
 {
     // A rank that added nothing still takes part, with zeros
@@ -146,6 +133,29 @@ void Vector::update_ghosts()
                                           local_values_.data(), MPI_REPLACE));
 
     PetscCallAbort(comm_, VecRestoreArrayRead(vec_, &owned));
+}
+
+VectorBlock::VectorBlock(Vector& vector)
+    : vector_(&vector), num_global_(0)
+{
+    PetscInt num_global = 0;
+    PetscCallAbort(vector.comm_, VecGetSize(vector.vec_, &num_global));
+
+    num_global_ = num_global;
+}
+
+void VectorBlock::add(std::span<const std::int32_t> indices,
+                      const Eigen::VectorXd& values)
+{
+    assert(values.size() == std::ssize(indices));
+
+    std::vector<double>& added = vector_->added_;
+    added.resize(vector_->local_values_.size(), 0.0);
+
+    for (std::size_t n = 0; n < indices.size(); ++n) {
+        added[static_cast<std::size_t>(indices[n])] +=
+            values[static_cast<Eigen::Index>(n)];
+    }
 }
 
 } // namespace iguanax

@@ -40,6 +40,7 @@ using iguanax::KnotVector;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
+using iguanax::VectorBlock;
 
 namespace
 {
@@ -280,8 +281,8 @@ TEST_CASE("A duplicate has the layout of its vector and values of its own",
     check(VecZeroEntries(original->vec()));
     check(VecZeroEntries(duplicate.vec()));
 
-    original->add(indices, ones);
-    duplicate.add(indices, ones);
+    VectorBlock(*original).add(indices, ones);
+    VectorBlock(duplicate).add(indices, ones);
     original->finalize();
     duplicate.finalize();
 
@@ -361,7 +362,7 @@ TEST_CASE("A vector is assembled from the contributions of the elements",
 
             // The elements of the rank are numbered in this order. Some of
             // their functions belong to other ranks
-            load.add(dof_map.dofs_on(element), contributions);
+            VectorBlock(load).add(dof_map.dofs_on(element), contributions);
             ++element;
         }
     }
@@ -442,7 +443,7 @@ TEST_CASE("Ones added on every element count the elements of each function",
         const std::span<const std::int32_t> dofs = dof_map.dofs_on(e);
 
         ones.setOnes(std::ssize(dofs));
-        counts.add(dofs, ones);
+        VectorBlock(counts).add(dofs, ones);
     }
 
     // Nothing reaches the PETSc vector before it is finalized
@@ -460,7 +461,7 @@ TEST_CASE("Ones added on every element count the elements of each function",
         const std::span<const std::int32_t> dofs = dof_map.dofs_on(e);
 
         ones.setOnes(std::ssize(dofs));
-        counts.add(dofs, ones);
+        VectorBlock(counts).add(dofs, ones);
     }
 
     counts.finalize();

@@ -11,7 +11,6 @@
 #include <vector>
 
 #include <Eigen/Core>
-#include <petscvec.h>
 
 namespace iguanax
 {
@@ -231,17 +230,13 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
-              Vector& vector)
+              VectorBlock vector)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_values = 0;
-    PetscCallAbort(test.index_map().comm(),
-                   VecGetSize(vector.vec(), &num_values));
-
-    if (num_values != test.index_map().num_global()) {
+    if (vector.num_global() != test.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the vector must have the size of the test space");
+            "the block must have the size of the test space");
     }
 
     // Elements of the rank, which the space numbers as their box with
@@ -410,17 +405,13 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
               const ConditionData& data,
-              Vector& vector)
+              VectorBlock vector)
 {
     // The sizes are the same on every rank, so that all of them throw alike
-    PetscInt num_values = 0;
-    PetscCallAbort(space.index_map().comm(),
-                   VecGetSize(vector.vec(), &num_values));
-
-    if (num_values != space.index_map().num_global()) {
+    if (vector.num_global() != space.index_map().num_global()) {
         throw std::invalid_argument(
             "assemble: "
-            "the vector must have the size of the space");
+            "the block must have the size of the space");
     }
 
     // Elements of the rank, which the space numbers as their box with
@@ -517,14 +508,14 @@ template void assemble<1>(const BilinearForm<1>&,
 template void assemble<1>(const LinearForm<1>&,
                           const FunctionSpace<1>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
                           MatrixBlock);
 template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<2>(const SeparableBilinearForm<2>&,
                           const FunctionSpace<2>&,
                           const FunctionSpace<2>&,
@@ -540,14 +531,14 @@ template void assemble<2>(const BilinearForm<2>&,
 template void assemble<2>(const LinearForm<2>&,
                           const FunctionSpace<2>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
                           MatrixBlock);
 template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionSpace<3>&,
                           const FunctionSpace<3>&,
@@ -563,13 +554,13 @@ template void assemble<3>(const BilinearForm<3>&,
 template void assemble<3>(const LinearForm<3>&,
                           const FunctionSpace<3>&,
                           const Source&,
-                          Vector&);
+                          VectorBlock);
 template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,
                           MatrixBlock);
 template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,
                           const ConditionData&,
-                          Vector&);
+                          VectorBlock);
 
 } // namespace iguanax
