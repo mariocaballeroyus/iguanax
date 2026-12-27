@@ -10,7 +10,9 @@
 #include <iguanax/linalg/matrix.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/divergence_conforming.hpp>
 #include <iguanax/spaces/function_space.hpp>
+#include <iguanax/spaces/mixed_function_space.hpp>
 #include <iguanax/tensor/global_index.hpp>
 
 #include <algorithm>
@@ -35,12 +37,14 @@
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
+using iguanax::divergence_conforming;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
 using iguanax::Matrix;
 using iguanax::MatrixBlock;
+using iguanax::MixedFunctionSpace;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 
@@ -476,6 +480,430 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
     return on_every_rank(exact);
 }
 
+/// @brief Knot vectors of each field of a space of several
+template<int d> using Fields = std::vector<std::array<KnotVector, d>>;
+
+/// @brief Pairs of a field of the rows and one of the columns
+using Pairs = std::vector<std::array<int, 2>>;
+
+/// @brief A grid of ranks on 4 x 3 x 2 elements for each number of ranks the
+///        tests run on
+const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{{1, {1, 1, 1}},
+                                                                {2, {1, 2, 1}},
+                                                                {3, {3, 1, 1}},
+                                                                {4, {2, 1, 2}},
+                                                                {8, {2, 2, 2}}};
+
+/// @brief A function of a field of a space of several
+template<int d> struct MixedFunction
+{
+    /// @brief Field of the function
+    int field;
+
+    /// @brief Index in each direction
+    std::array<int, d> index;
+};
+
+/// @brief The functions of several fields as the tests number them, from the
+///        knot vectors and the partition of the elements alone
+template<int d> struct MixedNumbering
+{
+    /// @brief Function of each index among those of all the fields
+    std::vector<MixedFunction<d>> functions;
+
+    /// @brief Index among those of all the fields of each function of each
+    ///        field, by its global index in the space of its field
+    std::vector<std::vector<PetscInt>> of_field;
+};
+
+/// @brief Numbers the functions of several fields one by one: the ranks in
+///        order, on each rank the fields in order, and in each field the
+///        functions that the rank owns, those whose last element is its own,
+///        with direction 0 fastest
+template<int d>
+MixedNumbering<d> number_one_by_one(const Fields<d>& fields,
+                                    const CartesianPartition<d>& elements)
+{
+    MixedNumbering<d> numbering;
+    numbering.of_field.resize(fields.size());
+
+    // Loop over the ranks
+    for (int rank = 0; rank < num_ranks(); ++rank) {
+        // Loop over the fields f
+        for (std::size_t f = 0; f < fields.size(); ++f) {
+            std::size_t num_functions = 1;
+
+            for (int k = 0; k < d; ++k) {
+                num_functions *= fields[f][k].num_functions();
+            }
+
+            // Loop over the functions n of the field, direction 0 fastest
+            for (std::size_t n = 0; n < num_functions; ++n) {
+                std::array<int, d> index;
+                std::array<int, d> last;
+                std::size_t rest = n;
+
+                for (int k = 0; k < d; ++k) {
+                    const KnotVector& knots = fields[f][k];
+
+                    index[k] = static_cast<int>(rest % knots.num_functions());
+                    last[k] = knots.last_element(index[k]);
+                    rest /= knots.num_functions();
+                }
+
+                if (elements.owner(last) == rank) {
+                    numbering.of_field[f].push_back(
+                        static_cast<PetscInt>(numbering.functions.size()));
+                    numbering.functions.push_back({static_cast<int>(f), index});
+                }
+            }
+        }
+    }
+
+    return numbering;
+}
+
+/// @brief Number of elements that two functions share: in each direction,
+///        from the later of their first elements to the earlier of their
+///        last ones
+template<int d>
+int num_shared_elements(const std::array<KnotVector, d>& row_knots,
+                        const std::array<int, d>& i,
+                        const std::array<KnotVector, d>& column_knots,
+                        const std::array<int, d>& j)
+{
+    int shared = 1;
+
+    for (int k = 0; k < d; ++k) {
+        const int first = std::max(row_knots[k].first_element(i[k]),
+                                   column_knots[k].first_element(j[k]));
+        const int last = std::min(row_knots[k].last_element(i[k]),
+                                  column_knots[k].last_element(j[k]));
+
+        shared *= std::max(0, last - first + 1);
+    }
+
+    return shared;
+}
+
+/// @brief Whether the matrix of several fields has, for every pair of
+///        fields listed, a nonzero in every pair of their functions that
+///        share an element, and no other. Every rank adds one in every pair
+///        that each of its elements couples, through the block of the two
+///        fields and their own lists, so that every nonzero must count the
+///        elements that its two functions share, at least one. The rows are
+///        read with their global columns, which are compared with the
+///        functions numbered one by one. A pair without a nonzero aborts
+template<int d>
+bool mixed_pattern_is_exact(const Fields<d>& fields,
+                            const CartesianPartition<d>& elements,
+                            const Pairs& pairs)
+{
+    const MixedFunctionSpace<d> mixed(fields, elements);
+
+    // A matrix keeps nothing of its space: this one outlives the one it is
+    // built from
+    Matrix matrix(MixedFunctionSpace<d>(fields, elements), pairs);
+
+    // No nonzero is allocated beyond those the matrix has
+    MatInfo info;
+    check(MatGetInfo(matrix.mat(), MAT_GLOBAL_SUM, &info));
+
+    bool exact = info.nz_allocated == info.nz_used;
+
+    // Loop over the pairs of fields f and g
+    for (const auto [f, g] : pairs) {
+        const FunctionSpace<d>& rows = mixed.field(f);
+        const FunctionSpace<d>& columns = mixed.field(g);
+        MatrixBlock block = matrix.block(f, g);
+
+        // Loop over the elements e of the rank
+        for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+            const std::span<const std::int32_t> row_dofs = rows.dofs_on(e);
+            const std::span<const std::int32_t> column_dofs =
+                columns.dofs_on(e);
+
+            const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
+                std::ssize(row_dofs), std::ssize(column_dofs));
+
+            block.add(row_dofs, column_dofs, ones);
+        }
+    }
+
+    // The ones added to the rows of other ranks reach them here
+    matrix.finalize();
+
+    const MixedNumbering<d> numbering = number_one_by_one<d>(fields, elements);
+
+    PetscInt num_rows = 0;
+    PetscInt num_columns = 0;
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetSize(matrix.mat(), &num_rows, &num_columns));
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    exact = exact && num_rows == std::ssize(numbering.functions)
+            && num_columns == std::ssize(numbering.functions);
+
+    // Loop over the rows that the rank owns
+    for (PetscInt row = first_row; exact && row < last_row; ++row) {
+        const MixedFunction<d>& i = numbering.functions[row];
+
+        // Nonzeros that the row must have: the functions that share an
+        // element with its own, in the fields paired with its field
+        PetscInt num_expected = 0;
+
+        // Loop over the functions j of all the fields
+        for (const MixedFunction<d>& j : numbering.functions) {
+            const bool paired =
+                std::ranges::find(pairs, std::array<int, 2>{i.field, j.field})
+                != pairs.end();
+
+            if (paired
+                && num_shared_elements<d>(fields[i.field], i.index,
+                                          fields[j.field], j.index)
+                       >= 1) {
+                ++num_expected;
+            }
+        }
+
+        PetscInt num_held = 0;
+        const PetscInt* held_columns = nullptr;
+        const PetscScalar* held = nullptr;
+        check(MatGetRow(matrix.mat(), row, &num_held, &held_columns, &held));
+
+        exact = num_held == num_expected;
+
+        // Loop over the nonzeros c that PETSc holds in the row
+        for (PetscInt c = 0; c < num_held; ++c) {
+            const MixedFunction<d>& j = numbering.functions[held_columns[c]];
+            const bool paired =
+                std::ranges::find(pairs, std::array<int, 2>{i.field, j.field})
+                != pairs.end();
+            const int shared = num_shared_elements<d>(fields[i.field], i.index,
+                                                      fields[j.field], j.index);
+
+            exact = exact && paired && shared >= 1 && held[c] == shared;
+        }
+
+        check(
+            MatRestoreRow(matrix.mat(), row, &num_held, &held_columns, &held));
+    }
+
+    return on_every_rank(exact);
+}
+
+/// @brief Whether adding whole rows to the blocks of a matrix of several
+///        fields, of a type, is the same as adding their values through
+///        PETSc at the global columns of their stencils, as the functions
+///        numbered one by one give them. Every rank adds to each row it
+///        owns, in each block, a value that tells the row and the column,
+///        to the matrix as a whole row of the block and to a reference
+///        through PETSc: before and after blocks of ones on its elements,
+///        some in rows of other ranks, and once more when the matrices are
+///        finalized. The rows of the two matrices are then compared with
+///        their global columns
+template<int d>
+bool mixed_rows_match_petsc(const Fields<d>& fields,
+                            const CartesianPartition<d>& elements,
+                            const Pairs& pairs,
+                            const std::string& type)
+{
+    const MixedFunctionSpace<d> mixed(fields, elements);
+
+    // A matrix reads its type from the options of PETSc when it is created
+    check(PetscOptionsSetValue(nullptr, "-mat_type", type.c_str()));
+
+    Matrix matrix(mixed, pairs);
+    Matrix reference(mixed, pairs);
+
+    check(PetscOptionsClearValue(nullptr, "-mat_type"));
+
+    MatType created = nullptr;
+    check(MatGetType(matrix.mat(), &created));
+
+    const bool has_type = (num_ranks() == 1 ? "seq" : "mpi") + type == created;
+
+    const MixedNumbering<d> numbering = number_one_by_one<d>(fields, elements);
+
+    std::vector<std::int64_t> stencil;
+    std::vector<PetscInt> global_rows;
+    std::vector<PetscInt> global_columns;
+    std::vector<double> values;
+
+    // Loop over three passes of rows
+    for (int pass = 0; pass < 3; ++pass) {
+        // Loop over the pairs of fields f and g
+        for (const auto [f, g] : pairs) {
+            const FunctionSpace<d>& rows = mixed.field(f);
+            const FunctionSpace<d>& columns = mixed.field(g);
+            const std::int64_t first_owned = rows.index_map().owned_range()[0];
+            MatrixBlock block = matrix.block(f, g);
+
+            // Loop over the rows r of field f that the rank owns
+            for (std::int32_t r = 0; r < rows.index_map().num_owned(); ++r) {
+                rows.stencil_of(r, columns, {}, stencil);
+
+                const PetscInt row = numbering.of_field[f][first_owned + r];
+                const PetscInt num_columns =
+                    static_cast<PetscInt>(stencil.size());
+
+                global_columns.resize(stencil.size());
+                values.resize(stencil.size());
+
+                // Loop over the columns c of the stencil
+                for (std::size_t c = 0; c < stencil.size(); ++c) {
+                    global_columns[c] = numbering.of_field[g][stencil[c]];
+                    values[c] =
+                        (pass + 1.0)
+                        * (1024.0 * (row + 1.0) + (global_columns[c] + 1.0));
+                }
+
+                block.add_row(r, values);
+                check(MatSetValues(reference.mat(), 1, &row, num_columns,
+                                   global_columns.data(), values.data(),
+                                   ADD_VALUES));
+            }
+        }
+
+        if (pass > 0) {
+            matrix.finalize();
+            reference.finalize();
+            continue;
+        }
+
+        // Loop over the pairs of fields f and g
+        for (const auto [f, g] : pairs) {
+            const FunctionSpace<d>& rows = mixed.field(f);
+            const FunctionSpace<d>& columns = mixed.field(g);
+            const std::span<const std::int64_t> row_global =
+                rows.index_map().local_to_global();
+            const std::span<const std::int64_t> column_global =
+                columns.index_map().local_to_global();
+            MatrixBlock block = matrix.block(f, g);
+
+            // Loop over the elements e of the rank
+            for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+                const std::span<const std::int32_t> row_dofs = rows.dofs_on(e);
+                const std::span<const std::int32_t> column_dofs =
+                    columns.dofs_on(e);
+                const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
+                    std::ssize(row_dofs), std::ssize(column_dofs));
+
+                global_rows.resize(row_dofs.size());
+                global_columns.resize(column_dofs.size());
+
+                for (std::size_t r = 0; r < row_dofs.size(); ++r) {
+                    global_rows[r] =
+                        numbering.of_field[f][row_global[row_dofs[r]]];
+                }
+
+                for (std::size_t c = 0; c < column_dofs.size(); ++c) {
+                    global_columns[c] =
+                        numbering.of_field[g][column_global[column_dofs[c]]];
+                }
+
+                block.add(row_dofs, column_dofs, ones);
+                check(MatSetValues(
+                    reference.mat(), std::ssize(global_rows),
+                    global_rows.data(), std::ssize(global_columns),
+                    global_columns.data(), ones.data(), ADD_VALUES));
+            }
+        }
+    }
+
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    std::vector<PetscInt> matrix_columns;
+    std::vector<PetscScalar> matrix_values;
+    bool match = true;
+    double largest = 0.0;
+
+    // Loop over the rows that the rank owns
+    for (PetscInt row = first_row; row < last_row; ++row) {
+        PetscInt num_held = 0;
+        const PetscInt* held_columns = nullptr;
+        const PetscScalar* held = nullptr;
+        check(MatGetRow(matrix.mat(), row, &num_held, &held_columns, &held));
+
+        matrix_columns.assign(held_columns, held_columns + num_held);
+        matrix_values.assign(held, held + num_held);
+
+        check(
+            MatRestoreRow(matrix.mat(), row, &num_held, &held_columns, &held));
+        check(MatGetRow(reference.mat(), row, &num_held, &held_columns, &held));
+
+        match =
+            match
+            && std::ranges::equal(matrix_columns, std::span<const PetscInt>(
+                                                      held_columns, num_held))
+            && std::ranges::equal(matrix_values,
+                                  std::span<const PetscScalar>(held, num_held));
+
+        for (const PetscScalar value : matrix_values) {
+            largest = std::max(largest, std::abs(value));
+        }
+
+        check(MatRestoreRow(reference.mat(), row, &num_held, &held_columns,
+                            &held));
+    }
+
+    MPI_Allreduce(MPI_IN_PLACE, &largest, 1, MPI_DOUBLE, MPI_MAX,
+                  MPI_COMM_WORLD);
+
+    return on_every_rank(has_type && match) && largest > 0.0;
+}
+
+/// @brief Every pair of fields but that of the last one with itself, as a
+///        velocity and a pressure are coupled when the tensor is full
+Pairs all_but_last_with_itself(int num_fields)
+{
+    Pairs pairs;
+
+    for (int f = 0; f < num_fields; ++f) {
+        for (int g = 0; g < num_fields; ++g) {
+            if (f != num_fields - 1 || g != num_fields - 1) {
+                pairs.push_back({f, g});
+            }
+        }
+    }
+
+    return pairs;
+}
+
+/// @brief The pairs of each field but the last with itself and with the
+///        last one, both ways, in an order that is not that of the blocks:
+///        a velocity and a pressure when the tensor is diagonal
+Pairs each_with_itself_and_last(int num_fields)
+{
+    Pairs pairs;
+
+    for (int f = num_fields - 2; f >= 0; --f) {
+        pairs.push_back({num_fields - 1, f});
+        pairs.push_back({f, f});
+        pairs.push_back({f, num_fields - 1});
+    }
+
+    return pairs;
+}
+
+/// @brief Knot vector of a degree on equal elements of length one, without
+///        repeated knots inside
+KnotVector uniform(int degree, int num_elements)
+{
+    std::vector<double> knots(degree + 1, 0.0);
+
+    for (int e = 1; e < num_elements; ++e) {
+        knots.push_back(static_cast<double>(e));
+    }
+
+    knots.insert(knots.end(), degree + 1, static_cast<double>(num_elements));
+
+    return KnotVector(degree, knots);
+}
+
 } // namespace
 
 TEST_CASE("A row has a nonzero for every function that shares an element "
@@ -535,12 +963,6 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 2.0, 3.0, 3.0}),
             KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
-        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, {1, 1, 1}},
-            {2, {1, 2, 1}},
-            {3, {3, 1, 1}},
-            {4, {2, 1, 2}},
-            {8, {2, 2, 2}}};
 
         if (!grids_3d.contains(size)) {
             SKIP("Written for 1 to 4 and for 8 ranks");
@@ -611,12 +1033,6 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0}),
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0}),
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 2.0})};
-        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, {1, 1, 1}},
-            {2, {1, 2, 1}},
-            {3, {3, 1, 1}},
-            {4, {2, 1, 2}},
-            {8, {2, 2, 2}}};
 
         if (!grids_3d.contains(size)) {
             SKIP("Written for 1 to 4 and for 8 ranks");
@@ -672,12 +1088,6 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0}),
             KnotVector(1, {0.0, 0.0, 1.0, 2.0, 3.0, 3.0}),
             KnotVector(2, {0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0})};
-        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
-            {1, {1, 1, 1}},
-            {2, {1, 2, 1}},
-            {3, {3, 1, 1}},
-            {4, {2, 1, 2}},
-            {8, {2, 2, 2}}};
 
         if (!grids_3d.contains(size)) {
             SKIP("Written for 1 to 4 and for 8 ranks");
@@ -687,6 +1097,221 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
                                              grids_3d.at(size));
 
         REQUIRE(rows_survive_zeroing<3>(knots, elements));
+    }
+}
+
+TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
+          "for every pair of functions that share an element, and no other",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("A velocity and a pressure in two directions")
+    {
+        const Fields<2> fields = divergence_conforming<2>(space(0));
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
+                                          all_but_last_with_itself(3)));
+        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
+                                          each_with_itself_and_last(3)));
+    }
+
+    SECTION("A velocity and a pressure in three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const Fields<3> fields = divergence_conforming<3>(
+            {KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+             KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})});
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(mixed_pattern_is_exact<3>(fields, elements,
+                                          each_with_itself_and_last(4)));
+    }
+
+    SECTION("Fields whose functions the ranks cut at different places")
+    {
+        // A pair one way only, a field alone in its rows, and a field that
+        // no row is paired with but its own
+        const Fields<2> fields{space(0), space(2), space(1)};
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
+                                          {{1, 2}, {0, 1}, {2, 2}, {1, 0}}));
+
+        // A field without a pair has rows without nonzeros
+        REQUIRE(mixed_pattern_is_exact<2>(fields, elements, {{0, 2}, {0, 0}}));
+    }
+
+    SECTION("One element per rank in one direction")
+    {
+        // Degrees 3 and 2, whose functions span several ranks
+        const Fields<1> fields = divergence_conforming<1>({uniform(2, size)});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(mixed_pattern_is_exact<1>(fields, elements,
+                                          {{0, 0}, {0, 1}, {1, 0}, {1, 1}}));
+    }
+}
+
+TEST_CASE("A row added whole to a block of a matrix of several fields gives "
+          "its values to the columns of its stencil in that block",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("A velocity and a pressure in two directions")
+    {
+        const Fields<2> fields = divergence_conforming<2>(space(0));
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
+                                          all_but_last_with_itself(3), "aij"));
+        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
+                                          each_with_itself_and_last(3), "aij"));
+    }
+
+    SECTION("A velocity and a pressure in three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const Fields<3> fields = divergence_conforming<3>(
+            {KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+             KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+             KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})});
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(mixed_rows_match_petsc<3>(fields, elements,
+                                          each_with_itself_and_last(4), "aij"));
+    }
+
+    SECTION("Fields whose functions the ranks cut at different places")
+    {
+        const Fields<2> fields{space(0), space(2), space(1)};
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(mixed_rows_match_petsc<2>(
+            fields, elements, {{1, 2}, {0, 1}, {2, 2}, {1, 0}}, "aij"));
+
+        // A field without a pair, between two that have some: its rows
+        // have no piece
+        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
+                                          {{0, 0}, {2, 0}, {2, 2}}, "aij"));
+    }
+
+    SECTION("One element per rank in one direction")
+    {
+        // Degrees 3 and 2, whose functions span several ranks
+        const Fields<1> fields = divergence_conforming<1>({uniform(2, size)});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(mixed_rows_match_petsc<1>(
+            fields, elements, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}, "aij"));
+    }
+
+    SECTION("In a matrix of another type, through PETSc")
+    {
+        const Fields<2> fields{space(0), space(2), space(1)};
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(mixed_rows_match_petsc<2>(
+            fields, elements, {{1, 2}, {0, 1}, {2, 2}, {1, 0}}, "baij"));
+    }
+}
+
+TEST_CASE("A matrix gives the blocks that it has, and refuses the others",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // The pairs and the blocks are replicated data, so every rank throws
+    // alike
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+    const MixedFunctionSpace<2> mixed({space(0), space(2), space(1)}, elements);
+
+    SECTION("Pairs that a space of three fields cannot have")
+    {
+        REQUIRE_THROWS_AS(Matrix(mixed, Pairs{{0, 0}, {0, 3}}),
+                          std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(mixed, Pairs{{3, 0}}), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(mixed, Pairs{{-1, 0}}), std::invalid_argument);
+        REQUIRE_THROWS_AS(Matrix(mixed, Pairs{{1, 1}, {0, -1}}),
+                          std::invalid_argument);
+    }
+
+    SECTION("A pair listed twice")
+    {
+        REQUIRE_THROWS_AS(Matrix(mixed, Pairs{{0, 1}, {1, 0}, {0, 1}}),
+                          std::invalid_argument);
+    }
+
+    SECTION("The blocks of a matrix of several fields")
+    {
+        Matrix matrix(mixed, Pairs{{2, 2}, {0, 1}});
+
+        // A block has the sizes of its two fields
+        REQUIRE(matrix.block(0, 1).num_rows()
+                == mixed.field(0).index_map().num_global());
+        REQUIRE(matrix.block(0, 1).num_columns()
+                == mixed.field(1).index_map().num_global());
+        REQUIRE(matrix.block(2, 2).num_rows()
+                == mixed.field(2).index_map().num_global());
+
+        // A pair gives no block to the same fields the other way
+        REQUIRE_THROWS_AS(matrix.block(1, 0), std::invalid_argument);
+        REQUIRE_THROWS_AS(matrix.block(0, 0), std::invalid_argument);
+        REQUIRE_THROWS_AS(matrix.block(0, 3), std::invalid_argument);
+        REQUIRE_THROWS_AS(matrix.block(-1, 1), std::invalid_argument);
+
+        // A matrix of several blocks is not taken for one of them
+        REQUIRE_THROWS_AS(MatrixBlock(matrix), std::invalid_argument);
+    }
+
+    SECTION("A matrix of several fields with one block, or with none")
+    {
+        Matrix single(mixed, Pairs{{1, 2}});
+        Matrix empty(mixed, Pairs{});
+
+        REQUIRE(MatrixBlock(single).num_rows()
+                == mixed.field(1).index_map().num_global());
+        REQUIRE(MatrixBlock(single).num_columns()
+                == mixed.field(2).index_map().num_global());
+        REQUIRE_THROWS_AS(MatrixBlock(empty), std::invalid_argument);
+        REQUIRE_THROWS_AS(empty.block(0, 0), std::invalid_argument);
+    }
+
+    SECTION("The block of a matrix of two spaces")
+    {
+        const FunctionSpace<2> rows(space(1), elements);
+        const FunctionSpace<2> columns(space(0), elements);
+
+        Matrix matrix(rows, columns);
+
+        REQUIRE(matrix.block(0, 0).num_rows() == rows.index_map().num_global());
+        REQUIRE(MatrixBlock(matrix).num_columns()
+                == columns.index_map().num_global());
+        REQUIRE_THROWS_AS(matrix.block(0, 1), std::invalid_argument);
+        REQUIRE_THROWS_AS(matrix.block(1, 0), std::invalid_argument);
     }
 }
 
