@@ -101,28 +101,6 @@ bool has_mumps()
     return has == PETSC_TRUE;
 }
 
-/// @brief Leaves MUMPS three times the workspace that it estimates, while
-///        it lives. MUMPS delays the pivots that it finds too small, of
-///        which a matrix with zeros on its diagonal has many, and the room
-///        that it leaves for them by default, a fifth of its estimate, is
-///        too little on some partitions: the factorization then fails for
-///        lack of workspace
-struct LargerWorkspace
-{
-    LargerWorkspace()
-    {
-        check(PetscOptionsSetValue(nullptr, "-mat_mumps_icntl_14", "200"));
-    }
-
-    ~LargerWorkspace()
-    {
-        check(PetscOptionsClearValue(nullptr, "-mat_mumps_icntl_14"));
-    }
-
-    LargerWorkspace(const LargerWorkspace&) = delete;
-    LargerWorkspace& operator=(const LargerWorkspace&) = delete;
-};
-
 /// @brief Reduces a condition over the ranks: true when it holds on all
 bool on_every_rank(bool condition)
 {
@@ -546,14 +524,11 @@ Errors errors_of(
     matrix.finalize();
     load.finalize();
 
-    // The option is read when the matrix is factorized, in the first solve,
-    // and cleared when the block ends, also if the solve throws
-    {
-        const LargerWorkspace workspace;
-
-        LinearSolver solver(matrix);
-        solver.solve(load, solution);
-    }
+    // The matrix has zeros on the diagonal of the pressure, so MUMPS delays
+    // many pivots: on some partitions the solve fails unless the solver
+    // leaves it more workspace than its default
+    LinearSolver solver(matrix);
+    solver.solve(load, solution);
 
     solution.update_ghosts();
 
