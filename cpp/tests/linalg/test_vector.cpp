@@ -13,6 +13,9 @@
 #include <iguanax/linalg/vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
+#include <iguanax/spaces/divergence_conforming.hpp>
+#include <iguanax/spaces/function_space.hpp>
+#include <iguanax/spaces/mixed_function_space.hpp>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <Eigen/Core>
@@ -32,11 +36,14 @@
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
+using iguanax::divergence_conforming;
 using iguanax::DofMap;
 using iguanax::FunctionPartition;
+using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::IndexMap;
 using iguanax::KnotVector;
+using iguanax::MixedFunctionSpace;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
@@ -180,6 +187,91 @@ bool counts_elements(const Vector& vector,
     check(VecRestoreArrayRead(vector.vec(), &owned));
 
     return match;
+}
+
+/// @brief Whether the values added to the block of each field of the vector
+///        of a space of several land at the functions of that field, and
+///        nowhere else. For each field, every rank adds a value that tells
+///        the field to each function of each of its elements, some of which
+///        belong to other ranks: to the block of the field in a vector of
+///        the space, in a duplicate of it, and to the vector of the field
+///        alone. The values that a rank owns of the field are those of the
+///        field alone, where the space puts its functions: after those that
+///        the rank owns of the fields before. The values of the other
+///        fields stay zero
+template<int d>
+bool blocks_match_fields(const std::vector<std::array<KnotVector, d>>& fields,
+                         const CartesianPartition<d>& elements)
+{
+    const MixedFunctionSpace<d> mixed(fields, elements);
+    const int num_fields = mixed.num_fields();
+
+    bool match = true;
+
+    // Loop over the fields f
+    for (int f = 0; f < num_fields; ++f) {
+        const FunctionSpace<d>& field = mixed.field(f);
+
+        Vector of_all(mixed);
+        Vector duplicate = of_all.duplicate();
+        Vector alone(field.index_map());
+
+        Eigen::VectorXd values;
+
+        // Loop over the elements e of the rank
+        for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+            const std::span<const std::int32_t> dofs = field.dofs_on(e);
+
+            values.setConstant(std::ssize(dofs), f + 1.0);
+
+            of_all.block(f).add(dofs, values);
+            duplicate.block(f).add(dofs, values);
+            VectorBlock(alone).add(dofs, values);
+        }
+
+        of_all.finalize();
+        duplicate.finalize();
+        alone.finalize();
+
+        match =
+            match
+            && of_all.block(f).num_global() == field.index_map().num_global()
+            && duplicate.block(f).num_global()
+                   == field.index_map().num_global();
+
+        const PetscScalar* held = nullptr;
+        const PetscScalar* held_by_duplicate = nullptr;
+        const PetscScalar* expected = nullptr;
+        check(VecGetArrayRead(of_all.vec(), &held));
+        check(VecGetArrayRead(duplicate.vec(), &held_by_duplicate));
+        check(VecGetArrayRead(alone.vec(), &expected));
+
+        // Place of the values that the rank owns of each field
+        std::int32_t first_owned = 0;
+
+        // Loop over the fields g
+        for (int g = 0; g < num_fields; ++g) {
+            const std::int32_t num_owned =
+                mixed.field(g).index_map().num_owned();
+
+            // Loop over the functions r of field g that the rank owns
+            for (std::int32_t r = 0; r < num_owned; ++r) {
+                const double value = (g == f) ? expected[r] : 0.0;
+
+                match = match && (g != f || value >= f + 1.0)
+                        && held[first_owned + r] == value
+                        && held_by_duplicate[first_owned + r] == value;
+            }
+
+            first_owned += num_owned;
+        }
+
+        check(VecRestoreArrayRead(alone.vec(), &expected));
+        check(VecRestoreArrayRead(duplicate.vec(), &held_by_duplicate));
+        check(VecRestoreArrayRead(of_all.vec(), &held));
+    }
+
+    return on_every_rank(match);
 }
 
 } // namespace
@@ -479,4 +571,124 @@ TEST_CASE("Ones added on every element count the elements of each function",
     check(VecNorm(untouched.vec(), NORM_INFINITY, &largest));
 
     REQUIRE(largest == 0.0);
+}
+
+TEST_CASE("The values added to a block of the vector of several fields land "
+          "at the functions of its field",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    SECTION("A velocity and a pressure in two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(blocks_match_fields<2>(divergence_conforming<2>(space()),
+                                       elements));
+    }
+
+    SECTION("A velocity and a pressure in three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(blocks_match_fields<3>(
+            divergence_conforming<3>(
+                {KnotVector(2,
+                            {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+                 KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+                 KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})}),
+            elements));
+    }
+
+    SECTION("One element per rank in one direction")
+    {
+        // Degrees 3 and 2, whose functions span several ranks
+        std::vector<double> knots(3, 0.0);
+
+        for (int e = 1; e < size; ++e) {
+            knots.push_back(static_cast<double>(e));
+        }
+
+        knots.insert(knots.end(), 3, static_cast<double>(size));
+
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(blocks_match_fields<1>(
+            divergence_conforming<1>({KnotVector(2, knots)}), elements));
+    }
+}
+
+TEST_CASE("A vector gives the blocks that it has, and refuses the others",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // The blocks are replicated data, so every rank throws alike
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+
+    SECTION("The vector of a space of three fields")
+    {
+        const MixedFunctionSpace<2> mixed(divergence_conforming<2>(space()),
+                                          elements);
+
+        Vector vector(mixed);
+        Vector duplicate = vector.duplicate();
+
+        REQUIRE(vector.block(0).num_global()
+                == mixed.field(0).index_map().num_global());
+        REQUIRE(vector.block(2).num_global()
+                == mixed.field(2).index_map().num_global());
+        REQUIRE(duplicate.block(1).num_global()
+                == mixed.field(1).index_map().num_global());
+
+        REQUIRE_THROWS_AS(vector.block(3), std::invalid_argument);
+        REQUIRE_THROWS_AS(vector.block(-1), std::invalid_argument);
+        REQUIRE_THROWS_AS(duplicate.block(3), std::invalid_argument);
+
+        // A vector of several blocks is not taken for one of them
+        REQUIRE_THROWS_AS(VectorBlock(vector), std::invalid_argument);
+        REQUIRE_THROWS_AS(VectorBlock(duplicate), std::invalid_argument);
+    }
+
+    SECTION("The vector of a space of one field")
+    {
+        const MixedFunctionSpace<2> mixed({space()}, elements);
+
+        Vector vector(mixed);
+
+        REQUIRE(VectorBlock(vector).num_global()
+                == mixed.index_map().num_global());
+        REQUIRE_THROWS_AS(vector.block(1), std::invalid_argument);
+    }
+
+    SECTION("The vector of an index map")
+    {
+        const IndexMap map =
+            FunctionPartition<2>(space(), elements).index_map();
+
+        Vector vector(map);
+
+        REQUIRE(vector.block(0).num_global() == map.num_global());
+        REQUIRE(VectorBlock(vector).num_global() == map.num_global());
+        REQUIRE_THROWS_AS(vector.block(1), std::invalid_argument);
+        REQUIRE_THROWS_AS(vector.block(-1), std::invalid_argument);
+    }
 }
