@@ -40,7 +40,10 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
     const MultiIndex& end,
     const Quadrature<d>& quadrature,
     std::vector<BilinearTerm<d>> terms)
-    : terms_(std::move(terms)), begin_(begin), num_orders_(1)
+    : terms_(std::move(terms)),
+      begin_(begin),
+      num_orders_(1),
+      num_trial_functions_(1)
 {
     assert(!terms_.empty());
 
@@ -75,6 +78,7 @@ SeparableBilinearForm<d>::SeparableBilinearForm(
 
         num_test_[k] = knot_vector.num_active();
         num_trial_[k] = trial_knot_vector.num_active();
+        num_trial_functions_ *= trial_knot_vector.num_functions();
 
         // Test functions active on the box, from the first one active on
         // its first element to the last one active on its last element, and

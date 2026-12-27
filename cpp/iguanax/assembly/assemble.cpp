@@ -80,11 +80,15 @@ void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
               MatrixBlock matrix)
 {
-    // The size is the same on every rank, so that all of them throw alike
-    if (matrix.num_rows() != test.index_map().num_global()) {
+    // The sizes are the same on every rank, so that all of them throw
+    // alike. The columns are checked against the form, the only one here to
+    // know the trial space: a row added to a block of other columns would
+    // be written past its nonzeros
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != form.num_trial_functions()) {
         throw std::invalid_argument(
             "assemble: "
-            "the block must have the rows of the test space");
+            "the block must have the sizes of the two spaces");
     }
 
     const auto [begin, end] = test.owned_functions();

@@ -7,6 +7,7 @@
 #define IGUANAX_FORMS_SEPARABLE_BILINEAR_FORM_HPP
 
 #include <array>
+#include <cstdint>
 #include <vector>
 
 #include <Eigen/Core>
@@ -150,6 +151,13 @@ public:
      */
     void row_of(const MultiIndex& function, std::vector<double>& values) const;
 
+    /// @brief Number of trial functions on the whole grid: the columns of
+    ///        the matrix of the form, which every rank knows alike
+    std::int64_t num_trial_functions() const noexcept
+    {
+        return num_trial_functions_;
+    }
+
 private:
     /**
      * @brief Integrals of a direction on one of its elements, for a pair of
@@ -203,6 +211,9 @@ private:
     /// @brief Number of trial functions active on an element in each
     ///        direction, p'_k + 1
     std::array<Eigen::Index, d> num_trial_;
+
+    /// @brief Number of trial functions on the whole grid
+    std::int64_t num_trial_functions_;
 
     /// @brief Integrals of each direction: element after element, test
     ///        order after test order and trial order after trial order,

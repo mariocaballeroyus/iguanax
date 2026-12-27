@@ -105,7 +105,7 @@ void assemble(const SeparableBilinearForm<d>& form,
  *        in a matrix, to which their own matrix converts
  *
  * @throws std::invalid_argument If the block has not the rows of the test
- *         space
+ *         space, or the columns of the trial space of the form
  *
  * @pre @p form was built on @p test and on one trial space, and @p matrix
  *      is the block of those two: the sizes do not tell two spaces of equal
