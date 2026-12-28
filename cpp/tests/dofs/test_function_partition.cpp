@@ -5,6 +5,7 @@
 
 #include <iguanax/dofs/function_partition.hpp>
 #include <iguanax/dofs/index_map.hpp>
+#include <iguanax/dofs/pattern.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/vector.hpp>
@@ -27,6 +28,7 @@ using iguanax::CartesianPartition;
 using iguanax::FunctionPartition;
 using iguanax::IndexMap;
 using iguanax::KnotVector;
+using iguanax::Pattern;
 using iguanax::Vector;
 
 namespace
@@ -265,7 +267,7 @@ bool stencils_match(const std::array<KnotVector, d>& row_knots,
             }
         }
 
-        rows.stencil_of(owned_row, columns, {}, stencil);
+        rows.stencil_of(owned_row, columns, Pattern::elements, {}, stencil);
         std::ranges::sort(stencil);
 
         match = std::ranges::equal(stencil, expected);
@@ -327,8 +329,8 @@ bool shifted_stencils_match(const std::array<KnotVector, d>& row_knots,
 
     // Loop over the rows that the rank owns
     for (std::int32_t row = 0; match && row < num_owned; ++row) {
-        rows.stencil_of(row, columns, {}, stencil);
-        rows.stencil_of(row, columns, shifts, shifted);
+        rows.stencil_of(row, columns, Pattern::elements, {}, stencil);
+        rows.stencil_of(row, columns, Pattern::elements, shifts, shifted);
 
         match = shifted.size() == stencil.size();
 

@@ -5,6 +5,7 @@
 
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/dofs/pattern.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
@@ -45,6 +46,7 @@ using iguanax::KnotVector;
 using iguanax::Matrix;
 using iguanax::MatrixBlock;
 using iguanax::MixedFunctionSpace;
+using iguanax::Pattern;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 
@@ -476,7 +478,8 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
     for (int pass = 0; pass < 3; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            rows.stencil_of(row - first_row, columns, {}, stencil);
+            rows.stencil_of(row - first_row, columns, Pattern::elements, {},
+                            stencil);
 
             const PetscInt num_columns = static_cast<PetscInt>(stencil.size());
 
@@ -550,8 +553,8 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
     for (int pass = 0; pass < 2; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            function_space.stencil_of(row - first_row, function_space, {},
-                                      stencil);
+            function_space.stencil_of(row - first_row, function_space,
+                                      Pattern::elements, {}, stencil);
             values.resize(stencil.size());
 
             // Loop over the columns c of the stencil
@@ -583,7 +586,8 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
 
     // Loop over the rows that the rank owns
     for (PetscInt row = first_row; row < last_row; ++row) {
-        function_space.stencil_of(row - first_row, function_space, {}, stencil);
+        function_space.stencil_of(row - first_row, function_space,
+                                  Pattern::elements, {}, stencil);
 
         const bool was_zeroed = (row - first_row) % 2 == 0;
 
@@ -873,7 +877,7 @@ bool mixed_rows_match_petsc(const Fields<d>& fields,
 
             // Loop over the rows r of field f that the rank owns
             for (std::int32_t r = 0; r < rows.index_map().num_owned(); ++r) {
-                rows.stencil_of(r, columns, {}, stencil);
+                rows.stencil_of(r, columns, Pattern::elements, {}, stencil);
 
                 const PetscInt row = numbering.of_field[f][first_owned + r];
                 const PetscInt num_columns =

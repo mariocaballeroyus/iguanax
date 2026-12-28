@@ -7,6 +7,7 @@
 #define IGUANAX_DOFS_FUNCTION_PARTITION_HPP
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -14,6 +15,7 @@
 #include <mpi.h>
 
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/dofs/pattern.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 
@@ -134,11 +136,19 @@ public:
 
     /**
      * @brief Stencil of a function that the calling rank owns: the
-     *        functions of another space that share an element with it
+     *        functions of another space that a pattern pairs with it
      *
-     * In each direction they are consecutive, from the first function of
-     * the other space active on the first element of the support to the
-     * last one active on its last element
+     * The functions that share an element with it come first. In each
+     * direction they are consecutive, from the first function of the other
+     * space active on the first element of the support to the last one
+     * active on its last element
+     *
+     * With Pattern::faces the stencil goes on with the functions active on
+     * an element that shares a face with one of the support, and on none
+     * of the support: for each direction k in order, those of the element
+     * before the support along k and then those of the element after it,
+     * where the grid goes on, each with the functions above in the other
+     * directions
      *
      * A shift per rank can be added to the index of each function, that of
      * the rank that owns it, which numbers the functions among those of
@@ -148,22 +158,28 @@ public:
      * @param row Number of the function among those that the calling rank
      *        owns, in the order of their global indices
      * @param columns Partition of the functions of the other space
+     * @param pattern Pairs of functions that the stencil takes
      * @param shifts What is added to the index of a function of the
      *        stencil, for each rank that may own it, or nothing when it is
      *        empty
      * @param stencil Global index of each function of the stencil, plus
-     *        the shift of its owner, with direction 0 fastest. It is
-     *        resized when necessary
+     *        the shift of its owner. The functions that share an element
+     *        with the row run with direction 0 fastest, and so do those of
+     *        each element before or after its support. It is resized when
+     *        necessary
+     * @return Number of functions that share an element with the row,
+     *         which the stencil lists first
      *
      * @pre @p row lies in [0, number of functions that the calling rank
      *      owns)
      * @pre @p columns partitions its functions after the same elements
      * @pre @p shifts is empty, or has one value per rank
      */
-    void stencil_of(std::int32_t row,
-                    const FunctionPartition& columns,
-                    std::span<const std::int64_t> shifts,
-                    std::vector<std::int64_t>& stencil) const;
+    std::size_t stencil_of(std::int32_t row,
+                           const FunctionPartition& columns,
+                           Pattern pattern,
+                           std::span<const std::int64_t> shifts,
+                           std::vector<std::int64_t>& stencil) const;
 
 private:
     /// @brief Communicator among whose ranks the functions are partitioned

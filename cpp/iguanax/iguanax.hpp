@@ -15,6 +15,7 @@
 #include "iguanax/dofs/dof_map.hpp"
 #include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/dofs/pattern.hpp"
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/bilinear_term.hpp"
 #include "iguanax/forms/linear_form.hpp"

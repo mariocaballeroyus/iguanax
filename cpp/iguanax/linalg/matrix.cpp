@@ -244,7 +244,8 @@ void Matrix::create(const IndexMap& row_map,
                 const std::array<std::int64_t, 2> owned =
                     columns.index_map().owned_range();
 
-                row_fields[f]->stencil_of(r_f, columns, {}, stencil);
+                row_fields[f]->stencil_of(r_f, columns, Pattern::elements, {},
+                                          stencil);
 
                 PetscInt num_own = 0;
 
@@ -304,7 +305,8 @@ void Matrix::create(const IndexMap& row_map,
                 const std::size_t g =
                     static_cast<std::size_t>(coupled[pair][1]);
 
-                row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
+                row_fields[f]->stencil_of(r_f, *column_fields[g],
+                                          Pattern::elements, shifts[g],
                                           stencil);
 
                 assert(piece_off_diagonal[piece] > 0
@@ -409,7 +411,8 @@ void Matrix::create(const IndexMap& row_map,
                     const std::size_t g =
                         static_cast<std::size_t>(coupled[pair][1]);
 
-                    row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
+                    row_fields[f]->stencil_of(r_f, *column_fields[g],
+                                              Pattern::elements, shifts[g],
                                               stencil);
 
                     places_begin_[piece] = std::ssize(columns_);
@@ -486,7 +489,8 @@ void Matrix::create(const IndexMap& row_map,
                             static_cast<std::size_t>(coupled[pair][1]);
 
                         row_fields[f]->stencil_of(r_f, *column_fields[g],
-                                                  shifts[g], stencil);
+                                                  Pattern::elements, shifts[g],
+                                                  stencil);
 
                         // Columns of the row in each block. Those of the
                         // diagonal one are met in order, and those of the

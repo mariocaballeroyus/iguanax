@@ -6,6 +6,7 @@
 #include <iguanax/dofs/dof_map.hpp>
 #include <iguanax/dofs/function_partition.hpp>
 #include <iguanax/dofs/index_map.hpp>
+#include <iguanax/dofs/pattern.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/spaces/function_space.hpp>
@@ -28,6 +29,7 @@ using iguanax::FunctionPartition;
 using iguanax::FunctionSpace;
 using iguanax::IndexMap;
 using iguanax::KnotVector;
+using iguanax::Pattern;
 
 namespace
 {
@@ -129,8 +131,9 @@ bool stencils_match(const FunctionSpace<d>& rows,
     bool match = true;
 
     for (std::int32_t r = 0; match && r < num_rows; ++r) {
-        rows.stencil_of(r, columns, {}, stencil);
-        row_functions.stencil_of(r, column_functions, {}, expected);
+        rows.stencil_of(r, columns, Pattern::elements, {}, stencil);
+        row_functions.stencil_of(r, column_functions, Pattern::elements, {},
+                                 expected);
 
         match = stencil == expected;
     }
