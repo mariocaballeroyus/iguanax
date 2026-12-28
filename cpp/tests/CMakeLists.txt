@@ -2,6 +2,7 @@ add_executable(iguanax_tests
     main.cpp
     assembly/test_assemble.cpp
     assembly/test_darcy.cpp
+    assembly/test_stokes.cpp
     basis/test_bspline.cpp
     basis/test_bspline_table.cpp
     basis/test_tensor_bspline.cpp
