@@ -403,6 +403,122 @@ bool largest_num_local_matches(const std::array<KnotVector, d>& knots,
     return on_every_rank(functions.largest_num_local() == largest);
 }
 
+/// @brief Whether the calling rank holds the functions that are active, in
+///        each direction, on one of its elements or on the element just
+///        after them, in the order of their multi-indices with direction 0
+///        fastest, and with them every function of the elements just after
+///        its own across a face
+template<int d>
+bool layer_is_held(const std::array<KnotVector, d>& knots,
+                   const CartesianPartition<d>& elements)
+{
+    const int size = num_ranks();
+    const IndexMap map = FunctionPartition<d>(knots, elements).index_map();
+    const std::span<const std::int64_t> global = map.local_to_global();
+    const auto [begin, end] = elements.owned_box();
+
+    std::array<int, d> functions_in;
+    std::array<int, d> elements_in;
+    int num_functions = 1;
+    int num_elements = 1;
+
+    for (int k = 0; k < d; ++k) {
+        functions_in[k] = knots[k].num_functions();
+        elements_in[k] = knots[k].num_elements();
+        num_functions *= functions_in[k];
+        num_elements *= elements_in[k];
+    }
+
+    // Global index of every function, numbered one by one: the ranks in
+    // order, each with the functions whose last element it owns
+    std::vector<std::int64_t> index_of(num_functions);
+    std::int64_t next = 0;
+
+    // Loop over the ranks
+    for (int rank = 0; rank < size; ++rank) {
+        // Loop over the functions i, keeping those that the rank owns
+        for (int i = 0; i < num_functions; ++i) {
+            const std::array<int, d> function = multi_index<d>(i, functions_in);
+
+            if (owner_of<d>(function, knots, elements) == rank) {
+                index_of[i] = next++;
+            }
+        }
+    }
+
+    // The functions that the rank holds, looked for one by one: in each
+    // direction, one of its elements or the one after them has the function
+    std::size_t l = 0;
+    bool match = true;
+
+    // Loop over the functions i
+    for (int i = 0; i < num_functions; ++i) {
+        const std::array<int, d> function = multi_index<d>(i, functions_in);
+        bool held = true;
+
+        // Loop over the directions k
+        for (int k = 0; k < d; ++k) {
+            const int last = std::min(end[k], elements_in[k] - 1);
+            const int num_active = knots[k].num_active();
+            bool active = false;
+
+            // Loop over the elements e_k of the rank and the one after them
+            for (int e_k = begin[k]; e_k <= last; ++e_k) {
+                const int first = knots[k].first_active(e_k);
+
+                active = active
+                         || (first <= function[k]
+                             && function[k] < first + num_active);
+            }
+
+            held = held && active;
+        }
+
+        if (held) {
+            match = match && l < global.size() && global[l] == index_of[i];
+            ++l;
+        }
+    }
+
+    match = match && l == global.size();
+
+    // Loop over the elements e of the grid, keeping those just after the
+    // elements of the rank across a face: past its box in one direction and
+    // inside it in the others. The rank holds every function of theirs
+    for (int e = 0; e < num_elements; ++e) {
+        const std::array<int, d> element = multi_index<d>(e, elements_in);
+        int num_after = 0;
+        bool beside = true;
+
+        for (int k = 0; k < d; ++k) {
+            if (element[k] == end[k]) {
+                ++num_after;
+            }
+            else {
+                beside =
+                    beside && begin[k] <= element[k] && element[k] < end[k];
+            }
+        }
+
+        if (num_after != 1 || !beside) {
+            continue;
+        }
+
+        // Loop over the functions i, keeping those active on the element
+        for (int i = 0; i < num_functions; ++i) {
+            const std::array<int, d> function = multi_index<d>(i, functions_in);
+
+            if (is_active_on<d>(element, function, knots)) {
+                match =
+                    match
+                    && std::ranges::find(global, index_of[i]) != global.end();
+            }
+        }
+    }
+
+    return on_every_rank(match);
+}
+
 } // namespace
 
 TEST_CASE("Each function belongs to the rank of the last element of its "
@@ -671,6 +787,112 @@ TEST_CASE("The ghost functions of a rank receive the values of their owners",
 
         REQUIRE(on_every_rank(ghosts_match_owners(map)));
     }
+}
+
+TEST_CASE("A rank holds the functions of its elements and of the elements "
+          "just after them",
+          "[function_partition]")
+{
+    const int size = num_ranks();
+
+    SECTION("In two directions")
+    {
+        const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+            {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        REQUIRE(layer_is_held<2>(
+            space(),
+            CartesianPartition<2>(MPI_COMM_WORLD, {5, 3}, grids.at(size))));
+
+        // Also with every rank along direction 1, one element each
+        if (size == 3) {
+            REQUIRE(layer_is_held<2>(
+                space(),
+                CartesianPartition<2>(MPI_COMM_WORLD, {5, 3}, {1, 3})));
+        }
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const std::array<KnotVector, 3> knots{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids_3d{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        REQUIRE(layer_is_held<3>(
+            knots, CartesianPartition<3>(MPI_COMM_WORLD, {4, 3, 2},
+                                         grids_3d.at(size))));
+    }
+
+    SECTION("On one element per rank, with functions that span four of them")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degree 3 on 8 elements
+        const KnotVector knots(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+                                   6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
+
+        REQUIRE(layer_is_held<1>(
+            {knots}, CartesianPartition<1>(MPI_COMM_WORLD, {8}, {size})));
+    }
+}
+
+TEST_CASE("The element after those of a rank adds as many functions as the "
+          "knot between them has multiplicity, and none where the grid ends",
+          "[function_partition]")
+{
+    const int size = num_ranks();
+
+    // Degree 2 on two elements per rank, with the breakpoints at the
+    // integers. The knot after the elements of a rank is double, triple or
+    // simple, one after another from the first rank. A triple knot leaves
+    // no function shared by the two elements beside it
+    const std::array<int, 3> multiplicities{2, 3, 1};
+    std::vector<double> values(3, 0.0);
+
+    // Loop over the breakpoints b inside the domain: an even one ends the
+    // elements of rank b / 2 - 1, and an odd one lies between them
+    for (int b = 1; b < 2 * size; ++b) {
+        const int times = b % 2 == 0 ? multiplicities[(b / 2 - 1) % 3] : 1;
+
+        values.insert(values.end(), times, static_cast<double>(b));
+    }
+
+    values.insert(values.end(), 3, static_cast<double>(2 * size));
+
+    const KnotVector knots(2, values);
+    const CartesianPartition<1> elements(MPI_COMM_WORLD, {2 * size}, {size});
+    const IndexMap map = FunctionPartition<1>({knots}, elements).index_map();
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    // Functions active on the elements of the rank, and those that the
+    // element after them adds
+    const auto [begin, end] = elements.owned_box();
+    const int of_elements =
+        knots.element_span(end[0] - 1) - knots.first_active(begin[0]) + 1;
+    const int added = end[0] == 2 * size ? 0 : multiplicities[rank % 3];
+
+    REQUIRE(on_every_rank(map.num_local() == of_elements + added));
+    REQUIRE(layer_is_held<1>({knots}, elements));
 }
 
 TEST_CASE("The stencil of a function is the functions that share an element "
