@@ -5,6 +5,7 @@
 
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/dofs/pattern.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
@@ -45,6 +46,7 @@ using iguanax::KnotVector;
 using iguanax::Matrix;
 using iguanax::MatrixBlock;
 using iguanax::MixedFunctionSpace;
+using iguanax::Pattern;
 using iguanax::Quadrature;
 using iguanax::TensorBSpline;
 
@@ -207,16 +209,172 @@ std::vector<std::array<int, d>> functions_by_global_index(
     return functions;
 }
 
+/// @brief Number of elements that two functions share: in each direction,
+///        from the later of their first elements to the earlier of their
+///        last ones
+template<int d>
+int num_shared_elements(const std::array<KnotVector, d>& row_knots,
+                        const std::array<int, d>& i,
+                        const std::array<KnotVector, d>& column_knots,
+                        const std::array<int, d>& j)
+{
+    int shared = 1;
+
+    for (int k = 0; k < d; ++k) {
+        const int first = std::max(row_knots[k].first_element(i[k]),
+                                   column_knots[k].first_element(j[k]));
+        const int last = std::min(row_knots[k].last_element(i[k]),
+                                  column_knots[k].last_element(j[k]));
+
+        shared *= std::max(0, last - first + 1);
+    }
+
+    return shared;
+}
+
+/// @brief Number of pairs of elements that share a face, the first with a
+///        function active on it and the second with another: for each
+///        direction, the elements of the first function with the element
+///        after them, or the one before them, among those of the second, by
+///        the elements that the two share in the other directions
+template<int d>
+int num_face_pairs(const std::array<KnotVector, d>& row_knots,
+                   const std::array<int, d>& i,
+                   const std::array<KnotVector, d>& column_knots,
+                   const std::array<int, d>& j)
+{
+    std::array<int, d> shared;
+    std::array<int, d> beside;
+
+    for (int k = 0; k < d; ++k) {
+        const int row_first = row_knots[k].first_element(i[k]);
+        const int row_last = row_knots[k].last_element(i[k]);
+        const int column_first = column_knots[k].first_element(j[k]);
+        const int column_last = column_knots[k].last_element(j[k]);
+
+        // Elements of the row among those of the column: as they are, moved
+        // one element forward, and moved one element back
+        const int same = std::min(row_last, column_last)
+                         - std::max(row_first, column_first) + 1;
+        const int after = std::min(row_last + 1, column_last)
+                          - std::max(row_first + 1, column_first) + 1;
+        const int before = std::min(row_last - 1, column_last)
+                           - std::max(row_first - 1, column_first) + 1;
+
+        shared[k] = std::max(0, same);
+        beside[k] = std::max(0, after) + std::max(0, before);
+    }
+
+    int pairs = 0;
+
+    // Loop over the directions k of the faces
+    for (int k = 0; k < d; ++k) {
+        int across = beside[k];
+
+        for (int l = 0; l < d; ++l) {
+            if (l != k) {
+                across *= shared[l];
+            }
+        }
+
+        pairs += across;
+    }
+
+    return pairs;
+}
+
+/// @brief Number, among the elements that the calling rank lists, of the
+///        element after each of its own in each direction, or -1 where the
+///        grid ends: one of its own, or one of the layer that it lists after
+///        them for that direction
+template<int d>
+std::vector<std::array<std::int32_t, d>> elements_after(
+    const CartesianPartition<d>& elements)
+{
+    const auto [begin, end] = elements.owned_box();
+    const std::int32_t num_owned = elements.num_owned();
+
+    // Elements of the rank in each direction, and first element of the layer
+    // of each direction: the layers follow the elements of the rank, one
+    // for each direction where the grid goes on
+    std::array<std::int32_t, d> width;
+    std::array<std::int32_t, d> first_of_layer;
+    std::int32_t num_listed = num_owned;
+
+    for (int k = 0; k < d; ++k) {
+        width[k] = end[k] - begin[k];
+        first_of_layer[k] = num_listed;
+
+        if (end[k] < elements.num_elements(k)) {
+            num_listed += num_owned / width[k];
+        }
+    }
+
+    std::vector<std::array<std::int32_t, d>> after(num_owned);
+
+    // Loop over the elements e of the rank, with direction 0 fastest
+    for (std::int32_t e = 0; e < num_owned; ++e) {
+        // Place of the element in the box of the rank
+        std::array<std::int32_t, d> place;
+        std::int32_t rest = e;
+
+        for (int k = 0; k < d; ++k) {
+            place[k] = rest % width[k];
+            rest /= width[k];
+        }
+
+        // Loop over the directions k
+        for (int k = 0; k < d; ++k) {
+            // Place of the element among those with its index in direction
+            // k, with the lowest of the other directions fastest, and
+            // elements of the rank between it and the one after it along k
+            std::int32_t place_across = 0;
+            std::int32_t stride_across = 1;
+            std::int32_t stride = 1;
+
+            for (int l = 0; l < d; ++l) {
+                if (l < k) {
+                    stride *= width[l];
+                }
+
+                if (l != k) {
+                    place_across += stride_across * place[l];
+                    stride_across *= width[l];
+                }
+            }
+
+            if (place[k] + 1 < width[k]) {
+                after[e][k] = e + stride;
+            }
+            else if (end[k] < elements.num_elements(k)) {
+                after[e][k] = first_of_layer[k] + place_across;
+            }
+            else {
+                after[e][k] = -1;
+            }
+        }
+    }
+
+    return after;
+}
+
 /// @brief Whether the matrix of two spaces on the same elements has a nonzero
-///        in every pair of functions that share an element, and in no other:
-///        every rank adds one in every pair that each of its elements
-///        couples, through the lists of the two spaces, so that every
-///        nonzero must count the elements that its two functions share, at
-///        least one. A pair without a nonzero aborts
+///        in every pair of functions that its pattern pairs, and in no
+///        other: those that share an element and, across the faces, those
+///        active on two elements that share a face. Every rank adds one in
+///        every pair that each of its elements couples, through the lists of
+///        the two spaces. Across the faces it also adds one in every pair of
+///        a function of each of its elements and a function of the element
+///        after it in each direction, one of its own or of the layer that it
+///        lists, both ways. So every nonzero must count the pairs of
+///        elements, the same one or two that share a face, on which its two
+///        functions are active, at least one. A pair without a nonzero
+///        aborts
 template<int d>
 bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
                       const std::array<KnotVector, d>& column_knots,
-                      const CartesianPartition<d>& elements)
+                      const CartesianPartition<d>& elements,
+                      Pattern pattern)
 {
     const FunctionSpace<d> rows(row_knots, elements);
     const FunctionSpace<d> columns(column_knots, elements);
@@ -224,13 +382,16 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
     // A matrix keeps nothing of its spaces: this one outlives the two it is
     // built from
     Matrix matrix(FunctionSpace<d>(row_knots, elements),
-                  FunctionSpace<d>(column_knots, elements));
+                  FunctionSpace<d>(column_knots, elements), pattern);
 
     // No nonzero is allocated beyond those the matrix has
     MatInfo info;
     check(MatGetInfo(matrix.mat(), MAT_GLOBAL_SUM, &info));
 
     bool exact = info.nz_allocated == info.nz_used;
+
+    const std::vector<std::array<std::int32_t, d>> after =
+        elements_after<d>(elements);
 
     // Loop over the elements e of the rank
     for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
@@ -241,6 +402,23 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
             std::ssize(row_dofs), std::ssize(column_dofs));
 
         MatrixBlock(matrix).add(row_dofs, column_dofs, ones);
+
+        if (pattern == Pattern::elements) {
+            continue;
+        }
+
+        // Loop over the directions k: the face between the element and the
+        // one after it belongs to the rank
+        for (int k = 0; k < d; ++k) {
+            if (after[e][k] < 0) {
+                continue;
+            }
+
+            MatrixBlock(matrix).add(row_dofs, columns.dofs_on(after[e][k]),
+                                    ones);
+            MatrixBlock(matrix).add(rows.dofs_on(after[e][k]), column_dofs,
+                                    ones);
+        }
     }
 
     // The ones added to the rows of other ranks reach them here
@@ -280,21 +458,16 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
         for (PetscInt c = 0; c < num_held; ++c) {
             const std::array<int, d>& j = column_functions[held_columns[c]];
 
-            // Elements that the two functions share: in each direction,
-            // from the later of their first elements to the earlier of
-            // their last ones
-            int shared = 1;
+            // Pairs of elements on which the two functions are active: the
+            // elements that they share and, across the faces, the pairs
+            // that share a face
+            int coupled = num_shared_elements<d>(row_knots, i, column_knots, j);
 
-            for (int k = 0; k < d; ++k) {
-                const int first = std::max(row_knots[k].first_element(i[k]),
-                                           column_knots[k].first_element(j[k]));
-                const int last = std::min(row_knots[k].last_element(i[k]),
-                                          column_knots[k].last_element(j[k]));
-
-                shared *= std::max(0, last - first + 1);
+            if (pattern == Pattern::faces) {
+                coupled += num_face_pairs<d>(row_knots, i, column_knots, j);
             }
 
-            exact = exact && shared >= 1 && held[c] == shared;
+            exact = exact && coupled >= 1 && held[c] == coupled;
         }
 
         check(
@@ -435,18 +608,20 @@ bool layer_reaches_rows(const std::array<KnotVector, d>& row_knots,
     return on_every_rank(match);
 }
 
-/// @brief Whether adding whole rows to a matrix of a type is the same as
-///        adding their values through PETSc, at the global columns of their
-///        stencils. Every rank adds to each row it owns a value that tells
-///        the row and the column, to the matrix as a whole row and to a
-///        reference through PETSc: before and after blocks of ones on its
-///        elements, some in rows of other ranks, and once more when the
-///        matrices are finalized
+/// @brief Whether adding whole rows to a matrix of a type and a pattern is
+///        the same as adding their values through PETSc, at the global
+///        columns of the functions that share an element with each. Every
+///        rank adds to each row it owns a value that tells the row and the
+///        column, to the matrix as a whole row and to a reference through
+///        PETSc: before and after blocks of ones on its elements, some in
+///        rows of other ranks, and once more when the matrices are
+///        finalized. The nonzeros across the faces must keep their zeros
 template<int d>
 bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
                       const std::array<KnotVector, d>& column_knots,
                       const CartesianPartition<d>& elements,
-                      const std::string& type)
+                      const std::string& type,
+                      Pattern pattern)
 {
     const FunctionSpace<d> rows(row_knots, elements);
     const FunctionSpace<d> columns(column_knots, elements);
@@ -454,8 +629,8 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
     // A matrix reads its type from the options of PETSc when it is created
     check(PetscOptionsSetValue(nullptr, "-mat_type", type.c_str()));
 
-    Matrix matrix(rows, columns);
-    Matrix reference(rows, columns);
+    Matrix matrix(rows, columns, pattern);
+    Matrix reference(rows, columns, pattern);
 
     check(PetscOptionsClearValue(nullptr, "-mat_type"));
 
@@ -476,7 +651,8 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
     for (int pass = 0; pass < 3; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            rows.stencil_of(row - first_row, columns, {}, stencil);
+            rows.stencil_of(row - first_row, columns, Pattern::elements, {},
+                            stencil);
 
             const PetscInt num_columns = static_cast<PetscInt>(stencil.size());
 
@@ -530,14 +706,16 @@ bool rows_match_petsc(const std::array<KnotVector, d>& row_knots,
 ///        it owns with a one on the diagonal, and adds the rows once more
 ///        with other values. Every row must then hold its whole stencil: in
 ///        a zeroed row the second values, plus one on the diagonal, and in
-///        the others the sum of both
+///        the others the sum of both, with zeros in the functions across
+///        the faces, which a whole row does not write
 template<int d>
 bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
-                          const CartesianPartition<d>& elements)
+                          const CartesianPartition<d>& elements,
+                          Pattern pattern)
 {
     const FunctionSpace<d> function_space(knots, elements);
 
-    Matrix matrix(function_space, function_space);
+    Matrix matrix(function_space, function_space, pattern);
 
     PetscInt first_row = 0;
     PetscInt last_row = 0;
@@ -550,8 +728,8 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
     for (int pass = 0; pass < 2; ++pass) {
         // Loop over the rows that the rank owns
         for (PetscInt row = first_row; row < last_row; ++row) {
-            function_space.stencil_of(row - first_row, function_space, {},
-                                      stencil);
+            function_space.stencil_of(row - first_row, function_space,
+                                      Pattern::elements, {}, stencil);
             values.resize(stencil.size());
 
             // Loop over the columns c of the stencil
@@ -583,7 +761,10 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
 
     // Loop over the rows that the rank owns
     for (PetscInt row = first_row; row < last_row; ++row) {
-        function_space.stencil_of(row - first_row, function_space, {}, stencil);
+        // The functions that share an element with the row come first
+        const std::ptrdiff_t num_shared =
+            static_cast<std::ptrdiff_t>(function_space.stencil_of(
+                row - first_row, function_space, pattern, {}, stencil));
 
         const bool was_zeroed = (row - first_row) % 2 == 0;
 
@@ -596,13 +777,15 @@ bool rows_survive_zeroing(const std::array<KnotVector, d>& knots,
 
         // Loop over the nonzeros c that PETSc holds in the row
         for (PetscInt c = 0; exact && c < num_columns; ++c) {
+            const auto found = std::ranges::find(stencil, columns[c]);
+            const bool is_shared = found - stencil.begin() < num_shared;
             const double first = 1024.0 * (row + 1.0) + (columns[c] + 1.0);
-            const double expected =
+            const double written =
                 was_zeroed ? 2.0 * first + (columns[c] == row ? 1.0 : 0.0)
                            : 3.0 * first;
+            const double expected = is_shared ? written : 0.0;
 
-            exact = std::ranges::find(stencil, columns[c]) != stencil.end()
-                    && held[c] == expected;
+            exact = found != stencil.end() && held[c] == expected;
         }
 
         check(MatRestoreRow(matrix.mat(), row, &num_columns, &columns, &held));
@@ -694,53 +877,39 @@ MixedNumbering<d> number_one_by_one(const Fields<d>& fields,
     return numbering;
 }
 
-/// @brief Number of elements that two functions share: in each direction,
-///        from the later of their first elements to the earlier of their
-///        last ones
-template<int d>
-int num_shared_elements(const std::array<KnotVector, d>& row_knots,
-                        const std::array<int, d>& i,
-                        const std::array<KnotVector, d>& column_knots,
-                        const std::array<int, d>& j)
-{
-    int shared = 1;
-
-    for (int k = 0; k < d; ++k) {
-        const int first = std::max(row_knots[k].first_element(i[k]),
-                                   column_knots[k].first_element(j[k]));
-        const int last = std::min(row_knots[k].last_element(i[k]),
-                                  column_knots[k].last_element(j[k]));
-
-        shared *= std::max(0, last - first + 1);
-    }
-
-    return shared;
-}
-
 /// @brief Whether the matrix of several fields has, for every pair of
 ///        fields listed, a nonzero in every pair of their functions that
-///        share an element, and no other. Every rank adds one in every pair
-///        that each of its elements couples, through the block of the two
-///        fields and their own lists, so that every nonzero must count the
-///        elements that its two functions share, at least one. The rows are
-///        read with their global columns, which are compared with the
-///        functions numbered one by one. A pair without a nonzero aborts
+///        its pattern pairs, and no other: those that share an element and,
+///        across the faces, those active on two elements that share a face.
+///        Every rank adds one in every pair that each of its elements
+///        couples, through the block of the two fields and their own lists,
+///        and across the faces also in every pair of a function of each of
+///        its elements and a function of the element after it in each
+///        direction, both ways. So every nonzero must count the pairs of
+///        elements, the same one or two that share a face, on which its two
+///        functions are active, at least one. The rows are read with their
+///        global columns, which are compared with the functions numbered
+///        one by one. A pair without a nonzero aborts
 template<int d>
 bool mixed_pattern_is_exact(const Fields<d>& fields,
                             const CartesianPartition<d>& elements,
-                            const Pairs& pairs)
+                            const Pairs& pairs,
+                            Pattern pattern)
 {
     const MixedFunctionSpace<d> mixed(fields, elements);
 
     // A matrix keeps nothing of its space: this one outlives the one it is
     // built from
-    Matrix matrix(MixedFunctionSpace<d>(fields, elements), pairs);
+    Matrix matrix(MixedFunctionSpace<d>(fields, elements), pairs, pattern);
 
     // No nonzero is allocated beyond those the matrix has
     MatInfo info;
     check(MatGetInfo(matrix.mat(), MAT_GLOBAL_SUM, &info));
 
     bool exact = info.nz_allocated == info.nz_used;
+
+    const std::vector<std::array<std::int32_t, d>> after =
+        elements_after<d>(elements);
 
     // Loop over the pairs of fields f and g
     for (const auto [f, g] : pairs) {
@@ -758,6 +927,21 @@ bool mixed_pattern_is_exact(const Fields<d>& fields,
                 std::ssize(row_dofs), std::ssize(column_dofs));
 
             block.add(row_dofs, column_dofs, ones);
+
+            if (pattern == Pattern::elements) {
+                continue;
+            }
+
+            // Loop over the directions k: the face between the element and
+            // the one after it belongs to the rank
+            for (int k = 0; k < d; ++k) {
+                if (after[e][k] < 0) {
+                    continue;
+                }
+
+                block.add(row_dofs, columns.dofs_on(after[e][k]), ones);
+                block.add(rows.dofs_on(after[e][k]), column_dofs, ones);
+            }
         }
     }
 
@@ -780,8 +964,8 @@ bool mixed_pattern_is_exact(const Fields<d>& fields,
     for (PetscInt row = first_row; exact && row < last_row; ++row) {
         const MixedFunction<d>& i = numbering.functions[row];
 
-        // Nonzeros that the row must have: the functions that share an
-        // element with its own, in the fields paired with its field
+        // Nonzeros that the row must have: the functions that the pattern
+        // pairs with its own, in the fields paired with its field
         PetscInt num_expected = 0;
 
         // Loop over the functions j of all the fields
@@ -789,11 +973,15 @@ bool mixed_pattern_is_exact(const Fields<d>& fields,
             const bool paired =
                 std::ranges::find(pairs, std::array<int, 2>{i.field, j.field})
                 != pairs.end();
+            int coupled = num_shared_elements<d>(fields[i.field], i.index,
+                                                 fields[j.field], j.index);
 
-            if (paired
-                && num_shared_elements<d>(fields[i.field], i.index,
-                                          fields[j.field], j.index)
-                       >= 1) {
+            if (pattern == Pattern::faces) {
+                coupled += num_face_pairs<d>(fields[i.field], i.index,
+                                             fields[j.field], j.index);
+            }
+
+            if (paired && coupled >= 1) {
                 ++num_expected;
             }
         }
@@ -811,10 +999,15 @@ bool mixed_pattern_is_exact(const Fields<d>& fields,
             const bool paired =
                 std::ranges::find(pairs, std::array<int, 2>{i.field, j.field})
                 != pairs.end();
-            const int shared = num_shared_elements<d>(fields[i.field], i.index,
-                                                      fields[j.field], j.index);
+            int coupled = num_shared_elements<d>(fields[i.field], i.index,
+                                                 fields[j.field], j.index);
 
-            exact = exact && paired && shared >= 1 && held[c] == shared;
+            if (pattern == Pattern::faces) {
+                coupled += num_face_pairs<d>(fields[i.field], i.index,
+                                             fields[j.field], j.index);
+            }
+
+            exact = exact && paired && coupled >= 1 && held[c] == coupled;
         }
 
         check(
@@ -825,9 +1018,10 @@ bool mixed_pattern_is_exact(const Fields<d>& fields,
 }
 
 /// @brief Whether adding whole rows to the blocks of a matrix of several
-///        fields, of a type, is the same as adding their values through
-///        PETSc at the global columns of their stencils, as the functions
-///        numbered one by one give them. Every rank adds to each row it
+///        fields, of a type and a pattern, is the same as adding their
+///        values through PETSc at the global columns of the functions that
+///        share an element with each, as the functions numbered one by one
+///        give them. Every rank adds to each row it
 ///        owns, in each block, a value that tells the row and the column,
 ///        to the matrix as a whole row of the block and to a reference
 ///        through PETSc: before and after blocks of ones on its elements,
@@ -838,15 +1032,16 @@ template<int d>
 bool mixed_rows_match_petsc(const Fields<d>& fields,
                             const CartesianPartition<d>& elements,
                             const Pairs& pairs,
-                            const std::string& type)
+                            const std::string& type,
+                            Pattern pattern)
 {
     const MixedFunctionSpace<d> mixed(fields, elements);
 
     // A matrix reads its type from the options of PETSc when it is created
     check(PetscOptionsSetValue(nullptr, "-mat_type", type.c_str()));
 
-    Matrix matrix(mixed, pairs);
-    Matrix reference(mixed, pairs);
+    Matrix matrix(mixed, pairs, pattern);
+    Matrix reference(mixed, pairs, pattern);
 
     check(PetscOptionsClearValue(nullptr, "-mat_type"));
 
@@ -873,7 +1068,7 @@ bool mixed_rows_match_petsc(const Fields<d>& fields,
 
             // Loop over the rows r of field f that the rank owns
             for (std::int32_t r = 0; r < rows.index_map().num_owned(); ++r) {
-                rows.stencil_of(r, columns, {}, stencil);
+                rows.stencil_of(r, columns, Pattern::elements, {}, stencil);
 
                 const PetscInt row = numbering.of_field[f][first_owned + r];
                 const PetscInt num_columns =
@@ -1037,11 +1232,13 @@ KnotVector uniform(int degree, int num_elements)
 
 } // namespace
 
-TEST_CASE("A row has a nonzero for every function that shares an element "
-          "with its own, and no other",
+TEST_CASE("A row has a nonzero for every function that the pattern pairs "
+          "with its own, and no other: those that share an element with it "
+          "and, across the faces, those of the elements beside its own",
           "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     SECTION("In one direction")
     {
@@ -1057,8 +1254,15 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
                                        5.0, 6.0, 7.0, 8.0, 8.0, 8.0});
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
 
-        REQUIRE(pattern_is_exact<1>({cubic}, {cubic}, elements));
-        REQUIRE(pattern_is_exact<1>({cubic}, {quadratic}, elements));
+        REQUIRE(pattern_is_exact<1>({cubic}, {cubic}, elements, pattern));
+        REQUIRE(pattern_is_exact<1>({cubic}, {quadratic}, elements, pattern));
+
+        // Degree 0, with one function on each element: across the faces, a
+        // row has its own function and those of the elements beside it
+        const KnotVector constant = uniform(0, 8);
+
+        REQUIRE(pattern_is_exact<1>({constant}, {constant}, elements, pattern));
+        REQUIRE(pattern_is_exact<1>({constant}, {cubic}, elements, pattern));
     }
 
     SECTION("In two directions")
@@ -1079,7 +1283,7 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
                                              grids.at(size));
 
         REQUIRE(pattern_is_exact<2>(space(row_space), space(column_space),
-                                    elements));
+                                    elements, pattern));
     }
 
     SECTION("In three directions")
@@ -1102,8 +1306,8 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
                                              grids_3d.at(size));
 
-        REQUIRE(pattern_is_exact<3>(mixed, mixed, elements));
-        REQUIRE(pattern_is_exact<3>(mixed, linear, elements));
+        REQUIRE(pattern_is_exact<3>(mixed, mixed, elements, pattern));
+        REQUIRE(pattern_is_exact<3>(mixed, linear, elements, pattern));
     }
 }
 
@@ -1169,10 +1373,12 @@ TEST_CASE("Ones added on the elements just after those of a rank reach the "
     }
 }
 
-TEST_CASE("A row added whole gives its values to the columns of its stencil",
+TEST_CASE("A row added whole gives its values to the functions that share "
+          "an element with its own, whatever the pattern of the matrix",
           "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     SECTION("In one direction")
     {
@@ -1188,9 +1394,12 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
                                    5.0, 6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
 
-        REQUIRE(rows_match_petsc<1>({cubic}, {cubic}, elements, "aij"));
-        REQUIRE(rows_match_petsc<1>({linear}, {cubic}, elements, "aij"));
-        REQUIRE(rows_match_petsc<1>({cubic}, {linear}, elements, "aij"));
+        REQUIRE(
+            rows_match_petsc<1>({cubic}, {cubic}, elements, "aij", pattern));
+        REQUIRE(
+            rows_match_petsc<1>({linear}, {cubic}, elements, "aij", pattern));
+        REQUIRE(
+            rows_match_petsc<1>({cubic}, {linear}, elements, "aij", pattern));
     }
 
     SECTION("In two directions")
@@ -1211,7 +1420,7 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
                                              grids.at(size));
 
         REQUIRE(rows_match_petsc<2>(space(row_space), space(column_space),
-                                    elements, "aij"));
+                                    elements, "aij", pattern));
     }
 
     SECTION("In three directions")
@@ -1234,14 +1443,15 @@ TEST_CASE("A row added whole gives its values to the columns of its stencil",
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
                                              grids_3d.at(size));
 
-        REQUIRE(rows_match_petsc<3>(rows, rows, elements, "aij"));
-        REQUIRE(rows_match_petsc<3>(rows, columns, elements, "aij"));
+        REQUIRE(rows_match_petsc<3>(rows, rows, elements, "aij", pattern));
+        REQUIRE(rows_match_petsc<3>(rows, columns, elements, "aij", pattern));
     }
 }
 
 TEST_CASE("A matrix of another type takes whole rows through PETSc", "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     if (!grids.contains(size)) {
         SKIP("Written for 1 to 4 and for 8 ranks");
@@ -1252,7 +1462,7 @@ TEST_CASE("A matrix of another type takes whole rows through PETSc", "[matrix]")
     const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                          grids.at(size));
 
-    REQUIRE(rows_match_petsc<2>(space(1), space(2), elements, "baij"));
+    REQUIRE(rows_match_petsc<2>(space(1), space(2), elements, "baij", pattern));
 }
 
 TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
@@ -1260,6 +1470,7 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
           "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     SECTION("In two directions")
     {
@@ -1271,7 +1482,7 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(rows_survive_zeroing<2>(space(0), elements));
+        REQUIRE(rows_survive_zeroing<2>(space(0), elements, pattern));
     }
 
     SECTION("In three directions")
@@ -1289,15 +1500,16 @@ TEST_CASE("A matrix whose rows were zeroed takes whole rows in the same "
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
                                              grids_3d.at(size));
 
-        REQUIRE(rows_survive_zeroing<3>(knots, elements));
+        REQUIRE(rows_survive_zeroing<3>(knots, elements, pattern));
     }
 }
 
 TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
-          "for every pair of functions that share an element, and no other",
+          "for every pair of functions that the pattern pairs, and no other",
           "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     if (!grids.contains(size)) {
         SKIP("Written for 1 to 4 and for 8 ranks");
@@ -1309,10 +1521,10 @@ TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
-                                          all_but_last_with_itself(3)));
-        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
-                                          each_with_itself_and_last(3)));
+        REQUIRE(mixed_pattern_is_exact<2>(
+            fields, elements, all_but_last_with_itself(3), pattern));
+        REQUIRE(mixed_pattern_is_exact<2>(
+            fields, elements, each_with_itself_and_last(3), pattern));
     }
 
     SECTION("A velocity and a pressure in three directions")
@@ -1325,8 +1537,8 @@ TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
                                              grids_3d.at(size));
 
-        REQUIRE(mixed_pattern_is_exact<3>(fields, elements,
-                                          each_with_itself_and_last(4)));
+        REQUIRE(mixed_pattern_is_exact<3>(
+            fields, elements, each_with_itself_and_last(4), pattern));
     }
 
     SECTION("Fields whose functions the ranks cut at different places")
@@ -1337,11 +1549,12 @@ TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(mixed_pattern_is_exact<2>(fields, elements,
-                                          {{1, 2}, {0, 1}, {2, 2}, {1, 0}}));
+        REQUIRE(mixed_pattern_is_exact<2>(
+            fields, elements, {{1, 2}, {0, 1}, {2, 2}, {1, 0}}, pattern));
 
         // A field without a pair has rows without nonzeros
-        REQUIRE(mixed_pattern_is_exact<2>(fields, elements, {{0, 2}, {0, 0}}));
+        REQUIRE(mixed_pattern_is_exact<2>(fields, elements, {{0, 2}, {0, 0}},
+                                          pattern));
     }
 
     SECTION("One element per rank in one direction")
@@ -1350,16 +1563,18 @@ TEST_CASE("A matrix of several fields has, in each block listed, a nonzero "
         const Fields<1> fields = divergence_conforming<1>({uniform(2, size)});
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
 
-        REQUIRE(mixed_pattern_is_exact<1>(fields, elements,
-                                          {{0, 0}, {0, 1}, {1, 0}, {1, 1}}));
+        REQUIRE(mixed_pattern_is_exact<1>(
+            fields, elements, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}, pattern));
     }
 }
 
 TEST_CASE("A row added whole to a block of a matrix of several fields gives "
-          "its values to the columns of its stencil in that block",
+          "its values to the functions of that block that share an element "
+          "with its own, whatever the pattern of the matrix",
           "[matrix]")
 {
     const int size = num_ranks();
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     if (!grids.contains(size)) {
         SKIP("Written for 1 to 4 and for 8 ranks");
@@ -1371,10 +1586,10 @@ TEST_CASE("A row added whole to a block of a matrix of several fields gives "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
-                                          all_but_last_with_itself(3), "aij"));
-        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
-                                          each_with_itself_and_last(3), "aij"));
+        REQUIRE(mixed_rows_match_petsc<2>(
+            fields, elements, all_but_last_with_itself(3), "aij", pattern));
+        REQUIRE(mixed_rows_match_petsc<2>(
+            fields, elements, each_with_itself_and_last(3), "aij", pattern));
     }
 
     SECTION("A velocity and a pressure in three directions")
@@ -1387,8 +1602,8 @@ TEST_CASE("A row added whole to a block of a matrix of several fields gives "
         const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
                                              grids_3d.at(size));
 
-        REQUIRE(mixed_rows_match_petsc<3>(fields, elements,
-                                          each_with_itself_and_last(4), "aij"));
+        REQUIRE(mixed_rows_match_petsc<3>(
+            fields, elements, each_with_itself_and_last(4), "aij", pattern));
     }
 
     SECTION("Fields whose functions the ranks cut at different places")
@@ -1397,13 +1612,14 @@ TEST_CASE("A row added whole to a block of a matrix of several fields gives "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(mixed_rows_match_petsc<2>(
-            fields, elements, {{1, 2}, {0, 1}, {2, 2}, {1, 0}}, "aij"));
+        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
+                                          {{1, 2}, {0, 1}, {2, 2}, {1, 0}},
+                                          "aij", pattern));
 
         // A field without a pair, between two that have some: its rows
         // have no piece
-        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
-                                          {{0, 0}, {2, 0}, {2, 2}}, "aij"));
+        REQUIRE(mixed_rows_match_petsc<2>(
+            fields, elements, {{0, 0}, {2, 0}, {2, 2}}, "aij", pattern));
     }
 
     SECTION("One element per rank in one direction")
@@ -1412,8 +1628,9 @@ TEST_CASE("A row added whole to a block of a matrix of several fields gives "
         const Fields<1> fields = divergence_conforming<1>({uniform(2, size)});
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
 
-        REQUIRE(mixed_rows_match_petsc<1>(
-            fields, elements, {{0, 0}, {0, 1}, {1, 0}, {1, 1}}, "aij"));
+        REQUIRE(mixed_rows_match_petsc<1>(fields, elements,
+                                          {{0, 0}, {0, 1}, {1, 0}, {1, 1}},
+                                          "aij", pattern));
     }
 
     SECTION("In a matrix of another type, through PETSc")
@@ -1422,8 +1639,9 @@ TEST_CASE("A row added whole to a block of a matrix of several fields gives "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids.at(size));
 
-        REQUIRE(mixed_rows_match_petsc<2>(
-            fields, elements, {{1, 2}, {0, 1}, {2, 2}, {1, 0}}, "baij"));
+        REQUIRE(mixed_rows_match_petsc<2>(fields, elements,
+                                          {{1, 2}, {0, 1}, {2, 2}, {1, 0}},
+                                          "baij", pattern));
     }
 }
 

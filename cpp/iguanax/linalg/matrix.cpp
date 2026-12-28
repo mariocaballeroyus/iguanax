@@ -18,12 +18,15 @@
 #include <Eigen/Core>
 
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/dofs/pattern.hpp"
 
 namespace iguanax
 {
 
 template<int d> requires(d >= 1 && d <= 3)
-Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
+Matrix::Matrix(const FunctionSpace<d>& rows,
+               const FunctionSpace<d>& columns,
+               Pattern pattern)
     : comm_(MPI_COMM_NULL),
       mat_(nullptr),
       diagonal_(nullptr),
@@ -46,12 +49,13 @@ Matrix::Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns)
     const std::array<int, 2> pair{0, 0};
 
     create<d>(rows.index_map(), columns.index_map(), {&row_field, 1},
-              {&column_field, 1}, {&no_shifts, 1}, {&pair, 1});
+              {&column_field, 1}, {&no_shifts, 1}, {&pair, 1}, pattern);
 }
 
 template<int d> requires(d >= 1 && d <= 3)
 Matrix::Matrix(const MixedFunctionSpace<d>& space,
-               const std::vector<std::array<int, 2>>& coupled)
+               const std::vector<std::array<int, 2>>& coupled,
+               Pattern pattern)
     : comm_(MPI_COMM_NULL),
       mat_(nullptr),
       diagonal_(nullptr),
@@ -92,7 +96,7 @@ Matrix::Matrix(const MixedFunctionSpace<d>& space,
     }
 
     create<d>(space.index_map(), space.index_map(), fields, fields, shifts,
-              pairs);
+              pairs, pattern);
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -101,7 +105,8 @@ void Matrix::create(const IndexMap& row_map,
                     std::span<const FunctionSpace<d>* const> row_fields,
                     std::span<const FunctionSpace<d>* const> column_fields,
                     std::span<const std::span<const std::int64_t>> shifts,
-                    std::span<const std::array<int, 2>> coupled)
+                    std::span<const std::array<int, 2>> coupled,
+                    Pattern pattern)
 {
     // The communicator of the matrix is that of its rows: that of the
     // columns has the same ranks in the same order
@@ -229,6 +234,15 @@ void Matrix::create(const IndexMap& row_map,
     std::size_t piece = 0;
     std::size_t row = 0;
 
+    // A whole row writes the nonzeros of the functions that share an
+    // element with it, the first of its stencil. Their number over every
+    // piece, and over the pieces that keep the place of each one: those
+    // with columns of other ranks, and all of them when the matrix couples
+    // the faces, whose other nonzeros lie among them
+    const bool couples_faces = pattern == Pattern::faces;
+    std::size_t num_shared_nonzeros = 0;
+    std::size_t num_places = 0;
+
     // Loop over the fields f of the rows
     for (std::size_t f = 0; f < num_row_fields; ++f) {
         const std::int32_t num_owned = row_fields[f]->index_map().num_owned();
@@ -244,7 +258,8 @@ void Matrix::create(const IndexMap& row_map,
                 const std::array<std::int64_t, 2> owned =
                     columns.index_map().owned_range();
 
-                row_fields[f]->stencil_of(r_f, columns, {}, stencil);
+                const std::size_t num_shared = row_fields[f]->stencil_of(
+                    r_f, columns, pattern, {}, stencil);
 
                 PetscInt num_own = 0;
 
@@ -262,6 +277,12 @@ void Matrix::create(const IndexMap& row_map,
                 piece_off_diagonal[piece] = num_others;
                 diagonal[row] += num_own;
                 off_diagonal[row] += num_others;
+                num_shared_nonzeros += num_shared;
+
+                if (couples_faces || num_others > 0) {
+                    num_places += num_shared;
+                }
+
                 ++piece;
             }
 
@@ -304,11 +325,13 @@ void Matrix::create(const IndexMap& row_map,
                 const std::size_t g =
                     static_cast<std::size_t>(coupled[pair][1]);
 
-                row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
-                                          stencil);
+                [[maybe_unused]] const std::size_t num_shared =
+                    row_fields[f]->stencil_of(r_f, *column_fields[g], pattern,
+                                              shifts[g], stencil);
 
                 assert(piece_off_diagonal[piece] > 0
-                       || std::ranges::is_sorted(stencil));
+                       || std::ranges::is_sorted(
+                           std::span(stencil).first(num_shared)));
 
                 // Loop over the columns of the stencil
                 for (const std::int64_t column : stencil) {
@@ -374,26 +397,14 @@ void Matrix::create(const IndexMap& row_map,
 
     places_begin_.resize(num_pieces + 1);
 
-    // Nonzeros of every piece, and of the pieces that have some in the
-    // columns of other ranks
-    std::size_t num_nonzeros = 0;
-    std::size_t num_places = 0;
-
-    for (piece = 0; piece < piece_diagonal.size(); ++piece) {
-        num_nonzeros += piece_diagonal[piece] + piece_off_diagonal[piece];
-
-        if (piece_off_diagonal[piece] > 0) {
-            num_places += piece_diagonal[piece] + piece_off_diagonal[piece];
-        }
-    }
-
     piece = 0;
     row = 0;
 
     if (diagonal_ == nullptr) {
         // A matrix of another type takes its rows through PETSc, which
-        // needs their global columns
-        columns_.reserve(num_nonzeros);
+        // needs the global columns of the functions that share an element
+        // with each
+        columns_.reserve(num_shared_nonzeros);
 
         // Loop over the fields f of the rows
         for (std::size_t f = 0; f < num_row_fields; ++f) {
@@ -409,7 +420,8 @@ void Matrix::create(const IndexMap& row_map,
                     const std::size_t g =
                         static_cast<std::size_t>(coupled[pair][1]);
 
-                    row_fields[f]->stencil_of(r_f, *column_fields[g], shifts[g],
+                    row_fields[f]->stencil_of(r_f, *column_fields[g],
+                                              Pattern::elements, shifts[g],
                                               stencil);
 
                     places_begin_[piece] = std::ssize(columns_);
@@ -454,11 +466,14 @@ void Matrix::create(const IndexMap& row_map,
         places_.reserve(num_places);
 
         // PETSc sorts the columns of a row in each block. The columns that
-        // the rank owns lie field after field, and those of a stencil
-        // increase along it. So the nonzeros of a row in the diagonal block
-        // are those of its pieces, one piece after another, each in the
-        // order of its stencil, and only the pieces with columns of other
-        // ranks need the place of each nonzero
+        // the rank owns lie field after field, and those of the functions
+        // that share an element with the row increase along their stencil.
+        // So the nonzeros of a row in the diagonal block are those of its
+        // pieces, one piece after another, each in the order of that
+        // stencil, and only the pieces with columns of other ranks need
+        // the place of each nonzero. When the matrix couples the faces,
+        // the nonzeros of the other functions lie among them, so every
+        // piece needs the places
 
         // Loop over the fields f of the rows
         for (std::size_t f = 0; f < num_row_fields; ++f) {
@@ -481,23 +496,32 @@ void Matrix::create(const IndexMap& row_map,
                     diagonal_begin_[piece] = diagonal_place;
                     places_begin_[piece] = std::ssize(places_);
 
-                    if (piece_off_diagonal[piece] > 0) {
+                    if (couples_faces || piece_off_diagonal[piece] > 0) {
                         const std::size_t g =
                             static_cast<std::size_t>(coupled[pair][1]);
 
                         row_fields[f]->stencil_of(r_f, *column_fields[g],
-                                                  shifts[g], stencil);
+                                                  Pattern::elements, shifts[g],
+                                                  stencil);
 
                         // Columns of the row in each block. Those of the
                         // diagonal one are met in order, and those of the
                         // off-diagonal one mostly: the place after the
-                        // last one found is tried before searching
+                        // last one found is tried before searching. A
+                        // single rank has no off-diagonal block
+                        const bool has_ghosts = off_diagonal_ != nullptr;
                         const PetscInt* const first_ghost =
-                            off_diagonal_columns + off_diagonal_starts[row];
+                            has_ghosts ? off_diagonal_columns
+                                             + off_diagonal_starts[row]
+                                       : nullptr;
                         const PetscInt* const last_ghost =
-                            off_diagonal_columns + off_diagonal_starts[row + 1];
+                            has_ghosts ? off_diagonal_columns
+                                             + off_diagonal_starts[row + 1]
+                                       : nullptr;
                         const PetscInt* place =
                             diagonal_columns + diagonal_place;
+                        [[maybe_unused]] const PetscInt* const last_place =
+                            place + piece_diagonal[piece];
                         const PetscInt* ghost_place = first_ghost;
 
                         // Loop over the columns of the stencil
@@ -506,7 +530,20 @@ void Matrix::create(const IndexMap& row_map,
                                 && column < owned_columns[1]) {
                                 // The diagonal block numbers its columns
                                 // from the first one that the rank owns
-                                assert(*place == column - owned_columns[0]);
+                                const PetscInt own_column =
+                                    static_cast<PetscInt>(column
+                                                          - owned_columns[0]);
+
+                                assert(couples_faces || *place == own_column);
+
+                                // The columns of the piece and those of the
+                                // stencil both increase, so the ones across
+                                // the faces that lie between are passed
+                                while (*place != own_column) {
+                                    ++place;
+
+                                    assert(place != last_place);
+                                }
 
                                 places_.push_back(static_cast<PetscInt>(
                                     place - diagonal_columns));
@@ -741,14 +778,23 @@ void MatrixBlock::add_row(std::int32_t row, std::span<const double> values)
     }
 }
 
-template Matrix::Matrix(const FunctionSpace<1>&, const FunctionSpace<1>&);
-template Matrix::Matrix(const FunctionSpace<2>&, const FunctionSpace<2>&);
-template Matrix::Matrix(const FunctionSpace<3>&, const FunctionSpace<3>&);
+template Matrix::Matrix(const FunctionSpace<1>&,
+                        const FunctionSpace<1>&,
+                        Pattern);
+template Matrix::Matrix(const FunctionSpace<2>&,
+                        const FunctionSpace<2>&,
+                        Pattern);
+template Matrix::Matrix(const FunctionSpace<3>&,
+                        const FunctionSpace<3>&,
+                        Pattern);
 template Matrix::Matrix(const MixedFunctionSpace<1>&,
-                        const std::vector<std::array<int, 2>>&);
+                        const std::vector<std::array<int, 2>>&,
+                        Pattern);
 template Matrix::Matrix(const MixedFunctionSpace<2>&,
-                        const std::vector<std::array<int, 2>>&);
+                        const std::vector<std::array<int, 2>>&,
+                        Pattern);
 template Matrix::Matrix(const MixedFunctionSpace<3>&,
-                        const std::vector<std::array<int, 2>>&);
+                        const std::vector<std::array<int, 2>>&,
+                        Pattern);
 
 } // namespace iguanax

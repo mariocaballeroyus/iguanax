@@ -209,16 +209,22 @@ int FunctionPartition<d>::owner_of(std::int64_t function) const noexcept
 }
 
 template<int d> requires(d >= 1 && d <= 3)
-void FunctionPartition<d>::stencil_of(std::int32_t row,
-                                      const FunctionPartition& columns,
-                                      std::span<const std::int64_t> shifts,
-                                      std::vector<std::int64_t>& stencil) const
+std::size_t FunctionPartition<d>::stencil_of(
+    std::int32_t row,
+    const FunctionPartition& columns,
+    Pattern pattern,
+    std::span<const std::int64_t> shifts,
+    std::vector<std::int64_t>& stencil) const
 {
-    // Columns in each direction: from the first one active on the first
-    // element of the support of the row to the last one on its last element
-    MultiIndex first;
-    MultiIndex end;
-    std::size_t size = 1;
+    // Columns that share an element with the row, in each direction: from
+    // the first one active on the first element of the support of the row
+    // to the last one on its last element. Across the faces of a direction
+    // the columns start at the first one active on the element before the
+    // support, and end at the last one active on the element after it,
+    // which are those of the support itself where the grid ends
+    Box shared;
+    MultiIndex before;
+    MultiIndex after;
     std::int32_t rest = row;
 
     for (int k = 0; k < d; ++k) {
@@ -226,86 +232,103 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
         const KnotVector& column_knots = columns.knot_vectors_[k];
         const int width = owned_end_[k] - begin_[k];
         const int i_k = begin_[k] + rest % width;
+        const int first_element = row_knots.first_element(i_k);
+        const int last_element = row_knots.last_element(i_k);
+        const int element_before = std::max(first_element - 1, 0);
+        const int element_after =
+            std::min(last_element + 1, column_knots.num_elements() - 1);
 
-        first[k] = column_knots.first_active(row_knots.first_element(i_k));
-        end[k] = column_knots.element_span(row_knots.last_element(i_k)) + 1;
+        shared.begin[k] = column_knots.first_active(first_element);
+        shared.end[k] = column_knots.element_span(last_element) + 1;
+        before[k] = column_knots.first_active(element_before);
+        after[k] = column_knots.element_span(element_after) + 1;
 
-        size *= end[k] - first[k];
         rest /= width;
+    }
+
+    // Boxes of columns: those that share an element with the row and then,
+    // for each direction, those before them and those after them along it,
+    // where there are any
+    std::array<Box, 2 * d + 1> boxes;
+    std::size_t num_boxes = 1;
+
+    boxes[0] = shared;
+
+    if (pattern == Pattern::faces) {
+        for (int k = 0; k < d; ++k) {
+            if (before[k] < shared.begin[k]) {
+                Box& box = boxes[num_boxes++];
+
+                box = shared;
+                box.begin[k] = before[k];
+                box.end[k] = shared.begin[k];
+            }
+
+            if (after[k] > shared.end[k]) {
+                Box& box = boxes[num_boxes++];
+
+                box = shared;
+                box.begin[k] = shared.end[k];
+                box.end[k] = after[k];
+            }
+        }
+    }
+
+    std::size_t num_shared = 0;
+    std::size_t size = 0;
+
+    // Loop over the boxes b of columns, the first being that of the columns
+    // that share an element with the row
+    for (std::size_t b = 0; b < num_boxes; ++b) {
+        std::size_t num_in_box = 1;
+
+        for (int k = 0; k < d; ++k) {
+            num_in_box *= boxes[b].end[k] - boxes[b].begin[k];
+        }
+
+        if (b == 0) {
+            num_shared = num_in_box;
+        }
+
+        size += num_in_box;
     }
 
     stencil.resize(size);
 
     // The global index combines, in each direction, the start s_k and width
     // w_k of the range of j_k and its place l_k in it. Only the range of
-    // the first column is searched: the others follow forward
-    const std::array<std::vector<int>, d>& cuts = columns.cuts_;
-    std::array<std::size_t, d> first_range;
-
-    for (int k = 0; k < d; ++k) {
-        const auto next = std::ranges::upper_bound(cuts[k], first[k]);
-
-        first_range[k] = (next - cuts[k].begin()) - 1;
-    }
-
+    // the first column of a box is searched: the others follow forward
+    //
     // Along direction 0, the columns of one range follow one another in
     // the block of one rank: their index is j_0 plus a base that the run
     // shares, which takes the shift of that rank. The ranks are numbered
     // with direction 0 fastest, so the ranges of a column are the digits
     // of its owner
+    const std::array<std::vector<int>, d>& cuts = columns.cuts_;
     const bool shifted = !shifts.empty();
     std::size_t c = 0;
 
-    if constexpr (d == 1) {
-        int j_0 = first[0];
-        std::size_t range_0 = first_range[0];
+    // Loop over the boxes b of columns
+    for (std::size_t b = 0; b < num_boxes; ++b) {
+        const Box& box = boxes[b];
+        std::array<std::size_t, d> first_range;
 
-        // Loop over the ranges of direction 0 that the columns cross
-        while (j_0 < end[0]) {
-            const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
+        for (int k = 0; k < d; ++k) {
+            const auto next = std::ranges::upper_bound(cuts[k], box.begin[k]);
 
-            // In one direction, the global index is the function index
-            const std::int64_t base = shifted ? shifts[range_0] : 0;
-
-            // Loop over the columns j_0 of the run
-            for (; j_0 < run_end; ++j_0) {
-                stencil[c++] = base + j_0;
-            }
-
-            ++range_0;
+            first_range[k] = (next - cuts[k].begin()) - 1;
         }
-    }
-    else if constexpr (d == 2) {
-        const std::int64_t n_0 = cuts[0].back();
-        const std::size_t num_ranges_0 = cuts[0].size() - 1;
-        std::size_t range_1 = first_range[1];
 
-        // Loop over the columns j_1 in direction 1
-        for (int j_1 = first[1]; j_1 < end[1]; ++j_1) {
-            while (j_1 >= cuts[1][range_1 + 1]) {
-                ++range_1;
-            }
-
-            const std::int64_t s_1 = cuts[1][range_1];
-            const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
-            const std::int64_t l_1 = j_1 - s_1;
-
-            int j_0 = first[0];
+        if constexpr (d == 1) {
+            int j_0 = box.begin[0];
             std::size_t range_0 = first_range[0];
 
             // Loop over the ranges of direction 0 that the columns cross
-            while (j_0 < end[0]) {
-                const std::int64_t s_0 = cuts[0][range_0];
-                const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
-                const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
+            while (j_0 < box.end[0]) {
+                const int run_end = std::min(box.end[0], cuts[0][range_0 + 1]);
 
-                // The index of column j_0 is base + j_0, since l_0 is
-                // j_0 - s_0
-                std::int64_t base = s_1 * n_0 + w_1 * s_0 - s_0 + w_0 * l_1;
-
-                if (shifted) {
-                    base += shifts[range_0 + num_ranges_0 * range_1];
-                }
+                // In one direction, the global index is the function index
+                const std::int64_t base = shifted ? shifts[range_0] : 0;
 
                 // Loop over the columns j_0 of the run
                 for (; j_0 < run_end; ++j_0) {
@@ -315,28 +338,13 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
                 ++range_0;
             }
         }
-    }
-    else {
-        const std::int64_t n_0 = cuts[0].back();
-        const std::int64_t n_1 = cuts[1].back();
-        const std::size_t num_ranges_0 = cuts[0].size() - 1;
-        const std::size_t num_ranges_1 = cuts[1].size() - 1;
-        std::size_t range_2 = first_range[2];
-
-        // Loop over the columns j_2 in direction 2
-        for (int j_2 = first[2]; j_2 < end[2]; ++j_2) {
-            while (j_2 >= cuts[2][range_2 + 1]) {
-                ++range_2;
-            }
-
-            const std::int64_t s_2 = cuts[2][range_2];
-            const std::int64_t w_2 = cuts[2][range_2 + 1] - s_2;
-            const std::int64_t l_2 = j_2 - s_2;
-
+        else if constexpr (d == 2) {
+            const std::int64_t n_0 = cuts[0].back();
+            const std::size_t num_ranges_0 = cuts[0].size() - 1;
             std::size_t range_1 = first_range[1];
 
             // Loop over the columns j_1 in direction 1
-            for (int j_1 = first[1]; j_1 < end[1]; ++j_1) {
+            for (int j_1 = box.begin[1]; j_1 < box.end[1]; ++j_1) {
                 while (j_1 >= cuts[1][range_1 + 1]) {
                     ++range_1;
                 }
@@ -345,28 +353,23 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
                 const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
                 const std::int64_t l_1 = j_1 - s_1;
 
-                // The terms that do not depend on the range of j_0
-                const std::int64_t before = s_2 * n_0 * n_1 + w_2 * s_1 * n_0;
-                const std::size_t ranges_before =
-                    num_ranges_0 * (range_1 + num_ranges_1 * range_2);
-
-                int j_0 = first[0];
+                int j_0 = box.begin[0];
                 std::size_t range_0 = first_range[0];
 
                 // Loop over the ranges of direction 0 that the columns
                 // cross
-                while (j_0 < end[0]) {
+                while (j_0 < box.end[0]) {
                     const std::int64_t s_0 = cuts[0][range_0];
                     const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
-                    const int run_end = std::min(end[0], cuts[0][range_0 + 1]);
+                    const int run_end =
+                        std::min(box.end[0], cuts[0][range_0 + 1]);
 
                     // The index of column j_0 is base + j_0, since l_0 is
                     // j_0 - s_0
-                    std::int64_t base = before + w_2 * w_1 * s_0 - s_0
-                                        + w_0 * (l_1 + w_1 * l_2);
+                    std::int64_t base = s_1 * n_0 + w_1 * s_0 - s_0 + w_0 * l_1;
 
                     if (shifted) {
-                        base += shifts[range_0 + ranges_before];
+                        base += shifts[range_0 + num_ranges_0 * range_1];
                     }
 
                     // Loop over the columns j_0 of the run
@@ -378,7 +381,74 @@ void FunctionPartition<d>::stencil_of(std::int32_t row,
                 }
             }
         }
+        else {
+            const std::int64_t n_0 = cuts[0].back();
+            const std::int64_t n_1 = cuts[1].back();
+            const std::size_t num_ranges_0 = cuts[0].size() - 1;
+            const std::size_t num_ranges_1 = cuts[1].size() - 1;
+            std::size_t range_2 = first_range[2];
+
+            // Loop over the columns j_2 in direction 2
+            for (int j_2 = box.begin[2]; j_2 < box.end[2]; ++j_2) {
+                while (j_2 >= cuts[2][range_2 + 1]) {
+                    ++range_2;
+                }
+
+                const std::int64_t s_2 = cuts[2][range_2];
+                const std::int64_t w_2 = cuts[2][range_2 + 1] - s_2;
+                const std::int64_t l_2 = j_2 - s_2;
+
+                std::size_t range_1 = first_range[1];
+
+                // Loop over the columns j_1 in direction 1
+                for (int j_1 = box.begin[1]; j_1 < box.end[1]; ++j_1) {
+                    while (j_1 >= cuts[1][range_1 + 1]) {
+                        ++range_1;
+                    }
+
+                    const std::int64_t s_1 = cuts[1][range_1];
+                    const std::int64_t w_1 = cuts[1][range_1 + 1] - s_1;
+                    const std::int64_t l_1 = j_1 - s_1;
+
+                    // The terms that do not depend on the range of j_0
+                    const std::int64_t terms_before =
+                        s_2 * n_0 * n_1 + w_2 * s_1 * n_0;
+                    const std::size_t ranges_before =
+                        num_ranges_0 * (range_1 + num_ranges_1 * range_2);
+
+                    int j_0 = box.begin[0];
+                    std::size_t range_0 = first_range[0];
+
+                    // Loop over the ranges of direction 0 that the columns
+                    // cross
+                    while (j_0 < box.end[0]) {
+                        const std::int64_t s_0 = cuts[0][range_0];
+                        const std::int64_t w_0 = cuts[0][range_0 + 1] - s_0;
+                        const int run_end =
+                            std::min(box.end[0], cuts[0][range_0 + 1]);
+
+                        // The index of column j_0 is base + j_0, since l_0
+                        // is j_0 - s_0
+                        std::int64_t base = terms_before + w_2 * w_1 * s_0 - s_0
+                                            + w_0 * (l_1 + w_1 * l_2);
+
+                        if (shifted) {
+                            base += shifts[range_0 + ranges_before];
+                        }
+
+                        // Loop over the columns j_0 of the run
+                        for (; j_0 < run_end; ++j_0) {
+                            stencil[c++] = base + j_0;
+                        }
+
+                        ++range_0;
+                    }
+                }
+            }
+        }
     }
+
+    return num_shared;
 }
 
 template class FunctionPartition<1>;

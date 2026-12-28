@@ -7,6 +7,7 @@
 #define IGUANAX_SPACES_FUNCTION_SPACE_HPP
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "iguanax/dofs/dof_map.hpp"
 #include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/dofs/pattern.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 
@@ -127,30 +129,38 @@ public:
 
     /**
      * @brief Stencil of a function that the calling rank owns: the
-     *        functions of another space that share an element with it
+     *        functions of another space that a pattern pairs with it
+     *
+     * The functions that share an element with it come first, and with
+     * Pattern::faces those of the elements before and after its support
+     * follow, as FunctionPartition::stencil_of() orders them
      *
      * @param row Number of the function among those that the calling rank
      *        owns, in the order of their global indices
      * @param columns Space of the other functions
+     * @param pattern Pairs of functions that the stencil takes
      * @param shifts What is added to the index of a function of the
      *        stencil, for each rank that may own it, as a space of several
      *        fields numbers the functions of one of them. Nothing is added
      *        when it is empty
      * @param stencil Global index of each function of the stencil, plus
-     *        the shift of its owner, with direction 0 fastest. It is
-     *        resized when necessary
+     *        the shift of its owner. It is resized when necessary
+     * @return Number of functions that share an element with the row,
+     *         which the stencil lists first, with direction 0 fastest
      *
      * @pre @p row lies in [0, number of functions that the calling rank
      *      owns)
      * @pre has_elements_of(columns)
      * @pre @p shifts is empty, or has one value per rank
      */
-    void stencil_of(std::int32_t row,
-                    const FunctionSpace& columns,
-                    std::span<const std::int64_t> shifts,
-                    std::vector<std::int64_t>& stencil) const
+    std::size_t stencil_of(std::int32_t row,
+                           const FunctionSpace& columns,
+                           Pattern pattern,
+                           std::span<const std::int64_t> shifts,
+                           std::vector<std::int64_t>& stencil) const
     {
-        functions_.stencil_of(row, columns.functions_, shifts, stencil);
+        return functions_.stencil_of(row, columns.functions_, pattern, shifts,
+                                     stencil);
     }
 
     /**
