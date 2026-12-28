@@ -189,6 +189,60 @@ bool counts_elements(const Vector& vector,
     return match;
 }
 
+/// @brief Whether every function that the calling rank owns holds the
+///        number of times that an element of its support is the one just
+///        after those of a rank across a face: once for each direction along
+///        which the element before it belongs to another rank
+bool counts_layers(const Vector& vector,
+                   const FunctionPartition<2>& functions,
+                   const std::array<KnotVector, 2>& knots,
+                   const CartesianPartition<2>& elements)
+{
+    const auto [begin, end] = functions.owned_box();
+
+    const PetscScalar* owned = nullptr;
+    check(VecGetArrayRead(vector.vec(), &owned));
+
+    bool match = true;
+    std::size_t n = 0;
+
+    // Loop over the functions i_1 of direction 1 that the rank owns
+    for (int i_1 = begin[1]; i_1 < end[1]; ++i_1) {
+        const int first_1 = knots[1].first_element(i_1);
+        const int last_1 = knots[1].last_element(i_1);
+
+        // Loop over the functions i_0 of direction 0 that the rank owns
+        for (int i_0 = begin[0]; i_0 < end[0]; ++i_0) {
+            const int first_0 = knots[0].first_element(i_0);
+            const int last_0 = knots[0].last_element(i_0);
+            int expected = 0;
+
+            // Loop over the elements e_1 of the support along direction 1
+            for (int e_1 = first_1; e_1 <= last_1; ++e_1) {
+                // Loop over the elements e_0 of the support along direction 0
+                for (int e_0 = first_0; e_0 <= last_0; ++e_0) {
+                    const int owner = elements.owner({e_0, e_1});
+
+                    if (e_0 > 0 && elements.owner({e_0 - 1, e_1}) != owner) {
+                        ++expected;
+                    }
+
+                    if (e_1 > 0 && elements.owner({e_0, e_1 - 1}) != owner) {
+                        ++expected;
+                    }
+                }
+            }
+
+            match = match && owned[n] == expected;
+            ++n;
+        }
+    }
+
+    check(VecRestoreArrayRead(vector.vec(), &owned));
+
+    return match;
+}
+
 /// @brief Whether the values added to the block of each field of the vector
 ///        of a space of several land at the functions of that field, and
 ///        nowhere else. For each field, every rank adds a value that tells
@@ -571,6 +625,52 @@ TEST_CASE("Ones added on every element count the elements of each function",
     check(VecNorm(untouched.vec(), NORM_INFINITY, &largest));
 
     REQUIRE(largest == 0.0);
+}
+
+TEST_CASE("Ones added on the elements just after those of a rank reach the "
+          "functions of those elements",
+          "[vector]")
+{
+    const int size = num_ranks();
+
+    if (!grids.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const std::array<KnotVector, 2> knots = space();
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids.at(size));
+    const DofMap<2> dof_map(knots, elements);
+    const FunctionPartition<2> functions(knots, elements);
+
+    Vector counts(dof_map.index_map());
+
+    // After the elements of the rank comes, for each direction where the
+    // grid goes on, the layer of elements one past its box
+    const auto [first, last] = elements.owned_box();
+    const std::int32_t num_owned = elements.num_owned();
+    std::int32_t num_elements = num_owned;
+
+    for (int k = 0; k < 2; ++k) {
+        if (last[k] < elements.num_elements(k)) {
+            num_elements += num_owned / (last[k] - first[k]);
+        }
+    }
+
+    Eigen::VectorXd ones;
+
+    // Every rank adds one to each function of each element just after its
+    // own, which another rank owns
+    for (std::int32_t e = num_owned; e < num_elements; ++e) {
+        const std::span<const std::int32_t> dofs = dof_map.dofs_on(e);
+
+        ones.setOnes(std::ssize(dofs));
+        VectorBlock(counts).add(dofs, ones);
+    }
+
+    counts.finalize();
+
+    REQUIRE(on_every_rank(counts_layers(counts, functions, knots, elements)));
 }
 
 TEST_CASE("The values added to a block of the vector of several fields land "

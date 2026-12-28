@@ -304,6 +304,137 @@ bool pattern_is_exact(const std::array<KnotVector, d>& row_knots,
     return on_every_rank(exact);
 }
 
+/// @brief Whether the ones that every rank adds on the elements just after
+///        its own, in every pair of functions that each of them couples,
+///        reach the rows of those functions: every nonzero must count the
+///        times that an element shared by its two functions is such an
+///        element, once for each direction along which the element before
+///        it belongs to another rank
+template<int d>
+bool layer_reaches_rows(const std::array<KnotVector, d>& row_knots,
+                        const std::array<KnotVector, d>& column_knots,
+                        const CartesianPartition<d>& elements)
+{
+    const FunctionSpace<d> rows(row_knots, elements);
+    const FunctionSpace<d> columns(column_knots, elements);
+
+    Matrix matrix(rows, columns);
+
+    // After the elements of the rank comes, for each direction where the
+    // grid goes on, the layer of elements one past its box
+    const auto [begin, end] = elements.owned_box();
+    const std::int32_t num_owned = elements.num_owned();
+    std::int32_t num_elements = num_owned;
+
+    for (int k = 0; k < d; ++k) {
+        if (end[k] < elements.num_elements(k)) {
+            num_elements += num_owned / (end[k] - begin[k]);
+        }
+    }
+
+    // Loop over the elements e just after those of the rank
+    for (std::int32_t e = num_owned; e < num_elements; ++e) {
+        const std::span<const std::int32_t> row_dofs = rows.dofs_on(e);
+        const std::span<const std::int32_t> column_dofs = columns.dofs_on(e);
+
+        const Eigen::MatrixXd ones = Eigen::MatrixXd::Ones(
+            std::ssize(row_dofs), std::ssize(column_dofs));
+
+        MatrixBlock(matrix).add(row_dofs, column_dofs, ones);
+    }
+
+    // The ones reach the ranks that own the rows here
+    matrix.finalize();
+
+    // Functions of the rows that the rank owns, in global order, and every
+    // function of the columns
+    const typename CartesianPartition<d>::Box owned_rows =
+        owned_functions<d>(row_knots, elements);
+    const std::vector<std::array<int, d>> column_functions =
+        functions_by_global_index<d>(column_knots, elements);
+
+    PetscInt first_row = 0;
+    PetscInt last_row = 0;
+    check(MatGetOwnershipRange(matrix.mat(), &first_row, &last_row));
+
+    bool match = true;
+
+    // Loop over the rows that the rank owns
+    for (PetscInt row = first_row; row < last_row; ++row) {
+        // Index in each direction of the function of the row, from its place
+        // in the box that the rank owns, with direction 0 fastest
+        std::array<int, d> i;
+        PetscInt rest = row - first_row;
+
+        for (int k = 0; k < d; ++k) {
+            const int width = owned_rows.end[k] - owned_rows.begin[k];
+
+            i[k] = owned_rows.begin[k] + static_cast<int>(rest % width);
+            rest /= width;
+        }
+
+        PetscInt num_held = 0;
+        const PetscInt* held_columns = nullptr;
+        const PetscScalar* held = nullptr;
+        check(MatGetRow(matrix.mat(), row, &num_held, &held_columns, &held));
+
+        // Loop over the nonzeros c that PETSc holds in the row
+        for (PetscInt c = 0; c < num_held; ++c) {
+            const std::array<int, d>& j = column_functions[held_columns[c]];
+
+            // Box of the elements that the two functions share: in each
+            // direction, from the later of their first elements to the
+            // earlier of their last ones
+            std::array<int, d> first;
+            std::array<int, d> shared_in;
+            int num_shared = 1;
+
+            for (int k = 0; k < d; ++k) {
+                const int last = std::min(row_knots[k].last_element(i[k]),
+                                          column_knots[k].last_element(j[k]));
+
+                first[k] = std::max(row_knots[k].first_element(i[k]),
+                                    column_knots[k].first_element(j[k]));
+                shared_in[k] = last - first[k] + 1;
+                num_shared *= shared_in[k];
+            }
+
+            int expected = 0;
+
+            // Loop over the elements n that the two functions share
+            for (int n = 0; n < num_shared; ++n) {
+                std::array<int, d> element;
+                int rest_of_n = n;
+
+                for (int k = 0; k < d; ++k) {
+                    element[k] = first[k] + rest_of_n % shared_in[k];
+                    rest_of_n /= shared_in[k];
+                }
+
+                const int owner = elements.owner(element);
+
+                // Loop over the directions k: the element is just after
+                // those of the rank of the element before it
+                for (int k = 0; k < d; ++k) {
+                    if (element[k] > 0) {
+                        std::array<int, d> before = element;
+                        --before[k];
+
+                        expected += elements.owner(before) != owner ? 1 : 0;
+                    }
+                }
+            }
+
+            match = match && held[c] == expected;
+        }
+
+        check(
+            MatRestoreRow(matrix.mat(), row, &num_held, &held_columns, &held));
+    }
+
+    return on_every_rank(match);
+}
+
 /// @brief Whether adding whole rows to a matrix of a type is the same as
 ///        adding their values through PETSc, at the global columns of their
 ///        stencils. Every rank adds to each row it owns a value that tells
@@ -973,6 +1104,68 @@ TEST_CASE("A row has a nonzero for every function that shares an element "
 
         REQUIRE(pattern_is_exact<3>(mixed, mixed, elements));
         REQUIRE(pattern_is_exact<3>(mixed, linear, elements));
+    }
+}
+
+TEST_CASE("Ones added on the elements just after those of a rank reach the "
+          "rows of the functions of those elements",
+          "[matrix]")
+{
+    const int size = num_ranks();
+
+    SECTION("In one direction")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degrees 3 and 2 on the same 8 elements, the second with a double
+        // knot
+        const KnotVector cubic(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+                                   6.0, 7.0, 8.0, 8.0, 8.0, 8.0});
+        const KnotVector quadratic(2, {0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0,
+                                       5.0, 6.0, 7.0, 8.0, 8.0, 8.0});
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(layer_reaches_rows<1>({cubic}, {cubic}, elements));
+        REQUIRE(layer_reaches_rows<1>({cubic}, {quadratic}, elements));
+    }
+
+    SECTION("In two directions")
+    {
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // A space with itself, and two spaces of different continuity, whose
+        // functions the ranks cut at different places
+        const auto [row_space, column_space] =
+            GENERATE(std::pair<int, int>{0, 0}, std::pair<int, int>{1, 2});
+        CAPTURE(row_space, column_space);
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(layer_reaches_rows<2>(space(row_space), space(column_space),
+                                      elements));
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const std::array<KnotVector, 3> mixed{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids_3d.at(size));
+
+        REQUIRE(layer_reaches_rows<3>(mixed, mixed, elements));
     }
 }
 
