@@ -16,6 +16,7 @@
 #include <petscmat.h>
 
 #include "iguanax/dofs/index_map.hpp"
+#include "iguanax/dofs/pattern.hpp"
 #include "iguanax/spaces/function_space.hpp"
 #include "iguanax/spaces/mixed_function_space.hpp"
 
@@ -32,9 +33,11 @@ class MatrixBlock;
  * blocks, each with the rows of one field and the columns of another: one
  * block for two spaces, and one for each pair of fields listed for a space
  * of several. In a block, a row has a nonzero in every column of its
- * stencil, the functions of the columns that share an element with its own.
- * No other can be added, and none is removed when rows are zeroed through
- * PETSc. The matrix owns its PETSc handle, which it destroys with itself
+ * stencil: the functions of the columns that share an element with its own
+ * and, in a matrix of Pattern::faces, also those active on an element that
+ * shares a face with one of its own. No other can be added, and none is
+ * removed when rows are zeroed through PETSc. The matrix owns its PETSc
+ * handle, which it destroys with itself
  *
  * Values are added through a block, a MatrixBlock, which block() gives and
  * to which a matrix of one block converts, and finalize() then brings them
@@ -64,14 +67,22 @@ public:
      * indices of its rows and columns are those of the index maps of the
      * two spaces. Its type is AIJ unless the PETSc options choose another
      *
-     * For MatrixBlock::add_row(), the place of each nonzero is kept for the
-     * rows with nonzeros in the columns of other ranks, which PETSc does
-     * not hold in the order of their stencils
+     * With Pattern::faces a row also has a nonzero in the functions active
+     * on an element that shares a face with one of its support, which a
+     * term on the face between two elements pairs with it, on the whole
+     * grid
+     *
+     * For MatrixBlock::add_row(), the place of each nonzero that it writes
+     * is kept for the rows with nonzeros in the columns of other ranks,
+     * which PETSc does not hold in the order of their stencils, and for
+     * every row of a matrix of Pattern::faces, where the other nonzeros
+     * lie among them
      *
      * @tparam d Number of parametric directions, from 1 to 3
      *
      * @param rows Space of the rows
      * @param columns Space of the columns
+     * @param pattern Pairs of functions that the matrix has a nonzero for
      *
      * @throws std::invalid_argument If the two spaces do not have the same
      *         elements, partitioned alike
@@ -82,7 +93,9 @@ public:
      * @note Collective
      */
     template<int d> requires(d >= 1 && d <= 3)
-    Matrix(const FunctionSpace<d>& rows, const FunctionSpace<d>& columns);
+    Matrix(const FunctionSpace<d>& rows,
+           const FunctionSpace<d>& columns,
+           Pattern pattern = Pattern::elements);
 
     /**
      * @brief Creates the matrix of a space of several fields, with a block
@@ -92,7 +105,7 @@ public:
      * The rows and the columns are the functions of all the fields, as the
      * index map of the space numbers them. For each pair (f, g) listed, the
      * row of a function of field f has a nonzero in every function of
-     * field g that shares an element with it, and it has none in the
+     * field g that the pattern pairs with it, and it has none in the
      * functions of the fields that are not paired with f. A pair (f, g)
      * gives no room to (g, f), which is listed as well when it is wanted
      *
@@ -111,6 +124,7 @@ public:
      * @param coupled Pairs of fields, each the field of the rows and then
      *        that of the columns, by their places in the list of the space,
      *        in any order
+     * @param pattern Pairs of functions that every block has a nonzero for
      *
      * @throws std::invalid_argument If a field of a pair is not one of the
      *         space
@@ -123,7 +137,8 @@ public:
      */
     template<int d> requires(d >= 1 && d <= 3)
     Matrix(const MixedFunctionSpace<d>& space,
-           const std::vector<std::array<int, 2>>& coupled);
+           const std::vector<std::array<int, 2>>& coupled,
+           Pattern pattern = Pattern::elements);
 
     Matrix(const Matrix&) = delete;
     Matrix& operator=(const Matrix&) = delete;
@@ -220,6 +235,7 @@ private:
      *        indices of its space to those of @p column_map
      * @param coupled Pairs of a field of the rows and one of the columns,
      *        in increasing order and without repetition
+     * @param pattern Pairs of functions that every block has a nonzero for
      *
      * @note Collective
      */
@@ -229,7 +245,8 @@ private:
                 std::span<const FunctionSpace<d>* const> row_fields,
                 std::span<const FunctionSpace<d>* const> column_fields,
                 std::span<const std::span<const std::int64_t>> shifts,
-                std::span<const std::array<int, 2>> coupled);
+                std::span<const std::array<int, 2>> coupled,
+                Pattern pattern);
 
     /// @brief Communicator among whose ranks the matrix is distributed
     MPI_Comm comm_;
@@ -269,17 +286,21 @@ private:
 
     /// @brief First index in places_, or in columns_, of each piece,
     ///        followed by their number. A piece whose columns all belong to
-    ///        the rank has no places
+    ///        the rank has no places, unless the matrix is of
+    ///        Pattern::faces
     std::vector<std::int64_t> places_begin_;
 
-    /// @brief Place of each nonzero of the pieces with columns of other
-    ///        ranks, in the order of the stencil: p >= 0 among the values
-    ///        of the diagonal block, and -(p + 1) for the place p among
-    ///        those of the off-diagonal one
+    /// @brief Place of each nonzero that a whole row writes, those of the
+    ///        functions that share an element with it, in the order of
+    ///        their stencil: p >= 0 among the values of the diagonal block,
+    ///        and -(p + 1) for the place p among those of the off-diagonal
+    ///        one. They are kept for the pieces with columns of other
+    ///        ranks, and for every piece of a matrix of Pattern::faces
     std::vector<PetscInt> places_;
 
-    /// @brief Global column of each nonzero of every piece, in the order
-    ///        of the stencil, when the type of the matrix is not AIJ
+    /// @brief Global column of each nonzero that a whole row writes, for
+    ///        every piece, in the order of the stencil of the functions
+    ///        that share an element, when the type of the matrix is not AIJ
     std::vector<PetscInt> columns_;
 };
 
@@ -291,8 +312,9 @@ private:
  * that holds the rows, and Matrix::finalize() then brings them to the ranks
  * that own them
  *
- * A rank adds a whole row that it owns with add_row(), which writes to the
- * storage of PETSc when the type of the matrix is AIJ
+ * A rank adds a whole row that it owns with add_row(), in the functions
+ * that share an element with the row, which writes to the storage of PETSc
+ * when the type of the matrix is AIJ
  *
  * Rows and columns are those of the spaces of the two fields, as each
  * numbers its own functions: the block finds them in the matrix
@@ -347,26 +369,31 @@ public:
              const Eigen::MatrixXd& values);
 
     /**
-     * @brief Adds a value to every nonzero of the block in a row that the
-     *        calling rank owns
+     * @brief Adds a value, in a row that the calling rank owns, to the
+     *        nonzero of every column of the block that shares an element
+     *        with the row
      *
-     * When the columns of the stencil all belong to the rank, its nonzeros
-     * follow one another in the diagonal block of PETSc in the order of the
-     * stencil, and take their values in one pass. Otherwise each value
-     * goes to the place of its nonzero, which the matrix found at
-     * construction. A matrix of a type other than AIJ takes the row
-     * through PETSc
+     * Those columns are the stencil of the row with Pattern::elements,
+     * whatever the pattern of the matrix: the other nonzeros of a matrix of
+     * Pattern::faces keep their values
+     *
+     * When the columns of the stencil all belong to the rank, and the
+     * matrix is of Pattern::elements, its nonzeros follow one another in
+     * the diagonal block of PETSc in the order of the stencil, and take
+     * their values in one pass. Otherwise each value goes to the place of
+     * its nonzero, which the matrix found at construction. A matrix of a
+     * type other than AIJ takes the row through PETSc
      *
      * @param row Number of the row among those of the field of the rows
      *        that the calling rank owns, in the order of their global
      *        indices
-     * @param values Value for each column of the stencil of the row in the
-     *        field of the columns, in the order of
+     * @param values Value for each column of that stencil of the row in
+     *        the field of the columns, in the order of
      *        FunctionSpace::stencil_of()
      *
      * @pre @p row lies in [0, number of functions of the field of the rows
      *      that the calling rank owns)
-     * @pre @p values has the size of the stencil of the row
+     * @pre @p values has the size of that stencil of the row
      * @pre Matrix::finalize() is called before the matrix is used
      */
     void add_row(std::int32_t row, std::span<const double> values);
