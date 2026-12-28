@@ -6,6 +6,7 @@
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
+#include <iguanax/conditions/mixed_nitsche_condition.hpp>
 #include <iguanax/conditions/nitsche_condition.hpp>
 #include <iguanax/dofs/index_map.hpp>
 #include <iguanax/forms/bilinear_form.hpp>
@@ -57,12 +58,15 @@ using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
+using iguanax::ImposedField;
 using iguanax::IndexMap;
 using iguanax::KnotVector;
 using iguanax::LinearForm;
 using iguanax::LinearTerm;
 using iguanax::Matrix;
+using iguanax::MixedFluxTerm;
 using iguanax::MixedFunctionSpace;
+using iguanax::MixedNitscheCondition;
 using iguanax::NitscheCondition;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
@@ -1390,6 +1394,224 @@ std::vector<std::array<int, 2>> each_with_itself_and_last(int num_fields)
     }
 
     return pairs;
+}
+
+/// @brief Viscosity of the fluid of the conditions on several fields
+constexpr double viscosity = 1.5;
+
+/// @brief The components of the velocity of a fluid, each with its flux:
+///        component m of the flux of component k is mu (d_m u_k + d_k u_m)
+///        - p delta_km, two terms of the velocity, which are the same one
+///        when k = m, and then one of the pressure, the field after the
+///        components
+template<int d> std::vector<ImposedField<d>> velocity_with_traction()
+{
+    std::vector<ImposedField<d>> components(static_cast<std::size_t>(d));
+
+    // Loop over the components k of the velocity
+    for (int k = 0; k < d; ++k) {
+        ImposedField<d>& component = components[static_cast<std::size_t>(k)];
+        component.field = k;
+
+        // Loop over the directions m of the flux
+        for (int m = 0; m < d; ++m) {
+            MixedFluxTerm<d> own{k, {}, viscosity};
+            MixedFluxTerm<d> transposed{m, {}, viscosity};
+            own.orders[m] = 1;
+            transposed.orders[k] = 1;
+
+            std::vector<MixedFluxTerm<d>>& terms =
+                component.flux[static_cast<std::size_t>(m)];
+            terms = {own, transposed};
+
+            if (k == m) {
+                terms.push_back(MixedFluxTerm<d>{d, {}, -1.0});
+            }
+        }
+    }
+
+    return components;
+}
+
+/// @brief Value to impose on component k of the velocity at a point of a
+///        list, of which each column holds the coordinates of one: no two
+///        components alike
+double velocity_at(const Eigen::MatrixXd& points, Eigen::Index q, int k)
+{
+    double phase = 0.7 * k;
+
+    for (Eigen::Index l = 0; l < points.rows(); ++l) {
+        phase += (1.3 + 0.4 * static_cast<double>(l)) * points(l, q);
+    }
+
+    return 1.5 + k + std::cos(phase);
+}
+
+/// @brief Differences, relative to their norms, between the matrix and the
+///        vector of the conditions on the velocity of a fluid assembled on
+///        every face of the grid, with a factor theta_f for each field,
+///        and the terms of those conditions written here and assembled one
+///        by one into their blocks. For component k on the face normal to
+///        m, with s the sign of the side:
+///        - the condition of the component alone, with the flux
+///          c d_m u_k, c = 2 mu when k = m and mu otherwise, and the
+///          constant chi c
+///        - when k != m, the form -s mu <d_k u_m, v_k> with the normal
+///          component, its adjoint -theta_m s mu <u_k, d_k v_m> and the
+///          load -theta_m s mu <g_k, d_k v_m>
+///        - when k = m, the form s <p, v_m> with the pressure, its adjoint
+///          theta_p s <q, u_m> and the load theta_p s <g_m, q>
+template<int d>
+std::array<double, 2> mixed_condition_assembly_errors(
+    const std::array<GaussLegendre, d>& rules,
+    const CartesianPartition<d>& elements,
+    const std::vector<double>& theta,
+    double chi)
+{
+    const Quadrature<d> quadrature(rules);
+    const MixedFunctionSpace<d> mixed(velocity_and_pressure<d>(), elements);
+    const std::vector<ImposedField<d>> imposed = velocity_with_traction<d>();
+
+    Matrix matrix(mixed, every_pair(d + 1));
+    Matrix expected_matrix(mixed, every_pair(d + 1));
+    Vector vector(mixed);
+    Vector expected_vector = vector.duplicate();
+
+    // A coefficient of one
+    const auto one = [](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+        values.setOnes();
+    };
+
+    // Loop over the directions m normal to the faces
+    for (int m = 0; m < d; ++m) {
+        // Loop over the two sides of direction m
+        for (const Side side : {Side::lower, Side::upper}) {
+            const Face face{m, side};
+            const double sign = side == Side::lower ? -1.0 : 1.0;
+
+            std::vector<double> constants(static_cast<std::size_t>(d),
+                                          chi * viscosity);
+            constants[static_cast<std::size_t>(m)] *= 2.0;
+
+            const MixedNitscheCondition<d> condition(mixed, quadrature, face,
+                                                     imposed, theta, constants);
+
+            assemble(condition, mixed, matrix);
+            assemble(
+                condition, mixed,
+                [](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
+                    // Loop over the points q of the face
+                    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                        // Loop over the components k of the velocity
+                        for (int k = 0; k < d; ++k) {
+                            values(q, k) = velocity_at(points, q, k);
+                        }
+                    }
+                },
+                vector);
+
+            // Loop over the components k of the velocity
+            for (int k = 0; k < d; ++k) {
+                const std::size_t field_k = static_cast<std::size_t>(k);
+                const FunctionSpace<d>& component = mixed.field(k);
+
+                Flux<d> flux;
+                FluxTerm<d> normal_derivative{
+                    {}, k == m ? 2.0 * viscosity : viscosity};
+                normal_derivative.orders[static_cast<std::size_t>(m)] = 1;
+                flux[static_cast<std::size_t>(m)] = {normal_derivative};
+
+                const NitscheCondition<d> own(component, quadrature, face, flux,
+                                              theta[field_k],
+                                              constants[field_k]);
+
+                assemble(own, component, expected_matrix.block(k, k));
+                assemble(
+                    own, component,
+                    [k](const Eigen::MatrixXd& points,
+                        Eigen::MatrixXd& values) {
+                        // Loop over the points q of the face
+                        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                            values(q, 0) = velocity_at(points, q, k);
+                        }
+                    },
+                    expected_vector.block(k));
+
+                // The forms between two fields: with the normal component
+                // when it is another one, and with the pressure when it is
+                // the same
+                const int o = k != m ? m : d;
+                const FunctionSpace<d>& other = mixed.field(o);
+                const double factor = k != m ? -sign * viscosity : sign;
+                const double adjoint_factor =
+                    theta[static_cast<std::size_t>(o)] * factor;
+                BilinearTerm<d> term{{}, {}, factor};
+                BilinearTerm<d> adjoint_term{{}, {}, adjoint_factor};
+                LinearTerm<d> load_term{{}};
+
+                if (k != m) {
+                    term.trial_orders[field_k] = 1;
+                    adjoint_term.test_orders[field_k] = 1;
+                    load_term.test_orders[field_k] = 1;
+                }
+
+                const BilinearForm<d> between(component, other, quadrature,
+                                              face, {term});
+
+                assemble(between, component, other, one,
+                         expected_matrix.block(k, o));
+
+                if (adjoint_factor == 0.0) {
+                    continue;
+                }
+
+                const BilinearForm<d> adjoint(other, component, quadrature,
+                                              face, {adjoint_term});
+                const LinearForm<d> load(other, quadrature, face, {load_term});
+
+                assemble(adjoint, other, component, one,
+                         expected_matrix.block(o, k));
+                assemble(
+                    load, other,
+                    [k, adjoint_factor](const Eigen::MatrixXd& points,
+                                        Eigen::MatrixXd& values) {
+                        // Loop over the points q of the face
+                        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                            values(q, 0) =
+                                adjoint_factor * velocity_at(points, q, k);
+                        }
+                    },
+                    expected_vector.block(o));
+            }
+        }
+    }
+
+    matrix.finalize();
+    expected_matrix.finalize();
+    vector.finalize();
+    expected_vector.finalize();
+
+    // Differences, which every rank computes alike
+    PetscReal matrix_norm = 0.0;
+    PetscReal matrix_error = 0.0;
+    PetscReal vector_norm = 0.0;
+    PetscReal vector_error = 0.0;
+    check(MatNorm(expected_matrix.mat(), NORM_FROBENIUS, &matrix_norm));
+    check(MatAXPY(expected_matrix.mat(), -1.0, matrix.mat(),
+                  SAME_NONZERO_PATTERN));
+    check(MatNorm(expected_matrix.mat(), NORM_FROBENIUS, &matrix_error));
+    check(VecNorm(expected_vector.vec(), NORM_2, &vector_norm));
+    check(VecAXPY(expected_vector.vec(), -1.0, vector.vec()));
+    check(VecNorm(expected_vector.vec(), NORM_2, &vector_error));
+
+    // Terms too small to compare against would hide a difference, and so
+    // would a difference that is not a number: a failing value for both
+    if (matrix_norm < 1.0 || vector_norm < 1.0 || !std::isfinite(matrix_error)
+        || !std::isfinite(vector_error)) {
+        return {1.0, 1.0};
+    }
+
+    return {matrix_error / matrix_norm, vector_error / vector_norm};
 }
 
 } // namespace
@@ -3064,4 +3286,165 @@ TEST_CASE("A block of other fields, or a matrix or a vector of several "
 
     matrix.finalize();
     vector.finalize();
+}
+
+TEST_CASE("A condition on several fields assembled on the faces of the grid "
+          "gives its terms, assembled one by one into their blocks",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size) || !grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    // The velocity of a fluid on every face, with the symmetric method, the
+    // skew-symmetric one with the pressure left out of the test side, and a
+    // different factor for each field, which tells the factor of a field
+    // from that of another
+    const GaussLegendre rule(num_points);
+
+    SECTION("In one direction")
+    {
+        if (size > 5) {
+            SKIP("Five elements hold five ranks at most");
+        }
+
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+        const std::vector<std::vector<double>> factors{
+            {1.0, 1.0}, {-1.0, 0.0}, {1.0, 0.4}};
+
+        for (const std::vector<double>& theta : factors) {
+            const std::array<double, 2> errors =
+                mixed_condition_assembly_errors<1>({rule}, elements, theta,
+                                                   2.0);
+
+            CAPTURE(theta[0], theta[1], errors[0], errors[1]);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+        }
+    }
+
+    SECTION("In two directions")
+    {
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+        const std::vector<std::vector<double>> factors{
+            {1.0, 1.0, 1.0}, {-1.0, -1.0, 0.0}, {1.0, 0.4, -0.2}};
+
+        for (const std::vector<double>& theta : factors) {
+            const std::array<double, 2> errors =
+                mixed_condition_assembly_errors<2>({rule, rule}, elements,
+                                                   theta, 2.0);
+
+            CAPTURE(theta[0], theta[1], theta[2], errors[0], errors[1]);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+        }
+    }
+
+    SECTION("In three directions")
+    {
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+        const std::vector<std::vector<double>> factors{{1.0, 1.0, 1.0, 1.0},
+                                                       {-1.0, -1.0, -1.0, 0.0},
+                                                       {1.0, 0.4, -0.2, -0.8}};
+
+        for (const std::vector<double>& theta : factors) {
+            const std::array<double, 2> errors =
+                mixed_condition_assembly_errors<3>({rule, rule, rule}, elements,
+                                                   theta, 2.0);
+
+            CAPTURE(theta[0], theta[1], theta[2], theta[3], errors[0],
+                    errors[1]);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+        }
+    }
+}
+
+TEST_CASE("A condition on several fields is refused by a matrix without the "
+          "block of one of its pairs, by a vector without one of its fields, "
+          "and by those of a space of other sizes",
+          "[assemble]")
+{
+    const int size = num_ranks();
+
+    if (!grids_2d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const GaussLegendre rule(num_points);
+    const Quadrature<2> quadrature({rule, rule});
+    const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                         grids_2d.at(size));
+    const MixedFunctionSpace<2> mixed(velocity_and_pressure<2>(), elements);
+    const std::vector<ImposedField<2>> imposed = velocity_with_traction<2>();
+    const std::vector<double> constants{6.0, 3.0};
+    const Face face{0, Side::upper};
+
+    // On a face normal to direction 0, the pressure on the test side needs
+    // the block of the rows of the pressure and the columns of component 0
+    const MixedNitscheCondition<2> condition(mixed, quadrature, face, imposed,
+                                             std::vector<double>{1.0, 1.0, 1.0},
+                                             constants);
+    const MixedNitscheCondition<2> pressure_free(
+        mixed, quadrature, face, imposed, std::vector<double>{1.0, 1.0, 0.0},
+        constants);
+
+    std::vector<std::array<int, 2>> pairs = every_pair(3);
+    std::erase(pairs, std::array<int, 2>{2, 0});
+
+    Matrix without_block(mixed, pairs);
+    Matrix of_one_field(mixed.field(0), mixed.field(0));
+    Vector vector(mixed);
+    Vector of_one_field_vector(mixed.field(0).index_map());
+
+    // The same fields with the two components exchanged: a space with the
+    // same pairs, whose blocks have other sizes
+    const std::vector<std::array<KnotVector, 2>> fields =
+        velocity_and_pressure<2>();
+    const MixedFunctionSpace<2> exchanged({fields[1], fields[0], fields[2]},
+                                          elements);
+
+    REQUIRE(mixed.field(0).index_map().num_global()
+            != mixed.field(1).index_map().num_global());
+
+    Matrix of_other_sizes(exchanged, every_pair(3));
+    Vector vector_of_other_sizes(exchanged);
+
+    // The values of the two components
+    const auto data = [](const Eigen::MatrixXd& points,
+                         Eigen::MatrixXd& values) {
+        // Loop over the points q of the face
+        for (Eigen::Index q = 0; q < points.cols(); ++q) {
+            values(q, 0) = velocity_at(points, q, 0);
+            values(q, 1) = velocity_at(points, q, 1);
+        }
+    };
+
+    // The blocks are the same on every rank, so all the ranks throw alike,
+    // before anything is added
+    REQUIRE_THROWS_AS(assemble(condition, mixed, without_block),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, mixed, of_one_field),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, mixed, data, of_one_field_vector),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, mixed, of_other_sizes),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, mixed, data, vector_of_other_sizes),
+                      std::invalid_argument);
+
+    // With the pressure left out of the test side that block is not needed
+    REQUIRE_NOTHROW(assemble(pressure_free, mixed, without_block));
+    REQUIRE_NOTHROW(assemble(condition, mixed, data, vector));
+
+    without_block.finalize();
+    of_one_field.finalize();
+    of_other_sizes.finalize();
+    vector.finalize();
+    of_one_field_vector.finalize();
+    vector_of_other_sizes.finalize();
 }

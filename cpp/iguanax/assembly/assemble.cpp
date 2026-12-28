@@ -6,6 +6,7 @@
 #include "iguanax/assembly/assemble.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -497,6 +498,254 @@ void assemble(const NitscheCondition<d>& condition,
     }
 }
 
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const MixedNitscheCondition<d>& condition,
+              const MixedFunctionSpace<d>& space,
+              Matrix& matrix)
+{
+    // The blocks of the matrix that take those of the condition. The pairs
+    // of fields and the sizes are the same on every rank, so that all of
+    // them throw alike, here or in Matrix::block()
+    const std::size_t num_blocks =
+        static_cast<std::size_t>(condition.num_blocks());
+    std::vector<MatrixBlock> blocks;
+    std::vector<const FunctionSpace<d>*> row_fields;
+    std::vector<const FunctionSpace<d>*> column_fields;
+
+    blocks.reserve(num_blocks);
+    row_fields.reserve(num_blocks);
+    column_fields.reserve(num_blocks);
+
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const std::array<int, 2> fields =
+            condition.fields_of(static_cast<int>(b));
+
+        blocks.push_back(matrix.block(fields[0], fields[1]));
+        row_fields.push_back(&space.field(fields[0]));
+        column_fields.push_back(&space.field(fields[1]));
+
+        if (blocks[b].num_rows() != row_fields[b]->index_map().num_global()
+            || blocks[b].num_columns()
+                   != column_fields[b]->index_map().num_global()) {
+            throw std::invalid_argument(
+                "assemble: "
+                "the blocks must have the sizes of their fields");
+        }
+    }
+
+    // Elements of the rank, which the fields number as their box with
+    // direction 0 fastest, and those of them that touch the face of the
+    // grid of the condition
+    const CartesianPartition<d>& elements = space.field(0).elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+    const auto [begin, end] = elements.owned_box_on(condition.face());
+
+    // Matrices of a face and scratch memory, reused by every face
+    typename MixedNitscheCondition<d>::Workspace workspace;
+    std::vector<Eigen::MatrixXd> face_matrices;
+
+    if constexpr (d == 1) {
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 on the face
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            condition.matrices_on({e_0}, workspace, face_matrices);
+
+            // Loop over the blocks b of the condition
+            for (std::size_t b = 0; b < num_blocks; ++b) {
+                blocks[b].add(row_fields[b]->dofs_on(e),
+                              column_fields[b]->dofs_on(e), face_matrices[b]);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 on the face, along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                condition.matrices_on({e_0, e_1}, workspace, face_matrices);
+
+                // Loop over the blocks b of the condition
+                for (std::size_t b = 0; b < num_blocks; ++b) {
+                    blocks[b].add(row_fields[b]->dofs_on(e),
+                                  column_fields[b]->dofs_on(e),
+                                  face_matrices[b]);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 on the face, along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    condition.matrices_on({e_0, e_1, e_2}, workspace,
+                                          face_matrices);
+
+                    // Loop over the blocks b of the condition
+                    for (std::size_t b = 0; b < num_blocks; ++b) {
+                        blocks[b].add(row_fields[b]->dofs_on(e),
+                                      column_fields[b]->dofs_on(e),
+                                      face_matrices[b]);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const MixedNitscheCondition<d>& condition,
+              const MixedFunctionSpace<d>& space,
+              const ConditionData& data,
+              Vector& vector)
+{
+    // The blocks of the vector that take the vectors of the condition. The
+    // fields and the sizes are the same on every rank, so that all of them
+    // throw alike, here or in Vector::block()
+    const std::size_t num_vectors =
+        static_cast<std::size_t>(condition.num_vectors());
+    std::vector<VectorBlock> blocks;
+    std::vector<const FunctionSpace<d>*> fields;
+
+    blocks.reserve(num_vectors);
+    fields.reserve(num_vectors);
+
+    for (std::size_t v = 0; v < num_vectors; ++v) {
+        const int field = condition.field_of(static_cast<int>(v));
+
+        blocks.push_back(vector.block(field));
+        fields.push_back(&space.field(field));
+
+        if (blocks[v].num_global() != fields[v]->index_map().num_global()) {
+            throw std::invalid_argument(
+                "assemble: "
+                "the blocks must have the sizes of their fields");
+        }
+    }
+
+    // Elements of the rank, which the fields number as their box with
+    // direction 0 fastest, and those of them that touch the face of the
+    // grid of the condition
+    const CartesianPartition<d>& elements = space.field(0).elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+    const auto [begin, end] = elements.owned_box_on(condition.face());
+
+    // Points, data and vectors of a face and scratch memory, reused by
+    // every face
+    const Eigen::Index num_imposed = condition.num_imposed();
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd values;
+    typename MixedNitscheCondition<d>::Workspace workspace;
+    std::vector<Eigen::VectorXd> face_vectors;
+
+    if constexpr (d == 1) {
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 on the face
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            condition.points_on({e_0}, points);
+            values.resize(points.cols(), num_imposed);
+            data(points, values);
+            condition.vectors_on({e_0}, values, workspace, face_vectors);
+
+            // Loop over the vectors v of the condition
+            for (std::size_t v = 0; v < num_vectors; ++v) {
+                blocks[v].add(fields[v]->dofs_on(e), face_vectors[v]);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 on the face, along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                condition.points_on({e_0, e_1}, points);
+                values.resize(points.cols(), num_imposed);
+                data(points, values);
+                condition.vectors_on({e_0, e_1}, values, workspace,
+                                     face_vectors);
+
+                // Loop over the vectors v of the condition
+                for (std::size_t v = 0; v < num_vectors; ++v) {
+                    blocks[v].add(fields[v]->dofs_on(e), face_vectors[v]);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 on the face, along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    condition.points_on({e_0, e_1, e_2}, points);
+                    values.resize(points.cols(), num_imposed);
+                    data(points, values);
+                    condition.vectors_on({e_0, e_1, e_2}, values, workspace,
+                                         face_vectors);
+
+                    // Loop over the vectors v of the condition
+                    for (std::size_t v = 0; v < num_vectors; ++v) {
+                        blocks[v].add(fields[v]->dofs_on(e), face_vectors[v]);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const FunctionSpace<1>&,
                           const FunctionSpace<1>&,
@@ -520,6 +769,13 @@ template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
                           const ConditionData&,
                           VectorBlock);
+template void assemble<1>(const MixedNitscheCondition<1>&,
+                          const MixedFunctionSpace<1>&,
+                          Matrix&);
+template void assemble<1>(const MixedNitscheCondition<1>&,
+                          const MixedFunctionSpace<1>&,
+                          const ConditionData&,
+                          Vector&);
 template void assemble<2>(const SeparableBilinearForm<2>&,
                           const FunctionSpace<2>&,
                           const FunctionSpace<2>&,
@@ -543,6 +799,13 @@ template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
                           const ConditionData&,
                           VectorBlock);
+template void assemble<2>(const MixedNitscheCondition<2>&,
+                          const MixedFunctionSpace<2>&,
+                          Matrix&);
+template void assemble<2>(const MixedNitscheCondition<2>&,
+                          const MixedFunctionSpace<2>&,
+                          const ConditionData&,
+                          Vector&);
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionSpace<3>&,
                           const FunctionSpace<3>&,
@@ -566,5 +829,12 @@ template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,
                           const ConditionData&,
                           VectorBlock);
+template void assemble<3>(const MixedNitscheCondition<3>&,
+                          const MixedFunctionSpace<3>&,
+                          Matrix&);
+template void assemble<3>(const MixedNitscheCondition<3>&,
+                          const MixedFunctionSpace<3>&,
+                          const ConditionData&,
+                          Vector&);
 
 } // namespace iguanax

@@ -10,6 +10,7 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/conditions/mixed_nitsche_condition.hpp"
 #include "iguanax/conditions/nitsche_condition.hpp"
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
@@ -17,6 +18,7 @@
 #include "iguanax/linalg/matrix.hpp"
 #include "iguanax/linalg/vector.hpp"
 #include "iguanax/spaces/function_space.hpp"
+#include "iguanax/spaces/mixed_function_space.hpp"
 
 namespace iguanax
 {
@@ -51,8 +53,10 @@ using Coefficient =
  *
  * It is called once per face with the coordinates of all its points, of
  * size (d,num_points) with one column per point, and fills the values of
- * the data there, of size (num_points,1), which the caller has already
- * sized
+ * the data there, which the caller has already sized: of size
+ * (num_points,1) for the condition of one space, and of size
+ * (num_points,num_imposed), with a column per imposed field, for that of a
+ * space of several
  */
 using ConditionData =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
@@ -254,6 +258,79 @@ void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
               const ConditionData& data,
               VectorBlock vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a condition on some fields of a
+ *        space of several, on the elements of the calling rank that touch
+ *        the face of the grid of the condition
+ *
+ * Every rank adds the matrix of each block of the condition on the face of
+ * each of those elements to the block of its two fields in the matrix, in
+ * the rows and the columns of their functions active on the element. A rank
+ * away from that face of the grid adds nothing. It does not communicate:
+ * the rows of the functions that other ranks own are kept by the matrix,
+ * and Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on a face of the grid
+ * @param space Space of the fields
+ * @param matrix Matrix of the space, with a block for each pair of fields
+ *        of the blocks of the condition
+ *
+ * @throws std::invalid_argument If the matrix has no block for a pair of
+ *         fields of a block of the condition, which every rank finds alike
+ * @throws std::invalid_argument If a block of the matrix has not the sizes
+ *         of its two fields
+ *
+ * @pre @p condition and @p matrix were built on @p space: the sizes do not
+ *      tell two spaces of equal sizes apart
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const MixedNitscheCondition<d>& condition,
+              const MixedFunctionSpace<d>& space,
+              Matrix& matrix);
+
+/**
+ * @brief Adds to a vector the vectors of a condition on some fields of a
+ *        space of several, on the elements of the calling rank that touch
+ *        the face of the grid of the condition
+ *
+ * Every rank evaluates the data at the points of the face of each of those
+ * elements, the values that the condition imposes there on each field, and
+ * adds the vector of each field of the condition on the face to the block
+ * of that field in the vector, at its functions active on the element. A
+ * rank away from that face of the grid adds nothing. It does not
+ * communicate: the values of the functions that other ranks own are kept by
+ * the vector, and Vector::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on a face of the grid
+ * @param space Space of the fields
+ * @param data Values that the condition imposes at the points of a face,
+ *        with a column per imposed field in the order the condition was
+ *        given them
+ * @param vector Vector of the space
+ *
+ * @throws std::invalid_argument If the vector has no block for a field of
+ *         a vector of the condition, which every rank finds alike
+ * @throws std::invalid_argument If a block of the vector has not the size
+ *         of its field
+ *
+ * @pre @p condition and @p vector were built on @p space: the sizes do not
+ *      tell two spaces of equal sizes apart
+ * @pre @p data does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const MixedNitscheCondition<d>& condition,
+              const MixedFunctionSpace<d>& space,
+              const ConditionData& data,
+              Vector& vector);
 
 } // namespace iguanax
 
