@@ -5,8 +5,7 @@
 
 #include <iguanax/assembly/assemble.hpp>
 #include <iguanax/basis/tensor_bspline.hpp>
-#include <iguanax/conditions/nitsche_condition.hpp>
-#include <iguanax/forms/bilinear_form.hpp>
+#include <iguanax/conditions/mixed_nitsche_condition.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
@@ -40,22 +39,21 @@
 #include <petscsys.h>
 
 using iguanax::assemble;
-using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::CartesianPartition;
 using iguanax::divergence_conforming;
 using iguanax::Face;
-using iguanax::Flux;
-using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
+using iguanax::ImposedField;
 using iguanax::KnotVector;
 using iguanax::LinearForm;
 using iguanax::LinearSolver;
 using iguanax::LinearTerm;
 using iguanax::Matrix;
+using iguanax::MixedFluxTerm;
 using iguanax::MixedFunctionSpace;
-using iguanax::NitscheCondition;
+using iguanax::MixedNitscheCondition;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::Side;
@@ -94,11 +92,13 @@ using iguanax::Vector;
 //
 //     s (mu (d_m u_k + d_k u_m) - p delta_km)
 //
-// Its first term is the flux of component k alone, which the condition of
-// that component takes as its flux, with the constant c = mu. When k = m
-// the second term is that same derivative, so c = 2 mu. Otherwise it pairs
-// component k with the normal one. The pressure pairs with the normal
-// component
+// which is row k of the stress along direction m: the flux of component k,
+// with terms of that component, of the normal one and of the pressure. One
+// condition per face imposes the whole velocity through those fluxes, with
+// the factor theta for the components of the velocity and phi for the
+// pressure. The constant c of a component is that of its own normal
+// derivative: 2 mu for the component normal to the face, where the two
+// terms of the velocity are one, and mu for the others
 
 namespace
 {
@@ -562,13 +562,6 @@ struct Errors
     double asymmetry;
 };
 
-/// @brief Fills the values of a coefficient with ones: the constants of the
-///        forms on faces are those of their terms
-void ones(const Eigen::MatrixXd&, Eigen::MatrixXd& values)
-{
-    values.setOnes();
-}
-
 /// @brief Errors of the Stokes problem of a flow with a method, on the
 ///        divergence-conforming spaces of some pressure knots. The traction
 ///        is given on one face of the grid and the velocity on the others,
@@ -580,8 +573,8 @@ void ones(const Eigen::MatrixXd&, Eigen::MatrixXd& values)
 ///        against that. The matrix has a block for each pair of components
 ///        of the velocity and for each component with the pressure, both
 ///        ways, all added by rows, and one of the pressure with itself when
-///        it is pinned, for the diagonal of its row. The terms of the faces
-///        are added by elements. The forms are integrated with two points
+///        it is pinned, for the diagonal of its row. The condition of each
+///        face is added by elements. The forms are integrated with two points
 ///        more than the largest degree of the pressure, and the errors with
 ///        four more, on the elements of each rank. The values of each field
 ///        are read from the local values of the solution after those of the
@@ -707,21 +700,54 @@ Errors errors_of(
             load.block(k));
     }
 
+    // Row k of the stress is the flux of component k of the velocity: its
+    // component m is mu (d_m u_k + d_k u_m) - p delta_km, two terms of the
+    // velocity, which are the same one when k = m, and then one of the
+    // pressure
+    std::vector<ImposedField<d>> imposed(static_cast<std::size_t>(d));
+
+    // Loop over the components k of the velocity
+    for (int k = 0; k < d; ++k) {
+        ImposedField<d>& component = imposed[static_cast<std::size_t>(k)];
+        component.field = k;
+
+        // Loop over the directions m of the flux
+        for (int m = 0; m < d; ++m) {
+            MixedFluxTerm<d> own{k, {}, viscosity};
+            MixedFluxTerm<d> transposed{m, {}, viscosity};
+            own.orders[m] = 1;
+            transposed.orders[k] = 1;
+
+            std::vector<MixedFluxTerm<d>>& terms =
+                component.flux[static_cast<std::size_t>(m)];
+            terms = {own, transposed};
+
+            if (k == m) {
+                terms.push_back(MixedFluxTerm<d>{d, {}, -1.0});
+            }
+        }
+    }
+
+    // The components of the velocity take part in the test side of the
+    // fluxes with the factor of the method, and the pressure with one or
+    // not at all
+    std::vector<double> theta(static_cast<std::size_t>(d) + 1, method.theta);
+    theta.back() = method.test_pressure ? 1.0 : 0.0;
+
     // Loop over the directions m normal to the faces
     for (int m = 0; m < d; ++m) {
         // Loop over the two sides of direction m
         for (const Side side : {Side::lower, Side::upper}) {
             const Face face{m, side};
-            const double sign = side == Side::lower ? -1.0 : 1.0;
-            const bool has_traction = traction_face.has_value()
-                                      && traction_face->direction == m
-                                      && traction_face->side == side;
 
-            // Loop over the components k of the velocity
-            for (int k = 0; k < d; ++k) {
-                const FunctionSpace<d>& component = mixed.field(k);
+            if (traction_face.has_value() && traction_face->direction == m
+                && traction_face->side == side) {
+                const double sign = side == Side::lower ? -1.0 : 1.0;
 
-                if (has_traction) {
+                // Loop over the components k of the velocity
+                for (int k = 0; k < d; ++k) {
+                    const FunctionSpace<d>& component = mixed.field(k);
+
                     // <t, v>, with t_k = s (mu (d_m u_k + d_k u_m)
                     // - p delta_km)
                     const LinearForm<d> traction(component, quadrature, face,
@@ -746,120 +772,39 @@ Errors errors_of(
                             }
                         },
                         load.block(k));
-
-                    continue;
                 }
 
-                // The flux of component k alone, s c d_m u_k, with its
-                // adjoint term, its penalty and the values g_k
-                const double constant = k == m ? 2.0 * viscosity : viscosity;
-                Flux<d> flux;
-                FluxTerm<d> normal_derivative{{}, constant};
-                normal_derivative.orders[m] = 1;
-                flux[m] = {normal_derivative};
-
-                const NitscheCondition<d> condition(component, quadrature, face,
-                                                    flux, method.theta,
-                                                    chi * constant);
-
-                assemble(condition, component, matrix.block(k, k));
-                assemble(
-                    condition, component,
-                    [&flow, k](const Eigen::MatrixXd& points,
-                               Eigen::MatrixXd& values) {
-                        FlowValues<d> exact;
-
-                        // Loop over the points q of the face
-                        for (Eigen::Index q = 0; q < points.cols(); ++q) {
-                            evaluate(flow, points, q, exact);
-
-                            values(q, 0) = exact.velocity[k];
-                        }
-                    },
-                    load.block(k));
-
-                if (k != m) {
-                    const FunctionSpace<d>& normal = mixed.field(m);
-
-                    // -s mu <d_k u_m, v_k>: the rest of the traction of
-                    // component k, from the normal component
-                    BilinearTerm<d> cross_term{{}, {}, -sign * viscosity};
-                    cross_term.trial_orders[k] = 1;
-
-                    const BilinearForm<d> cross(component, normal, quadrature,
-                                                face, {cross_term});
-
-                    assemble(cross, component, normal, ones,
-                             matrix.block(k, m));
-
-                    // Its adjoint term, -theta s mu <u_k - g_k, d_k v_m>,
-                    // in the rows of the normal component
-                    const double factor = -method.theta * sign * viscosity;
-                    BilinearTerm<d> adjoint_term{{}, {}, factor};
-                    LinearTerm<d> data_term{{}};
-                    adjoint_term.test_orders[k] = 1;
-                    data_term.test_orders[k] = 1;
-
-                    const BilinearForm<d> adjoint(normal, component, quadrature,
-                                                  face, {adjoint_term});
-                    const LinearForm<d> data(normal, quadrature, face,
-                                             {data_term});
-
-                    assemble(adjoint, normal, component, ones,
-                             matrix.block(m, k));
-                    assemble(
-                        data, normal,
-                        [&flow, k, factor](const Eigen::MatrixXd& points,
-                                           Eigen::MatrixXd& values) {
-                            FlowValues<d> exact;
-
-                            // Loop over the points q of the face
-                            for (Eigen::Index q = 0; q < points.cols(); ++q) {
-                                evaluate(flow, points, q, exact);
-
-                                values(q, 0) = factor * exact.velocity[k];
-                            }
-                        },
-                        load.block(m));
-                }
-                else {
-                    // s <p, v_m>: the pressure of the traction
-                    const BilinearForm<d> pressure_of_traction(
-                        component, pressure_space, quadrature, face,
-                        {BilinearTerm<d>{{}, {}, sign}});
-
-                    assemble(pressure_of_traction, component, pressure_space,
-                             ones, matrix.block(m, d));
-
-                    if (!method.test_pressure) {
-                        continue;
-                    }
-
-                    // s <q, u_m - g_m>: the pressure on the test side
-                    const BilinearForm<d> tested(
-                        pressure_space, component, quadrature, face,
-                        {BilinearTerm<d>{{}, {}, sign}});
-                    const LinearForm<d> tested_data(pressure_space, quadrature,
-                                                    face, {LinearTerm<d>{{}}});
-
-                    assemble(tested, pressure_space, component, ones,
-                             matrix.block(d, m));
-                    assemble(
-                        tested_data, pressure_space,
-                        [&flow, m, sign](const Eigen::MatrixXd& points,
-                                         Eigen::MatrixXd& values) {
-                            FlowValues<d> exact;
-
-                            // Loop over the points q of the face
-                            for (Eigen::Index q = 0; q < points.cols(); ++q) {
-                                evaluate(flow, points, q, exact);
-
-                                values(q, 0) = sign * exact.velocity[m];
-                            }
-                        },
-                        load.block(d));
-                }
+                continue;
             }
+
+            // The constant of the penalty of each component, by that of
+            // its normal derivative in its flux: twice the viscosity for
+            // the component normal to the face
+            std::vector<double> constants(static_cast<std::size_t>(d),
+                                          chi * viscosity);
+            constants[static_cast<std::size_t>(m)] = 2.0 * chi * viscosity;
+
+            const MixedNitscheCondition<d> condition(mixed, quadrature, face,
+                                                     imposed, theta, constants);
+
+            assemble(condition, mixed, matrix);
+            assemble(
+                condition, mixed,
+                [&flow](const Eigen::MatrixXd& points,
+                        Eigen::MatrixXd& values) {
+                    FlowValues<d> exact;
+
+                    // Loop over the points q of the face
+                    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                        evaluate(flow, points, q, exact);
+
+                        // Loop over the components k of the velocity
+                        for (int k = 0; k < d; ++k) {
+                            values(q, k) = exact.velocity[k];
+                        }
+                    }
+                },
+                load);
         }
     }
 
@@ -1176,11 +1121,7 @@ TEST_CASE("A velocity and a pressure of the spaces are the solution of their "
     // found to 1e-9 and the pressure, which the penalty of the method
     // conditions worse, to 1e-6: the exact pressure less its value at the
     // first corner, where the pinned one vanishes. Only the method with
-    // theta = 1 and the pressure on the test side has a symmetric matrix.
-    // The adjoint terms multiply u - g, which vanishes for a flow of the
-    // spaces, so a patch does not tell their factor theta: the symmetry of
-    // the matrix does for theta = 1, and for theta = -1 the terms between
-    // two components, which are written here, are checked by nothing
+    // theta = 1 and the pressure on the test side has a symmetric matrix
     SECTION("In two directions")
     {
         for (const Method& method : methods) {
