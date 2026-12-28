@@ -65,10 +65,12 @@ FunctionPartition<d>::FunctionPartition(
         for (int range = 0; range < num_ranges; ++range) {
             const auto [begin, end] = elements.box_of(range * stride);
 
-            // The functions active on the range, from the first one active
-            // on its first element to the last one on its last element
+            // The functions that the range holds, from the first one active
+            // on its first element to the last one active on the element
+            // after its last one, or on its last one where the grid ends
             const int first = knots.first_active(begin[k]);
-            const int last = knots.element_span(end[k] - 1);
+            const int after = std::min(end[k], knots.num_elements() - 1);
+            const int last = knots.element_span(after);
 
             cuts_[k][range] = first;
             widest = std::max(widest, last - first + 1);
@@ -93,17 +95,19 @@ FunctionPartition<d>::FunctionPartition(
 
     // The calling rank owns, in each direction, from the first function
     // active on its first element to the first one of the next range. It
-    // holds up to the last function active on its last element
+    // holds up to the last function active on the element after its last
+    // one, or on its last one where the grid ends
     const auto [begin, end] = elements.owned_box();
 
     for (int k = 0; k < d; ++k) {
         const KnotVector& knots = knot_vectors[k];
         const bool last_range = end[k] == knots.num_elements();
+        const int after = std::min(end[k], knots.num_elements() - 1);
 
         begin_[k] = knots.first_active(begin[k]);
         owned_end_[k] =
             last_range ? knots.num_functions() : knots.first_active(end[k]);
-        local_end_[k] = knots.element_span(end[k] - 1) + 1;
+        local_end_[k] = knots.element_span(after) + 1;
     }
 }
 

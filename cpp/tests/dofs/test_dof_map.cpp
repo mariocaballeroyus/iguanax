@@ -121,7 +121,8 @@ typename CartesianPartition<d>::Box owned_functions(
 }
 
 /// @brief Functions that the calling rank holds, owned and ghost: those
-///        active on its elements
+///        active on its elements and on the elements just after them in
+///        each direction
 template<int d>
 typename CartesianPartition<d>::Box local_functions(
     const std::array<KnotVector, d>& knots,
@@ -131,11 +132,36 @@ typename CartesianPartition<d>::Box local_functions(
     typename CartesianPartition<d>::Box box;
 
     for (int k = 0; k < d; ++k) {
+        const int after = std::min(end[k], knots[k].num_elements() - 1);
+
         box.begin[k] = knots[k].first_active(begin[k]);
-        box.end[k] = knots[k].element_span(end[k] - 1) + 1;
+        box.end[k] = knots[k].element_span(after) + 1;
     }
 
     return box;
+}
+
+/// @brief Boxes of the elements that the calling rank lists, in order: the
+///        one it owns and then, for each direction where the grid goes on,
+///        the layer of elements one past it
+template<int d>
+std::vector<typename CartesianPartition<d>::Box> listed_boxes(
+    const CartesianPartition<d>& elements)
+{
+    const auto [begin, end] = elements.owned_box();
+    std::vector<typename CartesianPartition<d>::Box> boxes{{begin, end}};
+
+    for (int k = 0; k < d; ++k) {
+        if (end[k] < elements.num_elements(k)) {
+            typename CartesianPartition<d>::Box layer{begin, end};
+
+            layer.begin[k] = end[k];
+            layer.end[k] = end[k] + 1;
+            boxes.push_back(layer);
+        }
+    }
+
+    return boxes;
 }
 
 /// @brief Reduces a condition over the ranks: true when it holds on all
@@ -150,7 +176,8 @@ bool on_every_rank(bool condition)
 
 } // namespace
 
-TEST_CASE("Each element lists its functions by their place in the local box",
+TEST_CASE("Each element of a rank, and each one just after them, lists its "
+          "functions by their place in the local box",
           "[dof_map]")
 {
     const int size = num_ranks();
@@ -176,45 +203,58 @@ TEST_CASE("Each element lists its functions by their place in the local box",
                                          grids_3d.at(size));
     const DofMap<3> dof_map(knots, elements);
 
-    // The functions that the rank holds, those active on its elements
+    // The functions that the rank holds, those active on its elements and
+    // on the elements just after them
     const auto [begin, end] = local_functions<3>(knots, elements);
     const int width_0 = end[0] - begin[0];
     const int width_1 = end[1] - begin[1];
 
-    // The elements of a rank follow their global indices, and the
-    // functions of each are found by their place in the local box, in the
-    // order of the rows of the basis: direction 0 fastest
-    const auto [first, last] = elements.owned_box();
+    // The elements of a rank follow their global indices, and after them
+    // come those of each layer, each with direction 0 fastest. The functions
+    // of an element are found by their place in the local box, in the order
+    // of the rows of the basis: direction 0 fastest
+    const std::vector<CartesianPartition<3>::Box> boxes =
+        listed_boxes<3>(elements);
     const std::int64_t first_element = elements.owned_range()[0];
+    std::int32_t element = 0;
     bool found = true;
 
-    // Loop over the elements of the rank
-    for (int e_2 = first[2]; e_2 < last[2]; ++e_2) {
-        for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
-            for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
-                const std::int64_t element =
-                    elements.global_index({e_0, e_1, e_2}) - first_element;
-                const std::span<const std::int32_t> dofs =
-                    dof_map.dofs_on(static_cast<std::int32_t>(element));
+    // Loop over the boxes b: the elements of the rank, then each layer
+    for (std::size_t b = 0; b < boxes.size(); ++b) {
+        const auto [first, last] = boxes[b];
 
-                found = found && std::ssize(dofs) == 3 * 2 * 2;
-                std::size_t r = 0;
+        // Loop over the elements e_2, e_1 and e_0 of the box
+        for (int e_2 = first[2]; e_2 < last[2]; ++e_2) {
+            for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
+                for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
+                    const std::int64_t of_rank =
+                        elements.global_index({e_0, e_1, e_2}) - first_element;
+                    const std::span<const std::int32_t> dofs =
+                        dof_map.dofs_on(element);
 
-                // Loop over the active functions r_2, r_1 and r_0
-                for (int r_2 = 0; found && r_2 < 2; ++r_2) {
-                    for (int r_1 = 0; found && r_1 < 2; ++r_1) {
-                        for (int r_0 = 0; found && r_0 < 3; ++r_0) {
-                            const int i_0 = knots[0].first_active(e_0) + r_0;
-                            const int i_1 = knots[1].first_active(e_1) + r_1;
-                            const int i_2 = knots[2].first_active(e_2) + r_2;
-                            const int place =
-                                (i_0 - begin[0])
-                                + width_0
-                                      * ((i_1 - begin[1])
-                                         + width_1 * (i_2 - begin[2]));
+                    found = found && (b > 0 || element == of_rank)
+                            && std::ssize(dofs) == 3 * 2 * 2;
+                    ++element;
 
-                            found = dofs[r] == place;
-                            ++r;
+                    std::size_t r = 0;
+
+                    // Loop over the active functions r_2, r_1 and r_0
+                    for (int r_2 = 0; found && r_2 < 2; ++r_2) {
+                        for (int r_1 = 0; found && r_1 < 2; ++r_1) {
+                            for (int r_0 = 0; found && r_0 < 3; ++r_0) {
+                                const std::array<int, 3> i{
+                                    knots[0].first_active(e_0) + r_0,
+                                    knots[1].first_active(e_1) + r_1,
+                                    knots[2].first_active(e_2) + r_2};
+                                const int place =
+                                    (i[0] - begin[0])
+                                    + width_0
+                                          * ((i[1] - begin[1])
+                                             + width_1 * (i[2] - begin[2]));
+
+                                found = dofs[r] == place;
+                                ++r;
+                            }
                         }
                     }
                 }
@@ -225,7 +265,8 @@ TEST_CASE("Each element lists its functions by their place in the local box",
     REQUIRE(on_every_rank(found));
 }
 
-TEST_CASE("In one direction, each element lists four functions in a row",
+TEST_CASE("In one direction, each element of a rank and the one after them "
+          "list four functions in a row",
           "[dof_map]")
 {
     const int size = num_ranks();
@@ -247,8 +288,12 @@ TEST_CASE("In one direction, each element lists four functions in a row",
     const auto [first, last] = elements.owned_box();
     bool listed = true;
 
-    // Loop over the elements e_0 of the rank
-    for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
+    // The element after those of the rank is listed after them, where the
+    // grid goes on
+    const int end_of_listed = std::min(last[0] + 1, 8);
+
+    // Loop over the elements e_0 of the rank, and the one after them
+    for (int e_0 = first[0]; e_0 < end_of_listed; ++e_0) {
         const std::span<const std::int32_t> dofs =
             dof_map.dofs_on(e_0 - first[0]);
 
@@ -263,7 +308,8 @@ TEST_CASE("In one direction, each element lists four functions in a row",
     REQUIRE(on_every_rank(listed));
 }
 
-TEST_CASE("A spline is evaluated on every element from local values",
+TEST_CASE("A spline is evaluated on every element of a rank, and on those "
+          "just after them, from local values",
           "[dof_map]")
 {
     const int size = num_ranks();
@@ -306,46 +352,53 @@ TEST_CASE("A spline is evaluated on every element from local values",
 
     const std::span<const double> local = coefficients.local_values();
 
-    // Every rank evaluates the spline on its own elements, at two points
-    // per direction, from its local values alone
+    // Every rank evaluates the spline on its own elements and on those
+    // just after them, at two points per direction, from its local values
+    // alone
     const std::span<const double> t_0 = knots_0.knots();
     const std::span<const double> t_1 = knots_1.knots();
-    const auto [first, last] = elements.owned_box();
+    const std::vector<CartesianPartition<2>::Box> boxes =
+        listed_boxes<2>(elements);
 
     TensorBSpline<2>::Factors factors;
     Eigen::MatrixXd values;
     std::int32_t element = 0;
     double error = 0.0;
 
-    // Loop over the elements e_1 of direction 1
-    for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
-        const double a_1 = t_1[knots_1.element_span(e_1)];
-        const double h_1 = t_1[knots_1.element_span(e_1) + 1] - a_1;
-        const std::array<double, 2> u_1{a_1 + 0.25 * h_1, a_1 + 0.75 * h_1};
+    // Loop over the boxes: the elements of the rank, then each layer
+    for (const auto& [first, last] : boxes) {
+        // Loop over the elements e_1 of direction 1
+        for (int e_1 = first[1]; e_1 < last[1]; ++e_1) {
+            const double a_1 = t_1[knots_1.element_span(e_1)];
+            const double h_1 = t_1[knots_1.element_span(e_1) + 1] - a_1;
+            const std::array<double, 2> u_1{a_1 + 0.25 * h_1, a_1 + 0.75 * h_1};
 
-        // Loop over the elements e_0 of direction 0
-        for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
-            const double a_0 = t_0[knots_0.element_span(e_0)];
-            const double h_0 = t_0[knots_0.element_span(e_0) + 1] - a_0;
-            const std::array<double, 2> u_0{a_0 + 0.25 * h_0, a_0 + 0.75 * h_0};
+            // Loop over the elements e_0 of direction 0
+            for (int e_0 = first[0]; e_0 < last[0]; ++e_0) {
+                const double a_0 = t_0[knots_0.element_span(e_0)];
+                const double h_0 = t_0[knots_0.element_span(e_0) + 1] - a_0;
+                const std::array<double, 2> u_0{a_0 + 0.25 * h_0,
+                                                a_0 + 0.75 * h_0};
 
-            basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors, values);
+                basis.evaluate_on({e_0, e_1}, {u_0, u_1}, factors, values);
 
-            // The elements of the rank are numbered in this order
-            const std::span<const std::int32_t> dofs = dof_map.dofs_on(element);
-            ++element;
+                // The elements are listed in this order
+                const std::span<const std::int32_t> dofs =
+                    dof_map.dofs_on(element);
+                ++element;
 
-            // Loop over the points q = q_0 + 2 q_1 of the element
-            for (int q = 0; q < 4; ++q) {
-                double spline = 0.0;
+                // Loop over the points q = q_0 + 2 q_1 of the element
+                for (int q = 0; q < 4; ++q) {
+                    double spline = 0.0;
 
-                // Loop over the active functions r
-                for (std::size_t r = 0; r < dofs.size(); ++r) {
-                    spline += values(r, q) * local[dofs[r]];
+                    // Loop over the active functions r
+                    for (std::size_t r = 0; r < dofs.size(); ++r) {
+                        spline += values(r, q) * local[dofs[r]];
+                    }
+
+                    const double exact = u_0[q % 2] + 2.0 * u_1[q / 2];
+                    error = std::max(error, std::abs(spline - exact));
                 }
-
-                const double exact = u_0[q % 2] + 2.0 * u_1[q / 2];
-                error = std::max(error, std::abs(spline - exact));
             }
         }
     }

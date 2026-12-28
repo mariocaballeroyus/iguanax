@@ -80,14 +80,24 @@ bool owned_functions_match(const FunctionSpace<d>& space,
     return box.begin == expected.begin && box.end == expected.end;
 }
 
-/// @brief Whether a space lists, on every element of the calling rank, the
-///        functions that its map lists
+/// @brief Whether a space lists, on every element of the calling rank and
+///        on those just after them, the functions that its map lists
 template<int d>
 bool lists_match(const FunctionSpace<d>& space,
                  const DofMap<d>& dof_map,
                  const CartesianPartition<d>& elements)
 {
-    const std::int32_t num_elements = elements.num_owned();
+    // After the elements of the rank comes, for each direction where the
+    // grid goes on, the layer of elements one past its box
+    const auto [begin, end] = elements.owned_box();
+    std::int32_t num_elements = elements.num_owned();
+
+    for (int k = 0; k < d; ++k) {
+        if (end[k] < elements.num_elements(k)) {
+            num_elements += elements.num_owned() / (end[k] - begin[k]);
+        }
+    }
+
     bool match = true;
 
     for (std::int32_t e = 0; match && e < num_elements; ++e) {

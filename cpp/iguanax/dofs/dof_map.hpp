@@ -30,8 +30,8 @@ namespace iguanax
  * numbered and in what order each lists its unknowns are for the
  * constructor that fills the map to say
  *
- * Distributed: each rank holds the lists of its own elements and the index
- * map of its own unknowns
+ * Distributed: each rank holds the lists of its own elements, those of the
+ * elements just after them, and the index map of its own unknowns
  *
  * @tparam d Number of parametric directions of the grid, from 1 to 3
  */
@@ -45,14 +45,23 @@ public:
      *
      * The functions are distributed among the ranks as FunctionPartition
      * does, and the index map is the one it builds: a rank holds the
-     * functions active on its elements, and their local indices number
-     * their box with direction 0 fastest
+     * functions active on its elements and on the elements just after them
+     * in each direction, and their local indices number their box with
+     * direction 0 fastest
      *
-     * The elements of a rank are the ones it owns, in the order of their
-     * global indices: element e of the rank has the global index
-     * owned_range()[0] + e of the partition. Each lists the functions active
-     * on it, ordered as their multi-indices with direction 0 fastest, as the
-     * rows of the values of a tensor-product basis
+     * A rank lists first its own elements, in the order of their global
+     * indices: element e of the rank has the global index
+     * owned_range()[0] + e of the partition. After them it lists the
+     * elements that other ranks own just after its box, which a face joins
+     * to one of its own: for each direction k in order where the grid goes
+     * on, the layer of those with the index of direction k one past the box
+     * and the other indices in it, with the lowest of the other directions
+     * fastest. A face between two elements belongs to the rank of the
+     * element before it, which so lists both
+     *
+     * Each element lists the functions active on it, ordered as their
+     * multi-indices with direction 0 fastest, as the rows of the values of a
+     * tensor-product basis
      *
      * Every rank fills its map from the same arguments, without
      * communicating
@@ -80,12 +89,15 @@ public:
     const IndexMap& index_map() const noexcept { return index_map_; }
 
     /**
-     * @brief Unknowns that an element of the calling rank lists
+     * @brief Unknowns that an element lists: one of the calling rank, or
+     *        one just after them
      *
-     * @param element Number of the element among those of the calling rank
+     * @param element Number of the element among those that the calling
+     *        rank lists: its own and then the ones just after them
      * @return Local index of each unknown, in the order it was listed
      *
-     * @pre @p element lies in [0, number of elements of the calling rank)
+     * @pre @p element lies in [0, number of elements that the calling rank
+     *      lists)
      */
     std::span<const std::int32_t> dofs_on(std::int32_t element) const noexcept
     {

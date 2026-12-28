@@ -153,7 +153,8 @@ template<int d> struct Function
     /// @brief Rank that owns it: that of the last element of its support
     int owner;
 
-    /// @brief Whether it is active on an element of the calling rank
+    /// @brief Whether the calling rank holds it: in each direction it is
+    ///        active on an element of the rank or on the one just after them
     bool is_local;
 };
 
@@ -190,9 +191,12 @@ std::vector<std::vector<Function<d>>> functions_of(
                 const KnotVector& knots = fields[f][k];
                 const int first = knots.first_element(function.index[k]);
 
+                // In each direction the rank holds the functions active on
+                // its elements or on the one just after them, which lies
+                // past the grid where the box ends it
                 last[k] = knots.last_element(function.index[k]);
                 function.is_local =
-                    function.is_local && first < end[k] && last[k] >= begin[k];
+                    function.is_local && first <= end[k] && last[k] >= begin[k];
             }
 
             function.owner = elements.owner(last);
@@ -401,8 +405,9 @@ std::array<BSpline, d> bases_of(const std::array<KnotVector, d>& knots)
 }
 
 /// @brief Largest difference, at a point of every element of the calling
-///        rank, between a function of each field read from the local values
-///        of one vector, and the same function from its coefficients
+///        rank and of those just after them, between a function of each
+///        field read from the local values of one vector, and the same
+///        function from its coefficients
 template<int d>
 double value_error(const MixedFunctionSpace<d>& space,
                    const Fields<d>& fields,
@@ -430,10 +435,19 @@ double value_error(const MixedFunctionSpace<d>& space,
     const std::span<const double> local = vector.local_values();
     const auto [begin, end] = elements.owned_box();
 
-    std::array<int, d> elements_in;
+    // Boxes of the elements that the rank lists, in order: the one it owns
+    // and then, for each direction where the grid goes on, the layer of
+    // elements one past it
+    std::vector<typename CartesianPartition<d>::Box> boxes{{begin, end}};
 
     for (int k = 0; k < d; ++k) {
-        elements_in[k] = end[k] - begin[k];
+        if (end[k] < elements.num_elements(k)) {
+            typename CartesianPartition<d>::Box layer{begin, end};
+
+            layer.begin[k] = end[k];
+            layer.end[k] = end[k] + 1;
+            boxes.push_back(layer);
+        }
     }
 
     // Place of the point in an element, another one in each direction, so
@@ -451,45 +465,61 @@ double value_error(const MixedFunctionSpace<d>& space,
         const FunctionSpace<d>& field = space.field(static_cast<int>(f));
         const TensorBSpline<d> basis(bases_of<d>(knots));
 
-        // Loop over the elements e of the rank
-        for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
-            std::array<int, d> element = multi_index<d>(e, elements_in);
-            std::array<int, d> active_in;
-            std::array<double, d> point;
-            typename TensorBSpline<d>::PointGrid grid;
+        // Number of the element among those that the rank lists
+        std::int32_t e = 0;
 
-            // Loop over the directions k
+        // Loop over the boxes: the elements of the rank, then each layer
+        for (const typename CartesianPartition<d>::Box& box : boxes) {
+            std::array<int, d> elements_in;
+            int num_in_box = 1;
+
             for (int k = 0; k < d; ++k) {
-                element[k] += begin[k];
-                active_in[k] = knots[k].num_active();
-
-                const int span = knots[k].element_span(element[k]);
-                const double start = knots[k].knots()[span];
-                const double end_of_element = knots[k].knots()[span + 1];
-
-                point[k] = start + fractions[k] * (end_of_element - start);
-                grid[k] = {&point[k], 1};
+                elements_in[k] = box.end[k] - box.begin[k];
+                num_in_box *= elements_in[k];
             }
 
-            basis.evaluate_on(element, grid, factors, values);
+            // Loop over the elements n of the box, with direction 0 fastest
+            for (int n = 0; n < num_in_box; ++n) {
+                std::array<int, d> element = multi_index<d>(n, elements_in);
+                std::array<int, d> active_in;
+                std::array<double, d> point;
+                typename TensorBSpline<d>::PointGrid grid;
 
-            const std::span<const std::int32_t> dofs = field.dofs_on(e);
-            double difference = 0.0;
-
-            // Loop over the functions r active on the element
-            for (int r = 0; r < values.rows(); ++r) {
-                std::array<int, d> index = multi_index<d>(r, active_in);
-
+                // Loop over the directions k
                 for (int k = 0; k < d; ++k) {
-                    index[k] += knots[k].first_active(element[k]);
+                    element[k] += box.begin[k];
+                    active_in[k] = knots[k].num_active();
+
+                    const int span = knots[k].element_span(element[k]);
+                    const double start = knots[k].knots()[span];
+                    const double end_of_element = knots[k].knots()[span + 1];
+
+                    point[k] = start + fractions[k] * (end_of_element - start);
+                    grid[k] = {&point[k], 1};
                 }
 
-                difference +=
-                    values(r, 0)
-                    * (local[offset + dofs[r]] - coefficient(f, index));
-            }
+                basis.evaluate_on(element, grid, factors, values);
 
-            error = std::max(error, std::abs(difference));
+                const std::span<const std::int32_t> dofs = field.dofs_on(e);
+                double difference = 0.0;
+
+                ++e;
+
+                // Loop over the functions r active on the element
+                for (int r = 0; r < values.rows(); ++r) {
+                    std::array<int, d> index = multi_index<d>(r, active_in);
+
+                    for (int k = 0; k < d; ++k) {
+                        index[k] += knots[k].first_active(element[k]);
+                    }
+
+                    difference +=
+                        values(r, 0)
+                        * (local[offset + dofs[r]] - coefficient(f, index));
+                }
+
+                error = std::max(error, std::abs(difference));
+            }
         }
 
         offset += field.index_map().num_local();
@@ -627,7 +657,7 @@ TEST_CASE("A mixed space numbers the functions of its fields rank after rank, "
     SECTION("One element per rank in one direction")
     {
         // A pressure of degree 2, whose functions span several ranks, and
-        // one of degree 0, of which each rank holds one function
+        // one of degree 0, of which each rank owns one function
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
 
         require_mixed_space<1>(divergence_conforming<1>({uniform(2, size)}),
