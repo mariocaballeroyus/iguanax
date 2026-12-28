@@ -111,7 +111,8 @@ bool lists_match(const FunctionSpace<d>& space,
 
 /// @brief Whether the stencil of every function that the calling rank owns
 ///        in a space, among the functions of another space, is the one that
-///        the partitions of their functions give, in the same order
+///        the partitions of their functions give, in the same order and
+///        with the same number returned, for either pattern
 template<int d>
 bool stencils_match(const FunctionSpace<d>& rows,
                     const FunctionSpace<d>& columns,
@@ -130,12 +131,16 @@ bool stencils_match(const FunctionSpace<d>& rows,
     std::vector<std::int64_t> expected;
     bool match = true;
 
+    // Loop over the rows r of the rank
     for (std::int32_t r = 0; match && r < num_rows; ++r) {
-        rows.stencil_of(r, columns, Pattern::elements, {}, stencil);
-        row_functions.stencil_of(r, column_functions, Pattern::elements, {},
-                                 expected);
+        for (const Pattern pattern : {Pattern::elements, Pattern::faces}) {
+            const std::size_t num_shared =
+                rows.stencil_of(r, columns, pattern, {}, stencil);
+            const std::size_t num_expected = row_functions.stencil_of(
+                r, column_functions, pattern, {}, expected);
 
-        match = stencil == expected;
+            match = match && num_shared == num_expected && stencil == expected;
+        }
     }
 
     return match;
