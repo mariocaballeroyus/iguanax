@@ -9,6 +9,7 @@
 #include <iguanax/conditions/mixed_nitsche_condition.hpp>
 #include <iguanax/conditions/nitsche_condition.hpp>
 #include <iguanax/dofs/index_map.hpp>
+#include <iguanax/dofs/pattern.hpp>
 #include <iguanax/forms/bilinear_form.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
@@ -68,6 +69,7 @@ using iguanax::MixedFluxTerm;
 using iguanax::MixedFunctionSpace;
 using iguanax::MixedNitscheCondition;
 using iguanax::NitscheCondition;
+using iguanax::Pattern;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::Side;
@@ -301,17 +303,18 @@ std::vector<std::array<int, d>> functions_by_global_index(
 
 /// @brief A form assembled by every rank: its two spaces on a partition of
 ///        the elements and the rule, which give the form on the elements of
-///        the rank, and the matrix
+///        the rank, and the matrix, of a pattern
 template<int d> struct Assembly
 {
     Assembly(const std::array<KnotVector, d>& test_knots,
              const std::array<KnotVector, d>& trial_knots,
              const std::array<GaussLegendre, d>& rules,
-             const CartesianPartition<d>& elements)
+             const CartesianPartition<d>& elements,
+             Pattern pattern = Pattern::elements)
         : quadrature(rules),
           test_space(test_knots, elements),
           trial_space(trial_knots, elements),
-          matrix(test_space, trial_space)
+          matrix(test_space, trial_space, pattern)
     {
     }
 
@@ -429,9 +432,10 @@ double matrix_error(const Matrix& matrix,
 }
 
 /// @brief Largest difference, over the rows of every rank, between a form
-///        assembled by elements or by rows and the sum over its terms of
-///        the products of their global univariate matrices, relative to the
-///        largest entry when it exceeds one
+///        assembled by elements or by rows into a matrix of a pattern and
+///        the sum over its terms of the products of their global univariate
+///        matrices, relative to the largest entry when it exceeds one. The
+///        products are zero in the nonzeros across the faces
 template<int d>
 double assembly_error(const std::array<BSpline, d>& test,
                       const std::array<BSpline, d>& trial,
@@ -440,9 +444,10 @@ double assembly_error(const std::array<BSpline, d>& test,
                       const std::array<GaussLegendre, d>& rules,
                       const CartesianPartition<d>& elements,
                       const std::vector<BilinearTerm<d>>& terms,
-                      bool by_rows)
+                      bool by_rows,
+                      Pattern pattern)
 {
-    Assembly<d> assembly(test_knots, trial_knots, rules, elements);
+    Assembly<d> assembly(test_knots, trial_knots, rules, elements, pattern);
 
     assembly.add(terms, by_rows);
     assembly.matrix.finalize();
@@ -1617,7 +1622,8 @@ std::array<double, 2> mixed_condition_assembly_errors(
 } // namespace
 
 TEST_CASE("An assembled form is the sum of the Kronecker products of its "
-          "global univariate matrices",
+          "global univariate matrices, also in a matrix that couples the "
+          "faces",
           "[assemble]")
 {
     const int size = num_ranks();
@@ -1632,6 +1638,10 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
     const bool by_rows = GENERATE(false, true);
     CAPTURE(by_rows);
 
+    // Into a matrix of the functions that share an element, and into one
+    // that also couples the faces, where the others stay zero
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
+
     SECTION("In one direction")
     {
         // 8 elements, which 3 ranks do not split evenly
@@ -1642,12 +1652,12 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
         REQUIRE(assembly_error<1>({test[0]}, {trial[0]},
                                   {test[0].knot_vector()},
                                   {trial[0].knot_vector()}, {rule}, elements,
-                                  mass_terms<1>(), by_rows)
+                                  mass_terms<1>(), by_rows, pattern)
                 <= tolerance);
         REQUIRE(assembly_error<1>({test[0]}, {trial[0]},
                                   {test[0].knot_vector()},
                                   {trial[0].knot_vector()}, {rule}, elements,
-                                  general_terms<1>(), by_rows)
+                                  general_terms<1>(), by_rows, pattern)
                 <= tolerance);
     }
 
@@ -1659,18 +1669,19 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
         const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
                                              grids_2d.at(size));
 
-        REQUIRE(
-            assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
-                              {test[0].knot_vector(), test[1].knot_vector()},
-                              {trial[0].knot_vector(), trial[1].knot_vector()},
-                              {rule, rule}, elements, mass_terms<2>(), by_rows)
-            <= tolerance);
         REQUIRE(assembly_error<2>(
                     {test[0], test[1]}, {trial[0], trial[1]},
                     {test[0].knot_vector(), test[1].knot_vector()},
                     {trial[0].knot_vector(), trial[1].knot_vector()},
-                    {rule, rule}, elements, general_terms<2>(), by_rows)
+                    {rule, rule}, elements, mass_terms<2>(), by_rows, pattern)
                 <= tolerance);
+        REQUIRE(
+            assembly_error<2>({test[0], test[1]}, {trial[0], trial[1]},
+                              {test[0].knot_vector(), test[1].knot_vector()},
+                              {trial[0].knot_vector(), trial[1].knot_vector()},
+                              {rule, rule}, elements, general_terms<2>(),
+                              by_rows, pattern)
+            <= tolerance);
     }
 
     SECTION("In three directions")
@@ -1689,11 +1700,11 @@ TEST_CASE("An assembled form is the sum of the Kronecker products of its "
 
         REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
                                   {rule, rule, rule}, elements, mass_terms<3>(),
-                                  by_rows)
+                                  by_rows, pattern)
                 <= tolerance);
         REQUIRE(assembly_error<3>(test, trial, test_knots, trial_knots,
                                   {rule, rule, rule}, elements,
-                                  general_terms<3>(), by_rows)
+                                  general_terms<3>(), by_rows, pattern)
                 <= tolerance);
     }
 }
@@ -1858,7 +1869,7 @@ TEST_CASE("Assembling two forms gives the form of all their terms, and "
 }
 
 TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
-          "PETSc inserts none",
+          "PETSc inserts none, also in a matrix that couples the faces",
           "[assemble]")
 {
     const int size = num_ranks();
@@ -1866,6 +1877,8 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
     if (!grids_3d.contains(size)) {
         SKIP("Written for 1 to 4 and for 8 ranks");
     }
+
+    const Pattern pattern = GENERATE(Pattern::elements, Pattern::faces);
 
     // Different spaces for the two functions, on 5 x 3 x 2 elements
     const std::array<BSpline, 3> test = test_bases(true);
@@ -1879,8 +1892,9 @@ TEST_CASE("A form assembled by rows keeps no values for other ranks, and "
                                          grids_3d.at(size));
 
     Assembly<3> by_elements(test_knots, trial_knots, {rule, rule, rule},
-                            elements);
-    Assembly<3> by_rows(test_knots, trial_knots, {rule, rule, rule}, elements);
+                            elements, pattern);
+    Assembly<3> by_rows(test_knots, trial_knots, {rule, rule, rule}, elements,
+                        pattern);
 
     by_elements.add(general_terms<3>(), false);
     by_rows.add(general_terms<3>(), true);
