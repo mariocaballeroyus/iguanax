@@ -41,7 +41,8 @@ namespace iguanax
  * space that was moved from can only be destroyed
  *
  * Distributed: each rank holds the index map and the lists of its own
- * elements. The basis and the partition of the elements are replicated
+ * elements and of the elements just after them. The basis and the partition
+ * of the elements are replicated
  *
  * @tparam d Number of parametric directions, from 1 to 3
  */
@@ -104,14 +105,20 @@ public:
     const IndexMap& index_map() const noexcept { return dofs_.index_map(); }
 
     /**
-     * @brief Functions active on an element of the calling rank
+     * @brief Functions active on an element of the calling rank, or on one
+     *        just after them
      *
-     * @param element Number of the element among those of the calling rank,
-     *        in the order of their global indices
+     * A rank lists its own elements, in the order of their global indices,
+     * and then the ones that other ranks own just after its box, layer
+     * after layer, as DofMap orders them
+     *
+     * @param element Number of the element among those that the calling
+     *        rank lists
      * @return Local index of each function, ordered as their multi-indices
      *         with direction 0 fastest
      *
-     * @pre @p element lies in [0, number of elements of the calling rank)
+     * @pre @p element lies in [0, number of elements that the calling rank
+     *      lists)
      */
     std::span<const std::int32_t> dofs_on(std::int32_t element) const noexcept
     {
