@@ -45,8 +45,9 @@ public:
      *
      * The functions are distributed among the ranks as FunctionPartition
      * does, and the index map is the one it builds: a rank holds the
-     * functions active on its elements, and their local indices number
-     * their box with direction 0 fastest
+     * functions active on its elements and on the elements just after them
+     * in each direction, and their local indices number their box with
+     * direction 0 fastest
      *
      * The elements of a rank are the ones it owns, in the order of their
      * global indices: element e of the rank has the global index

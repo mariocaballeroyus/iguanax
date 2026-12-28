@@ -153,7 +153,8 @@ template<int d> struct Function
     /// @brief Rank that owns it: that of the last element of its support
     int owner;
 
-    /// @brief Whether it is active on an element of the calling rank
+    /// @brief Whether the calling rank holds it: in each direction it is
+    ///        active on an element of the rank or on the one just after them
     bool is_local;
 };
 
@@ -190,9 +191,12 @@ std::vector<std::vector<Function<d>>> functions_of(
                 const KnotVector& knots = fields[f][k];
                 const int first = knots.first_element(function.index[k]);
 
+                // In each direction the rank holds the functions active on
+                // its elements or on the one just after them, which lies
+                // past the grid where the box ends it
                 last[k] = knots.last_element(function.index[k]);
                 function.is_local =
-                    function.is_local && first < end[k] && last[k] >= begin[k];
+                    function.is_local && first <= end[k] && last[k] >= begin[k];
             }
 
             function.owner = elements.owner(last);
@@ -627,7 +631,7 @@ TEST_CASE("A mixed space numbers the functions of its fields rank after rank, "
     SECTION("One element per rank in one direction")
     {
         // A pressure of degree 2, whose functions span several ranks, and
-        // one of degree 0, of which each rank holds one function
+        // one of degree 0, of which each rank owns one function
         const CartesianPartition<1> elements(MPI_COMM_WORLD, {size}, {size});
 
         require_mixed_space<1>(divergence_conforming<1>({uniform(2, size)}),

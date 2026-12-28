@@ -31,6 +31,12 @@ namespace iguanax
  * So each rank owns a box of functions, and global_index() numbers the
  * boxes one after another in rank order, each with direction 0 fastest
  *
+ * A rank may hold more functions than it owns: besides those active on its
+ * elements, those active on the elements just after them in each direction,
+ * where the grid goes on, as index_map() details. A face between two
+ * elements belongs to the rank of the element before it, which so holds the
+ * functions of both
+ *
  * Replicated: every rank builds it from the same arguments, without
  * communicating, although the functions it describes are distributed. It
  * keeps the knot vectors
@@ -82,8 +88,12 @@ public:
     /**
      * @brief Index map of the functions of the calling rank
      *
-     * The rank holds the functions active on its elements: the ones it
-     * owns and, as ghosts, those of other ranks. It owns the block of global
+     * The rank holds the functions active on its elements and on the
+     * elements just after them in each direction: the ones it owns and, as
+     * ghosts, those of other ranks. In each direction they run from the
+     * first function active on its first element to the last one active on
+     * the element after its last one, so their box also takes the functions
+     * of the elements diagonally after. The rank owns the block of global
      * indices of its box of functions, and its local indices number the box
      * of the functions it holds with direction 0 fastest, so that owned and
      * ghost functions interleave
@@ -175,7 +185,8 @@ private:
     MultiIndex owned_end_;
 
     /// @brief One past the last function that the calling rank holds in each
-    ///        direction
+    ///        direction: the last one active on the element after its last
+    ///        one, or on its last one where the grid ends
     MultiIndex local_end_;
 
     /// @brief Largest number of functions that a rank holds

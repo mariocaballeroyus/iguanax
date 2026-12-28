@@ -121,7 +121,8 @@ typename CartesianPartition<d>::Box owned_functions(
 }
 
 /// @brief Functions that the calling rank holds, owned and ghost: those
-///        active on its elements
+///        active on its elements and on the elements just after them in
+///        each direction
 template<int d>
 typename CartesianPartition<d>::Box local_functions(
     const std::array<KnotVector, d>& knots,
@@ -131,8 +132,10 @@ typename CartesianPartition<d>::Box local_functions(
     typename CartesianPartition<d>::Box box;
 
     for (int k = 0; k < d; ++k) {
+        const int after = std::min(end[k], knots[k].num_elements() - 1);
+
         box.begin[k] = knots[k].first_active(begin[k]);
-        box.end[k] = knots[k].element_span(end[k] - 1) + 1;
+        box.end[k] = knots[k].element_span(after) + 1;
     }
 
     return box;
@@ -176,7 +179,8 @@ TEST_CASE("Each element lists its functions by their place in the local box",
                                          grids_3d.at(size));
     const DofMap<3> dof_map(knots, elements);
 
-    // The functions that the rank holds, those active on its elements
+    // The functions that the rank holds, those active on its elements and
+    // on the elements just after them
     const auto [begin, end] = local_functions<3>(knots, elements);
     const int width_0 = end[0] - begin[0];
     const int width_1 = end[1] - begin[1];

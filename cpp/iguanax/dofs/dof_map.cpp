@@ -5,6 +5,7 @@
 
 #include "iguanax/dofs/dof_map.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,10 +23,10 @@ DofMap<d>::DofMap(const std::array<KnotVector, d>& knot_vectors,
     using MultiIndex = std::array<int, d>;
 
     // The local indices number the box of the functions that the calling
-    // rank holds, those active on its elements: in each direction, from the
-    // first one active on its first element to the last one active on its
-    // last element, w_k of them. An element has a_k active functions in
-    // direction k
+    // rank holds: in each direction, from the first one active on its first
+    // element to the last one active on the element after its last one, or
+    // on its last one where the grid ends, w_k of them. An element has a_k
+    // active functions in direction k
     const auto [begin, end] = elements.owned_box();
     MultiIndex local_begin;
     MultiIndex local_width;
@@ -34,9 +35,10 @@ DofMap<d>::DofMap(const std::array<KnotVector, d>& knot_vectors,
 
     for (int k = 0; k < d; ++k) {
         const KnotVector& knots = knot_vectors[k];
+        const int after = std::min(end[k], knots.num_elements() - 1);
 
         local_begin[k] = knots.first_active(begin[k]);
-        local_width[k] = knots.element_span(end[k] - 1) + 1 - local_begin[k];
+        local_width[k] = knots.element_span(after) + 1 - local_begin[k];
         active[k] = knots.num_active();
         num_active *= active[k];
     }

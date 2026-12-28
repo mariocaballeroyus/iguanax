@@ -71,7 +71,8 @@ int last_element(const KnotVector& knots, int function)
 }
 
 /// @brief Functions that the calling rank holds, owned and ghost: those
-///        active on its elements
+///        active on its elements and on the elements just after them in
+///        each direction
 template<int d>
 typename CartesianPartition<d>::Box local_functions(
     const std::array<KnotVector, d>& knots,
@@ -81,8 +82,10 @@ typename CartesianPartition<d>::Box local_functions(
     typename CartesianPartition<d>::Box box;
 
     for (int k = 0; k < d; ++k) {
+        const int after = std::min(end[k], knots[k].num_elements() - 1);
+
         box.begin[k] = knots[k].first_active(begin[k]);
-        box.end[k] = knots[k].element_span(end[k] - 1) + 1;
+        box.end[k] = knots[k].element_span(after) + 1;
     }
 
     return box;
@@ -454,7 +457,8 @@ TEST_CASE("Each function belongs to the rank of the last element of its "
     first_of_rank[size] = next;
 
     // Each rank owns its block, and holds the functions active on its
-    // elements, numbered locally with direction 0 fastest
+    // elements and on those just after them, numbered locally with
+    // direction 0 fastest
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
@@ -579,7 +583,8 @@ TEST_CASE("In three directions, the functions are numbered by the same rule",
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
     // Each rank owns its block and holds the functions active on its
-    // elements, numbered locally with direction 0 fastest
+    // elements and on those just after them, numbered locally with
+    // direction 0 fastest
     const std::array<std::int64_t, 2> range = map.owned_range();
     const std::span<const std::int64_t> global = map.local_to_global();
     const auto [begin, end] = local_functions<3>(knots, elements);
