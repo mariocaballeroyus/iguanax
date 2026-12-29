@@ -18,9 +18,11 @@ namespace iguanax
 namespace
 {
 
-// Largest number of rows of factors 0 to d - 2, whose columns go on the stack,
-// tied to the B-spline degree so that raising it cannot overflow the stack
-constexpr int max_functions = BSpline::max_degree + 1;
+// Largest number of rows of factors 0 to d - 2, whose columns go on the stack:
+// the functions of the face between two elements along its normal, which are
+// at most twice those of an element. It is tied to the B-spline degree so
+// that raising it cannot overflow the stack
+constexpr int max_functions = 2 * (BSpline::max_degree + 1);
 
 // P = F_1 x F_0 with the number of rows a_0 of F_0 known at compile time, so
 // that each block of a column of P is one operation of a fixed length, faster
