@@ -193,6 +193,21 @@ auto CartesianPartition<d>::owned_box_on(const Face& face) const noexcept -> Box
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+auto CartesianPartition<d>::owned_box_before(int direction) const noexcept
+    -> Box
+{
+    assert(0 <= direction && direction < d);
+
+    Box box = owned_box();
+
+    // A box that ends the grid along the direction loses its last element
+    box.end[direction] =
+        std::min(box.end[direction], num_elements_[direction] - 1);
+
+    return box;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 std::int32_t CartesianPartition<d>::num_owned() const noexcept
 {
     const auto [begin, end] = owned_box();
@@ -203,6 +218,65 @@ std::int32_t CartesianPartition<d>::num_owned() const noexcept
     }
 
     return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+std::int32_t CartesianPartition<d>::after(std::int32_t element,
+                                          int direction) const noexcept
+{
+    assert(0 <= direction && direction < d);
+
+    const auto [begin, end] = owned_box();
+
+    // Place of the element in the box along the direction, and among the
+    // elements with that index, with the lowest of the other directions
+    // fastest. The next element of the box along the direction lies a
+    // stride further
+    std::int32_t place = 0;
+    std::int32_t place_across = 0;
+    std::int32_t stride_across = 1;
+    std::int32_t stride = 1;
+    std::int32_t num_owned = 1;
+    std::int32_t rest = element;
+
+    for (int k = 0; k < d; ++k) {
+        const std::int32_t width = end[k] - begin[k];
+        const std::int32_t place_k = rest % width;
+
+        if (k < direction) {
+            stride *= width;
+        }
+
+        if (k == direction) {
+            place = place_k;
+        }
+        else {
+            place_across += stride_across * place_k;
+            stride_across *= width;
+        }
+
+        num_owned *= width;
+        rest /= width;
+    }
+
+    assert(begin[direction] + place + 1 < num_elements_[direction]);
+
+    if (begin[direction] + place + 1 < end[direction]) {
+        return element + stride;
+    }
+
+    // The layers follow the elements of the rank, one for each direction
+    // where the grid goes on, so that of the direction comes after those of
+    // the directions before it
+    std::int32_t first_of_layer = num_owned;
+
+    for (int k = 0; k < direction; ++k) {
+        if (end[k] < num_elements_[k]) {
+            first_of_layer += num_owned / (end[k] - begin[k]);
+        }
+    }
+
+    return first_of_layer + place_across;
 }
 
 template<int d> requires(d >= 1 && d <= 3)

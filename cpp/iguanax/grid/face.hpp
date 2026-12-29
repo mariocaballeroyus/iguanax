@@ -9,13 +9,16 @@
 namespace iguanax
 {
 
-/// @brief Side of a box along a direction
+/// @brief Side of a box along a direction, or of the face between two
+///        elements along its normal
 enum class Side
 {
-    /// @brief Where the direction starts, with the outward normal -e_k
+    /// @brief Where the direction starts, with the outward normal -e_k. Of
+    ///        a face between two elements, the side of the element before it
     lower,
 
-    /// @brief Where the direction ends, with the outward normal +e_k
+    /// @brief Where the direction ends, with the outward normal +e_k. Of a
+    ///        face between two elements, the side of the element after it
     upper
 };
 
