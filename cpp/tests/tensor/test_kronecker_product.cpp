@@ -186,3 +186,32 @@ TEST_CASE("A Kronecker product takes factors of the largest B-spline degree",
     REQUIRE(product.rows() == max_rows * max_rows * 2);
     REQUIRE(product.cols() == 2 * 3 * 2);
 }
+
+TEST_CASE("A Kronecker product takes factors with the functions of two "
+          "elements of the largest B-spline degree",
+          "[kronecker_product]")
+{
+    // Along the normal to the face between two elements a factor has the
+    // functions of both, up to twice those of one
+    const int max_rows = 2 * (BSpline::max_degree + 1);
+
+    const Eigen::MatrixXd factor_0 = Eigen::MatrixXd::Random(max_rows, 2);
+    const Eigen::MatrixXd factor_1 = Eigen::MatrixXd::Random(max_rows, 3);
+    const Eigen::MatrixXd factor_2 = Eigen::MatrixXd::Random(2, 2);
+
+    Eigen::MatrixXd product;
+
+    kronecker_product<2>({factor_0, factor_1}, product);
+    const Eigen::MatrixXd expected_2 =
+        Eigen::kroneckerProduct(factor_1, factor_0);
+    REQUIRE(product.rows() == expected_2.rows());
+    REQUIRE(product.cols() == expected_2.cols());
+    REQUIRE(product == expected_2);
+
+    kronecker_product<3>({factor_0, factor_1, factor_2}, product);
+    const Eigen::MatrixXd expected_3 = Eigen::kroneckerProduct(
+        factor_2, Eigen::kroneckerProduct(factor_1, factor_0).eval());
+    REQUIRE(product.rows() == expected_3.rows());
+    REQUIRE(product.cols() == expected_3.cols());
+    REQUIRE(product == expected_3);
+}
