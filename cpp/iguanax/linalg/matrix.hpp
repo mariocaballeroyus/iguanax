@@ -254,6 +254,9 @@ private:
     /// @brief PETSc handle of the matrix
     Mat mat_;
 
+    /// @brief Pairs of functions that the matrix has a nonzero for
+    Pattern pattern_;
+
     /// @brief Blocks of the matrix, ordered by the field of their rows and
     ///        then by that of their columns
     std::vector<Block> blocks_;
@@ -348,6 +351,11 @@ public:
     /// @brief Number of columns of the block, on all the ranks: the
     ///        functions of the field of its columns
     std::int64_t num_columns() const noexcept { return block_.num_columns; }
+
+    /// @brief Pairs of functions that the matrix of the block has a nonzero
+    ///        for, the same on every rank: a term on the faces between two
+    ///        elements needs Pattern::faces
+    Pattern pattern() const noexcept { return matrix_->pattern_; }
 
     /**
      * @brief Adds a block of values to the nonzeros of some rows and columns

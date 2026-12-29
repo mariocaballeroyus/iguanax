@@ -6,6 +6,7 @@
 #ifndef IGUANAX_ASSEMBLY_ASSEMBLE_HPP
 #define IGUANAX_ASSEMBLY_ASSEMBLE_HPP
 
+#include <cstdint>
 #include <functional>
 
 #include <Eigen/Core>
@@ -15,6 +16,8 @@
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
+#include "iguanax/forms/skeleton_bilinear_form.hpp"
+#include "iguanax/forms/skeleton_linear_form.hpp"
 #include "iguanax/linalg/matrix.hpp"
 #include "iguanax/linalg/vector.hpp"
 #include "iguanax/spaces/function_space.hpp"
@@ -60,6 +63,45 @@ using Coefficient =
  */
 using ConditionData =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
+
+/**
+ * @brief Coefficients of a bilinear form at the points of the face between
+ *        two elements
+ *
+ * It is called once per face with the numbers of its two elements among
+ * those that the calling rank lists, the one before the face and the one
+ * after it, and the coordinates of all its points, of size (d,num_points)
+ * with one column per point. It fills the values of the coefficients
+ * there, of size (num_points,num_terms) with one column per term, which the
+ * caller has already sized, and returns whether the face adds anything:
+ * when it returns false the face is left out, and the values are not read
+ *
+ * The numbers are those of FunctionSpace::dofs_on() and
+ * CartesianPartition::after(), so that a caller that keeps data per
+ * element in that order, such as the weights of the elements, reads those
+ * of the two elements of the face
+ */
+using SkeletonCoefficient = std::function<bool(std::int32_t before,
+                                               std::int32_t after,
+                                               const Eigen::MatrixXd& points,
+                                               Eigen::MatrixXd& values)>;
+
+/**
+ * @brief Sources of a linear form at the points of the face between two
+ *        elements
+ *
+ * It is called once per face with the numbers of its two elements among
+ * those that the calling rank lists, the one before the face and the one
+ * after it, and the coordinates of all its points, of size (d,num_points)
+ * with one column per point. It fills the values of the sources there, of
+ * size (num_points,num_terms) with one column per term, which the caller
+ * has already sized, and returns whether the face adds anything: when it
+ * returns false the face is left out, and the values are not read
+ */
+using SkeletonSource = std::function<bool(std::int32_t before,
+                                          std::int32_t after,
+                                          const Eigen::MatrixXd& points,
+                                          Eigen::MatrixXd& values)>;
 
 /**
  * @brief Adds to a matrix the element matrices of a form, on the elements
@@ -194,6 +236,86 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
+              VectorBlock vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a form on the faces between two
+ *        elements, on the faces that belong to the calling rank
+ *
+ * A face between two elements belongs to the rank of the element before
+ * it. Every rank asks the coefficient for each face after one of its own
+ * elements along the direction of the form and, where it answers that the
+ * face adds something, adds the matrix of the face to the rows and the
+ * columns of the functions active on either element, as
+ * FunctionSpace::dofs_across() lists them. So each face is added once. It
+ * does not communicate: the rows of the functions that other ranks own are
+ * kept by the matrix, and Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ *        that have one after them along its direction
+ * @param test Space of the test functions, the rows
+ * @param trial Space of the trial functions, the columns
+ * @param coefficient Coefficients of the terms of the form at the points
+ *        of a face, which also tells the faces that add nothing
+ * @param matrix Block of the two spaces in a matrix, to which their own
+ *        matrix converts
+ *
+ * @throws std::invalid_argument If the block has not the sizes of the two
+ *         spaces
+ * @throws std::invalid_argument If the matrix was not created with
+ *         Pattern::faces, which every rank finds alike
+ *
+ * @pre @p form was built on @p test and @p trial, and @p matrix is their
+ *      block: the sizes do not tell two spaces of equal sizes apart
+ * @pre @p coefficient does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonBilinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const FunctionSpace<d>& trial,
+              const SkeletonCoefficient& coefficient,
+              MatrixBlock matrix);
+
+/**
+ * @brief Adds to a vector the vectors of a form on the faces between two
+ *        elements, on the faces that belong to the calling rank
+ *
+ * A face between two elements belongs to the rank of the element before
+ * it. Every rank asks the source for each face after one of its own
+ * elements along the direction of the form and, where it answers that the
+ * face adds something, adds the vector of the face to the functions active
+ * on either element, as FunctionSpace::dofs_across() lists them. So each
+ * face is added once. It does not communicate: the values of the functions
+ * that other ranks own are kept by the vector, and Vector::finalize() then
+ * sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ *        that have one after them along its direction
+ * @param test Space of the test functions
+ * @param source Sources of the terms of the form at the points of a face,
+ *        which also tells the faces that add nothing
+ * @param vector Block of the test space in a vector, to which the vector
+ *        of its index map converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the test
+ *         space
+ *
+ * @pre @p form was built on @p test, and @p vector is its block: the size
+ *      does not tell two spaces of equal sizes apart
+ * @pre @p source does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonLinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const SkeletonSource& source,
               VectorBlock vector);
 
 /**
