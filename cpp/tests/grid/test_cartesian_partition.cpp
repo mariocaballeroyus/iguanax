@@ -84,6 +84,102 @@ double weighted_sum(const TensorBSpline<2>& basis,
     return sum;
 }
 
+/// @brief Whether after() gives, for every element of the calling rank and
+///        every direction along which the grid goes on after it, the
+///        element one further along that direction, in the list of the
+///        rank: its own elements with direction 0 fastest and then, for each
+///        direction in order where the grid goes on after its box, the
+///        elements just after the box along it, with the lowest of the
+///        other directions fastest. And whether owned_box_before() holds,
+///        for each direction, those elements of the rank and no other. The
+///        condition is reduced over the ranks
+template<int d>
+bool elements_after_match(const CartesianPartition<d>& partition)
+{
+    using MultiIndex = typename CartesianPartition<d>::MultiIndex;
+    using Box = typename CartesianPartition<d>::Box;
+
+    const auto [begin, end] = partition.owned_box();
+
+    // Boxes of the elements that the rank lists: its own, and a layer one
+    // element thick for each direction where the grid goes on
+    std::vector<Box> boxes{{begin, end}};
+
+    for (int k = 0; k < d; ++k) {
+        if (end[k] < partition.num_elements(k)) {
+            Box layer{begin, end};
+
+            layer.begin[k] = end[k];
+            layer.end[k] = end[k] + 1;
+            boxes.push_back(layer);
+        }
+    }
+
+    // Index in each direction of every element listed
+    std::vector<MultiIndex> listed;
+
+    // Loop over the boxes
+    for (const Box& box : boxes) {
+        int num_in_box = 1;
+
+        for (int k = 0; k < d; ++k) {
+            num_in_box *= box.end[k] - box.begin[k];
+        }
+
+        // Loop over the elements n of the box, with direction 0 fastest
+        for (int n = 0; n < num_in_box; ++n) {
+            MultiIndex element;
+            int rest = n;
+
+            for (int k = 0; k < d; ++k) {
+                const int width = box.end[k] - box.begin[k];
+
+                element[k] = box.begin[k] + rest % width;
+                rest /= width;
+            }
+
+            listed.push_back(element);
+        }
+    }
+
+    const std::int32_t num_listed = static_cast<std::int32_t>(listed.size());
+    int match = 1;
+
+    // Loop over the elements e of the rank
+    for (std::int32_t e = 0; e < partition.num_owned(); ++e) {
+        // Loop over the directions k
+        for (int k = 0; k < d; ++k) {
+            const Box before = partition.owned_box_before(k);
+            const bool has_after = listed[e][k] + 1 < partition.num_elements(k);
+            bool is_before = true;
+
+            for (int l = 0; l < d; ++l) {
+                is_before = is_before && before.begin[l] <= listed[e][l]
+                            && listed[e][l] < before.end[l];
+            }
+
+            match = match && is_before == has_after;
+
+            // The grid goes on after the others
+            if (!has_after) {
+                continue;
+            }
+
+            MultiIndex expected = listed[e];
+            ++expected[k];
+
+            const std::int32_t after = partition.after(e, k);
+
+            match = match && after >= 0 && after < num_listed
+                    && listed[after] == expected;
+        }
+    }
+
+    MPI_Allreduce(MPI_IN_PLACE, &match, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return match == 1;
+}
+
 } // namespace
 
 TEST_CASE("A direction is split evenly, with the larger ranges first",
@@ -348,6 +444,66 @@ TEST_CASE("The layers of the ranks tile each face of the grid",
                 }
             }
         }
+    }
+}
+
+TEST_CASE("The element after one of a rank is the next of its box, or one of "
+          "the layer after the box along that direction",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    SECTION("In three directions, on every grid of ranks")
+    {
+        // Loop over the numbers of ranks n_0 of direction 0
+        for (int n_0 = 1; n_0 <= size; ++n_0) {
+            // Loop over the numbers of ranks n_1 of direction 1
+            for (int n_1 = 1; n_0 * n_1 <= size; ++n_1) {
+                const int n_2 = size / (n_0 * n_1);
+
+                // Only the grids of the size of the communicator that fit
+                // 5 x 4 x 6 elements
+                if (n_0 * n_1 * n_2 != size || n_0 > 5 || n_1 > 4 || n_2 > 6) {
+                    continue;
+                }
+
+                const CartesianPartition<3> partition(MPI_COMM_WORLD, {5, 4, 6},
+                                                      {n_0, n_1, n_2});
+
+                CAPTURE(n_0, n_1, n_2);
+                REQUIRE(elements_after_match<3>(partition));
+            }
+        }
+    }
+
+    SECTION("In two directions, on every grid of ranks")
+    {
+        // Loop over the numbers of ranks n_0 of direction 0
+        for (int n_0 = 1; n_0 <= size; ++n_0) {
+            const int n_1 = size / n_0;
+
+            // Only the grids of the size of the communicator that fit
+            // 7 x 5 elements
+            if (n_0 * n_1 != size || n_0 > 7 || n_1 > 5) {
+                continue;
+            }
+
+            const CartesianPartition<2> partition(MPI_COMM_WORLD, {7, 5},
+                                                  {n_0, n_1});
+
+            CAPTURE(n_0, n_1);
+            REQUIRE(elements_after_match<2>(partition));
+        }
+    }
+
+    SECTION("In one direction, also with one element per rank")
+    {
+        const CartesianPartition<1> uneven(MPI_COMM_WORLD, {2 * size + 1},
+                                           {size});
+        const CartesianPartition<1> single(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(elements_after_match<1>(uneven));
+        REQUIRE(elements_after_match<1>(single));
     }
 }
 

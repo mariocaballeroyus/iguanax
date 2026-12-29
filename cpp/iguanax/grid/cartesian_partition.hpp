@@ -29,6 +29,13 @@ namespace iguanax
  * with direction 0 fastest, so they differ from the natural indices of the
  * whole grid
  *
+ * A rank also lists the elements that other ranks own just after its box,
+ * each joined by a face to one of its own. They follow its own elements:
+ * for each direction k in order where the grid goes on, the layer of those
+ * with the index of direction k one past the box and the other indices in
+ * it, with the lowest of the other directions fastest. after() finds in
+ * that list the element after one of its own
+ *
  * Replicated: every rank builds it from the same arguments, without
  * communicating, although the elements it describes are distributed
  *
@@ -135,8 +142,45 @@ public:
      */
     Box owned_box_on(const Face& face) const noexcept;
 
+    /**
+     * @brief Box of the elements owned by the calling rank that have an
+     *        element after them along a direction
+     *
+     * It is the owned box without the last layer of elements of the grid
+     * along the direction, which a box that ends the grid holds. The faces
+     * between those elements and the ones after them are the faces normal
+     * to the direction that belong to the calling rank. On a rank that
+     * owns the last layer alone it is empty, with begin[k] == end[k] along
+     * the direction
+     *
+     * @param direction Direction k
+     *
+     * @pre @p direction lies in [0, d)
+     */
+    Box owned_box_before(int direction) const noexcept;
+
     /// @brief Number of elements owned by the calling rank
     std::int32_t num_owned() const noexcept;
+
+    /**
+     * @brief Element after one of the calling rank along a direction, by
+     *        its number among the elements that the rank lists
+     *
+     * It is the next of its own elements along the direction, or one of
+     * the layer of that direction when the element is the last of the box
+     * along it. The face between the two belongs to the calling rank
+     *
+     * @param element Number of the element among those of the calling
+     *        rank, in the order of their global indices
+     * @param direction Direction k
+     * @return Number of the element after it among those that the rank
+     *         lists: its own and then the layers
+     *
+     * @pre @p element lies in [0, num_owned())
+     * @pre @p direction lies in [0, d)
+     * @pre The element is not the last of the grid along the direction
+     */
+    std::int32_t after(std::int32_t element, int direction) const noexcept;
 
     /// @brief Global indices owned by the calling rank, from the first to
     ///        one past the last

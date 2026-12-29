@@ -146,6 +146,94 @@ bool stencils_match(const FunctionSpace<d>& rows,
     return match;
 }
 
+/// @brief Whether a space lists, for the face after every element of the
+///        calling rank along every direction where the grid goes on, the
+///        functions active on the element or on the one after it, once each
+///        and ordered as their multi-indices with direction 0 fastest: along
+///        the direction, from the first function of the element to the last
+///        one of the element after it. Each is looked for by its place in
+///        the box of the functions that the rank holds
+template<int d>
+bool faces_match(const FunctionSpace<d>& space,
+                 const std::array<KnotVector, d>& knots,
+                 const CartesianPartition<d>& elements)
+{
+    const auto [begin, end] = elements.owned_box();
+
+    // Box of the functions that the rank holds: in each direction, from the
+    // first one active on its first element to the last one active on the
+    // element after its last one, or on its last one where the grid ends
+    std::array<int, d> local_begin;
+    std::array<int, d> local_width;
+
+    for (int k = 0; k < d; ++k) {
+        const int after = std::min(end[k], knots[k].num_elements() - 1);
+
+        local_begin[k] = knots[k].first_active(begin[k]);
+        local_width[k] = knots[k].element_span(after) + 1 - local_begin[k];
+    }
+
+    std::vector<std::int32_t> dofs;
+    bool match = true;
+
+    // Loop over the elements e of the rank, with direction 0 fastest
+    for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+        std::array<int, d> element;
+        std::int32_t rest = e;
+
+        for (int k = 0; k < d; ++k) {
+            const int width = end[k] - begin[k];
+
+            element[k] = begin[k] + rest % width;
+            rest /= width;
+        }
+
+        // Loop over the directions k along which the grid goes on
+        for (int k = 0; k < d; ++k) {
+            if (element[k] + 1 == knots[k].num_elements()) {
+                continue;
+            }
+
+            space.dofs_across(e, k, dofs);
+
+            // Functions of the face in each direction: the first one, and
+            // their number
+            std::array<int, d> first;
+            std::array<int, d> width;
+            std::int32_t size = 1;
+
+            for (int l = 0; l < d; ++l) {
+                const int last_element = l == k ? element[l] + 1 : element[l];
+
+                first[l] = knots[l].first_active(element[l]);
+                width[l] = knots[l].element_span(last_element) + 1 - first[l];
+                size *= width[l];
+            }
+
+            match = match && static_cast<std::int32_t>(dofs.size()) == size;
+
+            // Loop over the functions u of the face
+            for (std::int32_t u = 0; match && u < size; ++u) {
+                std::int32_t rest_of_u = u;
+                std::int32_t expected = 0;
+                std::int32_t stride = 1;
+
+                for (int l = 0; l < d; ++l) {
+                    const int i_l = first[l] + rest_of_u % width[l];
+
+                    expected += stride * (i_l - local_begin[l]);
+                    stride *= local_width[l];
+                    rest_of_u /= width[l];
+                }
+
+                match = dofs[u] == expected;
+            }
+        }
+    }
+
+    return match;
+}
+
 } // namespace
 
 TEST_CASE("A function space gives the numbering, the lists and the stencils "
@@ -303,6 +391,93 @@ TEST_CASE("A function space gives the numbering, the lists and the stencils "
             stencils_match(space, other_space, functions, other_functions)));
         REQUIRE(on_every_rank(
             stencils_match(other_space, space, other_functions, functions)));
+    }
+}
+
+TEST_CASE("A function space lists the functions of the face after each of "
+          "its elements: those of the element and of the one after it, once "
+          "each",
+          "[function_space]")
+{
+    const int size = num_ranks();
+
+    SECTION("In one direction")
+    {
+        if (size > 8) {
+            SKIP("Written for at most 8 ranks");
+        }
+
+        // Degree 3 with a double and a triple knot, degree 1 with a double
+        // knot, which leaves two elements without a function in common, and
+        // degree 0, on the same 8 elements
+        const std::array<KnotVector, 1> cubic{
+            KnotVector(3, {0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 4.0, 5.0,
+                           5.0, 5.0, 6.0, 7.0, 8.0, 8.0, 8.0, 8.0})};
+        const std::array<KnotVector, 1> broken{KnotVector(
+            1, {0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0})};
+        const std::array<KnotVector, 1> constant{
+            KnotVector(0, {0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0})};
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {8}, {size});
+
+        REQUIRE(on_every_rank(faces_match<1>(FunctionSpace<1>(cubic, elements),
+                                             cubic, elements)));
+        REQUIRE(on_every_rank(faces_match<1>(FunctionSpace<1>(broken, elements),
+                                             broken, elements)));
+        REQUIRE(on_every_rank(faces_match<1>(
+            FunctionSpace<1>(constant, elements), constant, elements)));
+    }
+
+    SECTION("In two directions")
+    {
+        // Degree 2 with a double knot in direction 0 and degree 1 in
+        // direction 1, on 5 x 3 elements of different lengths, and degree 1
+        // with a double knot in each direction on the same elements
+        const std::array<KnotVector, 2> knots{
+            KnotVector(2,
+                       {0.0, 0.0, 0.0, 1.0, 1.5, 3.0, 3.0, 4.0, 5.0, 5.0, 5.0}),
+            KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 2.0, 2.0})};
+        const std::array<KnotVector, 2> broken{
+            KnotVector(1, {0.0, 0.0, 1.0, 1.0, 1.5, 3.0, 4.0, 5.0, 5.0}),
+            KnotVector(1, {-1.0, -1.0, 0.0, 0.25, 0.25, 2.0, 2.0})};
+        const std::map<int, CartesianPartition<2>::MultiIndex> grids{
+            {1, {1, 1}}, {2, {2, 1}}, {3, {3, 1}}, {4, {2, 2}}, {8, {4, 2}}};
+
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids.at(size));
+
+        REQUIRE(on_every_rank(faces_match<2>(FunctionSpace<2>(knots, elements),
+                                             knots, elements)));
+        REQUIRE(on_every_rank(faces_match<2>(FunctionSpace<2>(broken, elements),
+                                             broken, elements)));
+    }
+
+    SECTION("In three directions")
+    {
+        // Degrees 2, 1 and 1 on 4 x 3 x 2 elements, with a double knot
+        const std::array<KnotVector, 3> knots{
+            KnotVector(2, {0.0, 0.0, 0.0, 0.5, 1.5, 1.5, 2.0, 3.0, 3.0, 3.0}),
+            KnotVector(1, {1.0, 1.0, 1.25, 2.0, 4.0, 4.0}),
+            KnotVector(1, {0.0, 0.0, 0.5, 1.5, 1.5})};
+        const std::map<int, CartesianPartition<3>::MultiIndex> grids{
+            {1, {1, 1, 1}},
+            {2, {1, 2, 1}},
+            {3, {3, 1, 1}},
+            {4, {2, 1, 2}},
+            {8, {2, 2, 2}}};
+
+        if (!grids.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {4, 3, 2},
+                                             grids.at(size));
+
+        REQUIRE(on_every_rank(faces_match<3>(FunctionSpace<3>(knots, elements),
+                                             knots, elements)));
     }
 }
 

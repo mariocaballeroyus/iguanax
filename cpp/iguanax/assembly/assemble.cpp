@@ -13,6 +13,9 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/dofs/pattern.hpp"
+#include "iguanax/grid/cartesian_partition.hpp"
+
 namespace iguanax
 {
 
@@ -319,6 +322,236 @@ void assemble(const LinearForm<d>& form,
                     form.vector_on({e_0, e_1, e_2}, values, workspace,
                                    element_vector);
                     vector.add(test.dofs_on(e), element_vector);
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonBilinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const FunctionSpace<d>& trial,
+              const SkeletonCoefficient& coefficient,
+              MatrixBlock matrix)
+{
+    // The sizes and the pattern are the same on every rank, so that all of
+    // them throw alike
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != trial.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the sizes of the two spaces");
+    }
+
+    if (matrix.pattern() != Pattern::faces) {
+        throw std::invalid_argument("assemble: "
+                                    "the matrix must couple the faces");
+    }
+
+    // Elements of the rank, which the spaces number as their box with
+    // direction 0 fastest, and those of them that have one after them along
+    // the direction of the form: the faces between the two are those of
+    // the rank
+    const int k = form.direction();
+    const CartesianPartition<d>& elements = test.elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+    const auto [begin, end] = elements.owned_box_before(k);
+
+    // Points, coefficients, functions and matrix of a face and scratch
+    // memory, reused by every face: they are allocated again only where
+    // the number of functions of a face differs from that of the face
+    // before, at knots of another multiplicity
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd values;
+    std::array<Eigen::MatrixXd, 3> workspace;
+    Eigen::MatrixXd face_matrix;
+    std::vector<std::int32_t> rows;
+    std::vector<std::int32_t> columns;
+
+    if constexpr (d == 1) {
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 before the faces
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            form.points_on({e_0}, points);
+            values.resize(points.cols(), form.num_terms());
+
+            if (coefficient(e, elements.after(e, k), points, values)) {
+                form.matrix_on({e_0}, values, workspace, face_matrix);
+                test.dofs_across(e, k, rows);
+                trial.dofs_across(e, k, columns);
+                matrix.add(rows, columns, face_matrix);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 before the faces, along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                form.points_on({e_0, e_1}, points);
+                values.resize(points.cols(), form.num_terms());
+
+                if (coefficient(e, elements.after(e, k), points, values)) {
+                    form.matrix_on({e_0, e_1}, values, workspace, face_matrix);
+                    test.dofs_across(e, k, rows);
+                    trial.dofs_across(e, k, columns);
+                    matrix.add(rows, columns, face_matrix);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 before the faces, along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    form.points_on({e_0, e_1, e_2}, points);
+                    values.resize(points.cols(), form.num_terms());
+
+                    if (coefficient(e, elements.after(e, k), points, values)) {
+                        form.matrix_on({e_0, e_1, e_2}, values, workspace,
+                                       face_matrix);
+                        test.dofs_across(e, k, rows);
+                        trial.dofs_across(e, k, columns);
+                        matrix.add(rows, columns, face_matrix);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonLinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const SkeletonSource& source,
+              VectorBlock vector)
+{
+    // The sizes are the same on every rank, so that all of them throw alike
+    if (vector.num_global() != test.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the size of the test space");
+    }
+
+    // Elements of the rank, which the space numbers as their box with
+    // direction 0 fastest, and those of them that have one after them along
+    // the direction of the form: the faces between the two are those of
+    // the rank
+    const int k = form.direction();
+    const CartesianPartition<d>& elements = test.elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+    const auto [begin, end] = elements.owned_box_before(k);
+
+    // Points, sources, functions and vector of a face and scratch memory,
+    // reused by every face: they are allocated again only where the number
+    // of functions of a face differs from that of the face before, at
+    // knots of another multiplicity
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd values;
+    std::array<Eigen::VectorXd, 2> workspace;
+    Eigen::VectorXd face_vector;
+    std::vector<std::int32_t> rows;
+
+    if constexpr (d == 1) {
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 before the faces
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            form.points_on({e_0}, points);
+            values.resize(points.cols(), form.num_terms());
+
+            if (source(e, elements.after(e, k), points, values)) {
+                form.vector_on({e_0}, values, workspace, face_vector);
+                test.dofs_across(e, k, rows);
+                vector.add(rows, face_vector);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 before the faces, along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                form.points_on({e_0, e_1}, points);
+                values.resize(points.cols(), form.num_terms());
+
+                if (source(e, elements.after(e, k), points, values)) {
+                    form.vector_on({e_0, e_1}, values, workspace, face_vector);
+                    test.dofs_across(e, k, rows);
+                    vector.add(rows, face_vector);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 before the faces, along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    form.points_on({e_0, e_1, e_2}, points);
+                    values.resize(points.cols(), form.num_terms());
+
+                    if (source(e, elements.after(e, k), points, values)) {
+                        form.vector_on({e_0, e_1, e_2}, values, workspace,
+                                       face_vector);
+                        test.dofs_across(e, k, rows);
+                        vector.add(rows, face_vector);
+                    }
+
                     ++e;
                 }
             }
@@ -762,6 +995,15 @@ template void assemble<1>(const LinearForm<1>&,
                           const FunctionSpace<1>&,
                           const Source&,
                           VectorBlock);
+template void assemble<1>(const SkeletonBilinearForm<1>&,
+                          const FunctionSpace<1>&,
+                          const FunctionSpace<1>&,
+                          const SkeletonCoefficient&,
+                          MatrixBlock);
+template void assemble<1>(const SkeletonLinearForm<1>&,
+                          const FunctionSpace<1>&,
+                          const SkeletonSource&,
+                          VectorBlock);
 template void assemble<1>(const NitscheCondition<1>&,
                           const FunctionSpace<1>&,
                           MatrixBlock);
@@ -792,6 +1034,15 @@ template void assemble<2>(const LinearForm<2>&,
                           const FunctionSpace<2>&,
                           const Source&,
                           VectorBlock);
+template void assemble<2>(const SkeletonBilinearForm<2>&,
+                          const FunctionSpace<2>&,
+                          const FunctionSpace<2>&,
+                          const SkeletonCoefficient&,
+                          MatrixBlock);
+template void assemble<2>(const SkeletonLinearForm<2>&,
+                          const FunctionSpace<2>&,
+                          const SkeletonSource&,
+                          VectorBlock);
 template void assemble<2>(const NitscheCondition<2>&,
                           const FunctionSpace<2>&,
                           MatrixBlock);
@@ -821,6 +1072,15 @@ template void assemble<3>(const BilinearForm<3>&,
 template void assemble<3>(const LinearForm<3>&,
                           const FunctionSpace<3>&,
                           const Source&,
+                          VectorBlock);
+template void assemble<3>(const SkeletonBilinearForm<3>&,
+                          const FunctionSpace<3>&,
+                          const FunctionSpace<3>&,
+                          const SkeletonCoefficient&,
+                          MatrixBlock);
+template void assemble<3>(const SkeletonLinearForm<3>&,
+                          const FunctionSpace<3>&,
+                          const SkeletonSource&,
                           VectorBlock);
 template void assemble<3>(const NitscheCondition<3>&,
                           const FunctionSpace<3>&,

@@ -56,8 +56,9 @@ public:
      * to one of its own: for each direction k in order where the grid goes
      * on, the layer of those with the index of direction k one past the box
      * and the other indices in it, with the lowest of the other directions
-     * fastest. A face between two elements belongs to the rank of the
-     * element before it, which so lists both
+     * fastest, as CartesianPartition::after() numbers them. A face between
+     * two elements belongs to the rank of the element before it, which so
+     * lists both
      *
      * Each element lists the functions active on it, ordered as their
      * multi-indices with direction 0 fastest, as the rows of the values of a

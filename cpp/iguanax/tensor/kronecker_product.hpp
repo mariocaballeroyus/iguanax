@@ -28,7 +28,8 @@ using FactorViews = std::array<Eigen::Ref<const Eigen::MatrixXd>, d>;
  * @param factors Factor of each direction
  * @param product Kronecker product, resized when needed
  *
- * @pre Factors 0 to d - 2 have at most BSpline::max_degree + 1 rows
+ * @pre Factors 0 to d - 2 have at most 2 (BSpline::max_degree + 1) rows: the
+ *      functions of two elements along a direction
  * @pre @p product shares no storage with the factors
  */
 template<int d> requires(d >= 1 && d <= 3)

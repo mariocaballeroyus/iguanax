@@ -10,6 +10,8 @@ add_library(iguanax
     forms/bilinear_form.cpp
     forms/linear_form.cpp
     forms/separable_bilinear_form.cpp
+    forms/skeleton_bilinear_form.cpp
+    forms/skeleton_linear_form.cpp
     grid/cartesian_partition.cpp
     grid/knot_vector.cpp
     linalg/linear_solver.cpp

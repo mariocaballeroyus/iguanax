@@ -128,6 +128,32 @@ public:
     }
 
     /**
+     * @brief Functions of the face after an element of the calling rank
+     *        along a direction: those active on the element or on the one
+     *        after it
+     *
+     * Along the direction they run from the first function of the element
+     * to the last one of the element after it: the functions of the
+     * element and then those that the element after it alone has, as many
+     * as the knot between them has multiplicity. No function is repeated,
+     * and the forms on the faces between two elements number them so
+     *
+     * @param element Number of the element among those of the calling rank,
+     *        in the order of their global indices
+     * @param direction Direction k normal to the face
+     * @param dofs Local index of each function, ordered as their
+     *        multi-indices with direction 0 fastest. It is resized when
+     *        necessary
+     *
+     * @pre @p element lies in [0, number of elements of the calling rank)
+     * @pre @p direction lies in [0, d)
+     * @pre The element is not the last of the grid along the direction
+     */
+    void dofs_across(std::int32_t element,
+                     int direction,
+                     std::vector<std::int32_t>& dofs) const;
+
+    /**
      * @brief Stencil of a function that the calling rank owns: the
      *        functions of another space that a pattern pairs with it
      *
