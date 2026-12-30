@@ -90,6 +90,20 @@ public:
     /// @brief Communicator among whose ranks the elements are partitioned
     MPI_Comm comm() const noexcept { return comm_; }
 
+    /**
+     * @brief Whether another partition cuts the same grid among the same
+     *        ranks: the same numbers of elements and of ranks in each
+     *        direction, on communicators with the same ranks in the same
+     *        order
+     *
+     * Such partitions give every rank the same elements, with the same
+     * numbers. Every rank finds the same answer, since it compares
+     * replicated data, so a collective function may throw on it
+     *
+     * @param other Partition to compare with
+     */
+    bool operator==(const CartesianPartition& other) const noexcept;
+
     /// @brief Number of elements, N_0 ... N_{d-1}
     std::int64_t num_elements() const noexcept;
 

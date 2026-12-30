@@ -150,6 +150,24 @@ CartesianPartition<d>::CartesianPartition(MPI_Comm comm,
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+bool CartesianPartition<d>::operator==(
+    const CartesianPartition& other) const noexcept
+{
+    // Communicators with the same ranks in the same order partition alike.
+    // PETSc does not compare communicators, and this query is local
+    int comparison = MPI_UNEQUAL;
+    MPI_Comm_compare(comm_, other.comm_, &comparison);
+
+    if (comparison != MPI_IDENT && comparison != MPI_CONGRUENT) {
+        return false;
+    }
+
+    // The elements and the ranks of a direction give its cuts
+    return num_elements_ == other.num_elements_
+           && num_ranks_ == other.num_ranks_;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 std::int64_t CartesianPartition<d>::num_elements() const noexcept
 {
     std::int64_t count = 1;
