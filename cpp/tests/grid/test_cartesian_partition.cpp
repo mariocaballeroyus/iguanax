@@ -692,6 +692,78 @@ TEST_CASE("A rank lists, after its own elements, the layer just after its box "
     }
 }
 
+TEST_CASE("Two partitions are equal when they cut the same elements among the "
+          "same ranks in the same order",
+          "[cartesian_partition]")
+{
+    using Partition2 = CartesianPartition<2>;
+
+    const int size = num_ranks();
+    const MPI_Comm comm = MPI_COMM_WORLD;
+
+    // Elements that the ranks do not divide evenly, cut along direction 0
+    const int num_0 = 2 * size + 1;
+    const int num_1 = 2 * size + 2;
+    const Partition2 partition(comm, {num_0, num_1}, {size, 1});
+    const Partition2 rebuilt(comm, {num_0, num_1}, {size, 1});
+
+    REQUIRE(on_every_rank(partition == partition));
+    REQUIRE(on_every_rank(partition == rebuilt && rebuilt == partition));
+    REQUIRE(on_every_rank(!(partition != rebuilt)));
+
+    // A duplicate of the communicator has the same ranks in the same order
+    MPI_Comm duplicate = MPI_COMM_NULL;
+    MPI_Comm_dup(comm, &duplicate);
+
+    bool same_on_duplicate = false;
+
+    {
+        const Partition2 on_duplicate(duplicate, {num_0, num_1}, {size, 1});
+
+        same_on_duplicate =
+            partition == on_duplicate && on_duplicate == partition;
+    }
+
+    MPI_Comm_free(&duplicate);
+    REQUIRE(on_every_rank(same_on_duplicate));
+
+    // The same ranks in the opposite order hold other elements, unless
+    // there is one rank
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(comm, 0, size - 1 - rank, &reversed);
+
+    bool same_on_reversed = false;
+
+    {
+        const Partition2 on_reversed(reversed, {num_0, num_1}, {size, 1});
+
+        same_on_reversed = partition == on_reversed || on_reversed == partition;
+    }
+
+    MPI_Comm_free(&reversed);
+    REQUIRE(on_every_rank(same_on_reversed == (size == 1)));
+
+    // One element more in a direction, and the elements of the two
+    // directions exchanged, which are as many in all
+    const Partition2 longer_0(comm, {num_0 + 1, num_1}, {size, 1});
+    const Partition2 longer_1(comm, {num_0, num_1 + 1}, {size, 1});
+    const Partition2 exchanged(comm, {num_1, num_0}, {size, 1});
+
+    REQUIRE(on_every_rank(partition != longer_0 && longer_0 != partition));
+    REQUIRE(on_every_rank(partition != longer_1 && longer_1 != partition));
+    REQUIRE(on_every_rank(partition != exchanged && exchanged != partition));
+
+    // The same elements cut along the other direction are other boxes,
+    // unless there is one rank
+    const Partition2 cut_along_1(comm, {num_0, num_1}, {1, size});
+
+    REQUIRE(on_every_rank((partition == cut_along_1) == (size == 1)));
+    REQUIRE(on_every_rank((cut_along_1 == partition) == (size == 1)));
+}
+
 TEST_CASE("A face of a grid in one direction is a point, and both faces of "
           "a direction with one element lie on the same elements",
           "[cartesian_partition]")
