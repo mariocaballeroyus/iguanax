@@ -82,6 +82,101 @@ void assemble(const SeparableBilinearForm<d>& form,
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
+              const FunctionSpace<d>& trial,
+              const ElementWeights<d>& weights,
+              MatrixBlock matrix)
+{
+    // The sizes and the partitions are the same on every rank, so that all
+    // of them throw alike
+    if (matrix.num_rows() != test.index_map().num_global()
+        || matrix.num_columns() != trial.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the sizes of the two spaces");
+    }
+
+    if (weights.elements() != test.elements()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the weights must be those of the elements of the spaces");
+    }
+
+    const auto [begin, end] = test.elements().owned_box();
+
+    // Weight of each element that the rank lists: its own come first, in
+    // the order of its box
+    const double* const weight_of = weights.values().data();
+
+    // Matrix of an element and scratch memory, reused by every element
+    Eigen::MatrixXd workspace;
+    Eigen::MatrixXd element_matrix;
+
+    // Number of the element among those of the rank, which the spaces
+    // number as their box, with direction 0 fastest
+    std::int32_t e = 0;
+
+    if constexpr (d == 1) {
+        // Loop over the elements e_0 of the rank
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            const double weight = weight_of[e];
+
+            // An element of weight zero adds nothing
+            if (weight != 0.0) {
+                form.matrix_on({e_0}, workspace, element_matrix);
+                element_matrix *= weight;
+                matrix.add(test.dofs_on(e), trial.dofs_on(e), element_matrix);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        // Loop over the elements e_1 of the rank along direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Loop over the elements e_0 of the rank along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                const double weight = weight_of[e];
+
+                // An element of weight zero adds nothing
+                if (weight != 0.0) {
+                    form.matrix_on({e_0, e_1}, workspace, element_matrix);
+                    element_matrix *= weight;
+                    matrix.add(test.dofs_on(e), trial.dofs_on(e),
+                               element_matrix);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        // Loop over the elements e_2 of the rank along direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 of the rank along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Loop over the elements e_0 of the rank along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    const double weight = weight_of[e];
+
+                    // An element of weight zero adds nothing
+                    if (weight != 0.0) {
+                        form.matrix_on({e_0, e_1, e_2}, workspace,
+                                       element_matrix);
+                        element_matrix *= weight;
+                        matrix.add(test.dofs_on(e), trial.dofs_on(e),
+                                   element_matrix);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SeparableBilinearForm<d>& form,
+              const FunctionSpace<d>& test,
               MatrixBlock matrix)
 {
     // The sizes are the same on every rank, so that all of them throw
@@ -322,6 +417,138 @@ void assemble(const LinearForm<d>& form,
                     form.vector_on({e_0, e_1, e_2}, values, workspace,
                                    element_vector);
                     vector.add(test.dofs_on(e), element_vector);
+                    ++e;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const LinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const Source& source,
+              const ElementWeights<d>& weights,
+              VectorBlock vector)
+{
+    // The sizes and the partitions are the same on every rank, so that all
+    // of them throw alike
+    if (vector.num_global() != test.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the size of the test space");
+    }
+
+    if (weights.elements() != test.elements()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the weights must be those of the elements of the space");
+    }
+
+    // Elements of the rank, which the space numbers as their box with
+    // direction 0 fastest, and those of them on which the form integrates:
+    // all, or for a form on a face those that touch that face of the grid
+    const typename CartesianPartition<d>::Box owned =
+        test.elements().owned_box();
+    const auto [begin, end] =
+        form.face() ? test.elements().owned_box_on(*form.face()) : owned;
+
+    // Weight of each element that the rank lists: its own come first, in
+    // the order of its box
+    const double* const weight_of = weights.values().data();
+
+    // Points, sources and vector of an element and scratch memory, reused
+    // by every element
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd values;
+    std::array<Eigen::VectorXd, 2> workspace;
+    Eigen::VectorXd element_vector;
+
+    if constexpr (d == 1) {
+        // Number of the first element among those of the rank
+        std::int32_t e = begin[0] - owned.begin[0];
+
+        // Loop over the elements e_0 on which the form integrates
+        for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+            const double weight = weight_of[e];
+
+            // An element of weight zero adds nothing, and the sources are
+            // not evaluated there
+            if (weight != 0.0) {
+                form.points_on({e_0}, points);
+                values.resize(points.cols(), form.num_terms());
+                source(points, values);
+                form.vector_on({e_0}, values, workspace, element_vector);
+                element_vector *= weight;
+                vector.add(test.dofs_on(e), element_vector);
+            }
+
+            ++e;
+        }
+    }
+    else if constexpr (d == 2) {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+        // Loop over the elements e_1 on which the form integrates, along
+        // direction 1
+        for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+            // Number of the first element of the row among those of the
+            // rank
+            std::int32_t e =
+                (begin[0] - owned.begin[0]) + width_0 * (e_1 - owned.begin[1]);
+
+            // Loop over the elements e_0 of the row along direction 0
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                const double weight = weight_of[e];
+
+                // An element of weight zero adds nothing, and the sources
+                // are not evaluated there
+                if (weight != 0.0) {
+                    form.points_on({e_0, e_1}, points);
+                    values.resize(points.cols(), form.num_terms());
+                    source(points, values);
+                    form.vector_on({e_0, e_1}, values, workspace,
+                                   element_vector);
+                    element_vector *= weight;
+                    vector.add(test.dofs_on(e), element_vector);
+                }
+
+                ++e;
+            }
+        }
+    }
+    else {
+        const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+        const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+        // Loop over the elements e_2 on which the form integrates, along
+        // direction 2
+        for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+            // Loop over the elements e_1 along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0
+                                       * ((e_1 - owned.begin[1])
+                                          + width_1 * (e_2 - owned.begin[2]));
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    const double weight = weight_of[e];
+
+                    // An element of weight zero adds nothing, and the
+                    // sources are not evaluated there
+                    if (weight != 0.0) {
+                        form.points_on({e_0, e_1, e_2}, points);
+                        values.resize(points.cols(), form.num_terms());
+                        source(points, values);
+                        form.vector_on({e_0, e_1, e_2}, values, workspace,
+                                       element_vector);
+                        element_vector *= weight;
+                        vector.add(test.dofs_on(e), element_vector);
+                    }
+
                     ++e;
                 }
             }
@@ -985,6 +1212,11 @@ template void assemble<1>(const SeparableBilinearForm<1>&,
                           MatrixBlock);
 template void assemble<1>(const SeparableBilinearForm<1>&,
                           const FunctionSpace<1>&,
+                          const FunctionSpace<1>&,
+                          const ElementWeights<1>&,
+                          MatrixBlock);
+template void assemble<1>(const SeparableBilinearForm<1>&,
+                          const FunctionSpace<1>&,
                           MatrixBlock);
 template void assemble<1>(const BilinearForm<1>&,
                           const FunctionSpace<1>&,
@@ -994,6 +1226,11 @@ template void assemble<1>(const BilinearForm<1>&,
 template void assemble<1>(const LinearForm<1>&,
                           const FunctionSpace<1>&,
                           const Source&,
+                          VectorBlock);
+template void assemble<1>(const LinearForm<1>&,
+                          const FunctionSpace<1>&,
+                          const Source&,
+                          const ElementWeights<1>&,
                           VectorBlock);
 template void assemble<1>(const SkeletonBilinearForm<1>&,
                           const FunctionSpace<1>&,
@@ -1024,6 +1261,11 @@ template void assemble<2>(const SeparableBilinearForm<2>&,
                           MatrixBlock);
 template void assemble<2>(const SeparableBilinearForm<2>&,
                           const FunctionSpace<2>&,
+                          const FunctionSpace<2>&,
+                          const ElementWeights<2>&,
+                          MatrixBlock);
+template void assemble<2>(const SeparableBilinearForm<2>&,
+                          const FunctionSpace<2>&,
                           MatrixBlock);
 template void assemble<2>(const BilinearForm<2>&,
                           const FunctionSpace<2>&,
@@ -1033,6 +1275,11 @@ template void assemble<2>(const BilinearForm<2>&,
 template void assemble<2>(const LinearForm<2>&,
                           const FunctionSpace<2>&,
                           const Source&,
+                          VectorBlock);
+template void assemble<2>(const LinearForm<2>&,
+                          const FunctionSpace<2>&,
+                          const Source&,
+                          const ElementWeights<2>&,
                           VectorBlock);
 template void assemble<2>(const SkeletonBilinearForm<2>&,
                           const FunctionSpace<2>&,
@@ -1063,6 +1310,11 @@ template void assemble<3>(const SeparableBilinearForm<3>&,
                           MatrixBlock);
 template void assemble<3>(const SeparableBilinearForm<3>&,
                           const FunctionSpace<3>&,
+                          const FunctionSpace<3>&,
+                          const ElementWeights<3>&,
+                          MatrixBlock);
+template void assemble<3>(const SeparableBilinearForm<3>&,
+                          const FunctionSpace<3>&,
                           MatrixBlock);
 template void assemble<3>(const BilinearForm<3>&,
                           const FunctionSpace<3>&,
@@ -1072,6 +1324,11 @@ template void assemble<3>(const BilinearForm<3>&,
 template void assemble<3>(const LinearForm<3>&,
                           const FunctionSpace<3>&,
                           const Source&,
+                          VectorBlock);
+template void assemble<3>(const LinearForm<3>&,
+                          const FunctionSpace<3>&,
+                          const Source&,
+                          const ElementWeights<3>&,
                           VectorBlock);
 template void assemble<3>(const SkeletonBilinearForm<3>&,
                           const FunctionSpace<3>&,
