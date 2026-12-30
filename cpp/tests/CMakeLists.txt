@@ -19,6 +19,7 @@ add_executable(iguanax_tests
     forms/test_skeleton_bilinear_form.cpp
     forms/test_skeleton_linear_form.cpp
     grid/test_cartesian_partition.cpp
+    grid/test_element_weights.cpp
     grid/test_knot_vector.cpp
     linalg/test_linear_solver.cpp
     linalg/test_matrix.cpp
