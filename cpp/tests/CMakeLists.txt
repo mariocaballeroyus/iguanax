@@ -4,6 +4,7 @@ add_executable(iguanax_tests
     assembly/test_darcy.cpp
     assembly/test_skeleton.cpp
     assembly/test_stokes.cpp
+    assembly/test_weighted.cpp
     basis/test_bspline.cpp
     basis/test_bspline_table.cpp
     basis/test_tensor_bspline.cpp
