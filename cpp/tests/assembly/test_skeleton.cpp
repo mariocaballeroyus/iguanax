@@ -13,6 +13,7 @@
 #include <iguanax/forms/skeleton_bilinear_form.hpp>
 #include <iguanax/forms/skeleton_linear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/element_weights.hpp>
 #include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/linalg/matrix.hpp>
@@ -29,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -44,6 +46,7 @@ using iguanax::BilinearForm;
 using iguanax::BilinearTerm;
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
+using iguanax::ElementWeights;
 using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::global_index;
@@ -915,39 +918,46 @@ TEST_CASE("With weights of one in a box of elements and zero elsewhere, the "
     const std::array<int, 2> box_begin{1, 1};
     const std::array<int, 2> box_end{4, 2};
 
-    // Weight of every element that the rank lists, its own and those of
-    // its layers, in the order of the lists
-    const std::vector<std::array<int, 2>> listed = listed_elements<2>(elements);
-    std::vector<double> weights(listed.size());
+    // Weight of each element of the rank, in the order of their global
+    // indices. The weights of the elements of its layers come from the
+    // ranks that own them
+    const auto [owned_begin, owned_end] = elements.owned_box();
+    std::vector<double> owned;
 
-    for (std::size_t e = 0; e < listed.size(); ++e) {
-        const bool inside =
-            box_begin[0] <= listed[e][0] && listed[e][0] < box_end[0]
-            && box_begin[1] <= listed[e][1] && listed[e][1] < box_end[1];
+    // Loop over the elements e_1 of the rank along direction 1
+    for (int e_1 = owned_begin[1]; e_1 < owned_end[1]; ++e_1) {
+        // Loop over the elements e_0 of the rank along direction 0
+        for (int e_0 = owned_begin[0]; e_0 < owned_end[0]; ++e_0) {
+            const bool inside = box_begin[0] <= e_0 && e_0 < box_end[0]
+                                && box_begin[1] <= e_1 && e_1 < box_end[1];
 
-        weights[e] = inside ? 1.0 : 0.0;
+            owned.push_back(inside ? 1.0 : 0.0);
+        }
     }
+
+    const ElementWeights<2> element_weights(elements, owned);
+    const std::span<const double> weights = element_weights.values();
 
     // The flux of the element of weight one by the values of its test
     // functions, from each side. A face of equal weights is left out: the
     // ones that it fills must not be added
-    const auto of_full_side =
-        [&weights](std::int32_t before, std::int32_t after,
-                   const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
-            const double w_before = weights[before];
-            const double w_after = weights[after];
+    const auto of_full_side = [weights](std::int32_t before, std::int32_t after,
+                                        const Eigen::MatrixXd&,
+                                        Eigen::MatrixXd& values) {
+        const double w_before = weights[before];
+        const double w_after = weights[after];
 
-            if (w_before == w_after) {
-                values.setOnes();
+        if (w_before == w_after) {
+            values.setOnes();
 
-                return false;
-            }
+            return false;
+        }
 
-            values.col(0).setConstant(w_before * (1.0 - w_after));
-            values.col(1).setConstant(w_after * (1.0 - w_before));
+        values.col(0).setConstant(w_before * (1.0 - w_after));
+        values.col(1).setConstant(w_after * (1.0 - w_before));
 
-            return true;
-        };
+        return true;
+    };
 
     Matrix matrix(test_space, trial_space, Pattern::faces);
     std::vector<std::array<Eigen::MatrixXd, 2>> factors;

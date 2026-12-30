@@ -18,6 +18,7 @@
 #include "iguanax/forms/separable_bilinear_form.hpp"
 #include "iguanax/forms/skeleton_bilinear_form.hpp"
 #include "iguanax/forms/skeleton_linear_form.hpp"
+#include "iguanax/grid/element_weights.hpp"
 #include "iguanax/linalg/matrix.hpp"
 #include "iguanax/linalg/vector.hpp"
 #include "iguanax/spaces/function_space.hpp"
@@ -77,9 +78,9 @@ using ConditionData =
  * when it returns false the face is left out, and the values are not read
  *
  * The numbers are those of FunctionSpace::dofs_on() and
- * CartesianPartition::after(), so that a caller that keeps data per
- * element in that order, such as the weights of the elements, reads those
- * of the two elements of the face
+ * CartesianPartition::after(), so that a caller reads at them the data of
+ * the two elements of the face that it keeps in that order, such as the
+ * weights of the elements, which ElementWeights::values() gives so
  */
 using SkeletonCoefficient = std::function<bool(std::int32_t before,
                                                std::int32_t after,
@@ -132,6 +133,48 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SeparableBilinearForm<d>& form,
               const FunctionSpace<d>& test,
               const FunctionSpace<d>& trial,
+              MatrixBlock matrix);
+
+/**
+ * @brief Adds to a matrix the element matrices of a form, each multiplied
+ *        by the weight of its element, on the elements of the calling rank
+ *
+ * It is the form with the test functions weighted element by element: what
+ * is integrated on an element is multiplied by its weight, constant on it.
+ * Every rank adds the weighted matrix of each element it owns to the rows
+ * and the columns of the functions active on that element, and leaves out
+ * an element of weight zero, whose matrix is not formed. It does not
+ * communicate: the rows of the functions that other ranks own are kept by
+ * the matrix, and Matrix::finalize() then sends them
+ *
+ * The rows of a weighted form are not sums of Kronecker products, so it has
+ * no assembly by rows
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements of the rank
+ * @param test Space of the test functions, the rows
+ * @param trial Space of the trial functions, the columns
+ * @param weights Weights of the elements
+ * @param matrix Block of the two spaces in a matrix, to which their own
+ *        matrix converts
+ *
+ * @throws std::invalid_argument If the block has not the sizes of the two
+ *         spaces
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the spaces, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p form was built on @p test and @p trial, and @p matrix is their
+ *      block: the sizes do not tell two spaces of equal sizes apart
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SeparableBilinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const FunctionSpace<d>& trial,
+              const ElementWeights<d>& weights,
               MatrixBlock matrix);
 
 /**
@@ -236,6 +279,51 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const LinearForm<d>& form,
               const FunctionSpace<d>& test,
               const Source& source,
+              VectorBlock vector);
+
+/**
+ * @brief Adds to a vector the element vectors of a form, each multiplied by
+ *        the weight of its element, on the elements of the calling rank
+ *
+ * It is the form with the test functions weighted element by element: what
+ * is integrated on an element is multiplied by its weight, constant on it.
+ * Every rank adds the weighted vector of each element it owns to the
+ * functions active on it, and leaves out an element of weight zero: the
+ * sources are not evaluated there, so they need not be defined on it. A
+ * form on a face of the grid is weighted by the element of each face, as
+ * integrating the weighted form of the elements by parts leaves it there.
+ * It does not communicate: the values of the functions that other ranks own
+ * are kept by the vector, and Vector::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param form Form, built on a box that holds the elements on which it
+ *        is integrated: those of the rank, or those of them that touch its
+ *        face of the grid
+ * @param test Space of the test functions
+ * @param source Sources of the terms of the form at the points of an
+ *        element, or of its face
+ * @param weights Weights of the elements
+ * @param vector Block of the test space in a vector, to which the vector
+ *        of its index map converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the test
+ *         space
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p form was built on @p test, and @p vector is its block: the size
+ *      does not tell two spaces of equal sizes apart
+ * @pre @p source does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const LinearForm<d>& form,
+              const FunctionSpace<d>& test,
+              const Source& source,
+              const ElementWeights<d>& weights,
               VectorBlock vector);
 
 /**

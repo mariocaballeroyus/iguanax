@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -36,6 +37,16 @@ int num_ranks()
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
     return size;
+}
+
+/// @brief Reduces a condition over the ranks: true when it holds on all
+bool on_every_rank(bool condition)
+{
+    int holds = condition ? 1 : 0;
+
+    MPI_Allreduce(MPI_IN_PLACE, &holds, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return holds == 1;
 }
 
 /// @brief Sum over the elements of a box of the values of their active
@@ -176,6 +187,104 @@ bool elements_after_match(const CartesianPartition<d>& partition)
     }
 
     MPI_Allreduce(MPI_IN_PLACE, &match, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+
+    return match == 1;
+}
+
+/// @brief Whether layer_after() holds, for every direction, the elements
+///        just after the box of the calling rank along it and no other:
+///        those one past the box along the direction and inside it along
+///        the others, found among all the elements of the grid, which other
+///        ranks own. And whether num_listed() counts the elements of the
+///        rank with those of its layers, and the layers of all the ranks
+///        along a direction are the elements just after the cuts between
+///        its ranks. The condition is reduced over the ranks
+template<int d> bool layers_match(const CartesianPartition<d>& partition)
+{
+    using MultiIndex = typename CartesianPartition<d>::MultiIndex;
+    using Box = typename CartesianPartition<d>::Box;
+
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+    const auto [begin, end] = partition.owned_box();
+    const std::int64_t num_in_grid = partition.num_elements();
+
+    int match = 1;
+    std::int32_t num_listed = partition.num_owned();
+    std::array<std::int64_t, d> num_in_layer{};
+
+    // Loop over the directions k
+    for (int k = 0; k < d; ++k) {
+        const Box layer = partition.layer_after(k);
+        std::int64_t num_in_box = 1;
+
+        for (int l = 0; l < d; ++l) {
+            num_in_box *= layer.end[l] - layer.begin[l];
+        }
+
+        // Loop over the elements n of the grid, with direction 0 fastest
+        for (std::int64_t n = 0; n < num_in_grid; ++n) {
+            MultiIndex element;
+            std::int64_t rest = n;
+
+            for (int l = 0; l < d; ++l) {
+                element[l] = static_cast<int>(rest % partition.num_elements(l));
+                rest /= partition.num_elements(l);
+            }
+
+            // Just after the box along k: one past it along k, and inside
+            // it along every other direction
+            bool is_after = element[k] == end[k];
+            bool is_in_layer = true;
+
+            for (int l = 0; l < d; ++l) {
+                if (l != k) {
+                    is_after = is_after && begin[l] <= element[l]
+                               && element[l] < end[l];
+                }
+
+                is_in_layer = is_in_layer && layer.begin[l] <= element[l]
+                              && element[l] < layer.end[l];
+            }
+
+            match = match && is_after == is_in_layer;
+
+            if (is_after) {
+                match = match && partition.owner(element) != rank;
+                ++num_in_layer[k];
+                ++num_listed;
+            }
+        }
+
+        // The box holds no element outside the grid, and where the grid
+        // ends it starts where it ends
+        match = match && num_in_box == num_in_layer[k];
+
+        if (end[k] == partition.num_elements(k)) {
+            match = match && layer.begin[k] == layer.end[k];
+        }
+    }
+
+    match = match && partition.num_listed() == num_listed;
+
+    MPI_Allreduce(MPI_IN_PLACE, &match, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, num_in_layer.data(), d, MPI_INT64_T, MPI_SUM,
+                  MPI_COMM_WORLD);
+
+    // Along direction k the ranks are cut n_k - 1 times, each time across
+    // every element of the other directions
+    for (int k = 0; k < d; ++k) {
+        std::int64_t num_after_cuts = partition.num_ranks(k) - 1;
+
+        for (int l = 0; l < d; ++l) {
+            if (l != k) {
+                num_after_cuts *= partition.num_elements(l);
+            }
+        }
+
+        match = match && num_in_layer[k] == num_after_cuts;
+    }
 
     return match == 1;
 }
@@ -507,6 +616,154 @@ TEST_CASE("The element after one of a rank is the next of its box, or one of "
     }
 }
 
+TEST_CASE("A rank lists, after its own elements, the layer just after its box "
+          "along each direction where the grid goes on",
+          "[cartesian_partition]")
+{
+    const int size = num_ranks();
+
+    SECTION("In three directions, on every grid of ranks")
+    {
+        // Loop over the numbers of ranks n_0 of direction 0
+        for (int n_0 = 1; n_0 <= size; ++n_0) {
+            // Loop over the numbers of ranks n_1 of direction 1
+            for (int n_1 = 1; n_0 * n_1 <= size; ++n_1) {
+                const int n_2 = size / (n_0 * n_1);
+
+                // Only the grids of the size of the communicator that fit
+                // 5 x 4 x 6 elements
+                if (n_0 * n_1 * n_2 != size || n_0 > 5 || n_1 > 4 || n_2 > 6) {
+                    continue;
+                }
+
+                const CartesianPartition<3> partition(MPI_COMM_WORLD, {5, 4, 6},
+                                                      {n_0, n_1, n_2});
+
+                CAPTURE(n_0, n_1, n_2);
+                REQUIRE(layers_match<3>(partition));
+            }
+        }
+    }
+
+    SECTION("In two directions, on every grid of ranks")
+    {
+        // Loop over the numbers of ranks n_0 of direction 0
+        for (int n_0 = 1; n_0 <= size; ++n_0) {
+            const int n_1 = size / n_0;
+
+            // Only the grids of the size of the communicator that fit
+            // 7 x 5 elements
+            if (n_0 * n_1 != size || n_0 > 7 || n_1 > 5) {
+                continue;
+            }
+
+            const CartesianPartition<2> partition(MPI_COMM_WORLD, {7, 5},
+                                                  {n_0, n_1});
+
+            CAPTURE(n_0, n_1);
+            REQUIRE(layers_match<2>(partition));
+        }
+    }
+
+    SECTION("In one direction, also with one element per rank")
+    {
+        const CartesianPartition<1> uneven(MPI_COMM_WORLD, {2 * size + 1},
+                                           {size});
+        const CartesianPartition<1> single(MPI_COMM_WORLD, {size}, {size});
+
+        REQUIRE(layers_match<1>(uneven));
+        REQUIRE(layers_match<1>(single));
+    }
+
+    SECTION("With as many elements in a direction as an integer holds")
+    {
+        // The rank that ends the grid has no element after its box, and
+        // one past its last index is more than an integer holds
+        const int most = std::numeric_limits<int>::max();
+        const CartesianPartition<1> partition(MPI_COMM_WORLD, {most}, {size});
+        const auto [begin, end] = partition.owned_box();
+        const CartesianPartition<1>::Box layer = partition.layer_after(0);
+        const bool ends_grid = end[0] == most;
+
+        REQUIRE(on_every_rank(layer.begin[0] == end[0]));
+        REQUIRE(on_every_rank(layer.end[0] == (ends_grid ? most : end[0] + 1)));
+        REQUIRE(on_every_rank(partition.num_listed()
+                              == partition.num_owned() + (ends_grid ? 0 : 1)));
+    }
+}
+
+TEST_CASE("Two partitions are equal when they cut the same elements among the "
+          "same ranks in the same order",
+          "[cartesian_partition]")
+{
+    using Partition2 = CartesianPartition<2>;
+
+    const int size = num_ranks();
+    const MPI_Comm comm = MPI_COMM_WORLD;
+
+    // Elements that the ranks do not divide evenly, cut along direction 0
+    const int num_0 = 2 * size + 1;
+    const int num_1 = 2 * size + 2;
+    const Partition2 partition(comm, {num_0, num_1}, {size, 1});
+    const Partition2 rebuilt(comm, {num_0, num_1}, {size, 1});
+
+    REQUIRE(on_every_rank(partition == partition));
+    REQUIRE(on_every_rank(partition == rebuilt && rebuilt == partition));
+    REQUIRE(on_every_rank(!(partition != rebuilt)));
+
+    // A duplicate of the communicator has the same ranks in the same order
+    MPI_Comm duplicate = MPI_COMM_NULL;
+    MPI_Comm_dup(comm, &duplicate);
+
+    bool same_on_duplicate = false;
+
+    {
+        const Partition2 on_duplicate(duplicate, {num_0, num_1}, {size, 1});
+
+        same_on_duplicate =
+            partition == on_duplicate && on_duplicate == partition;
+    }
+
+    MPI_Comm_free(&duplicate);
+    REQUIRE(on_every_rank(same_on_duplicate));
+
+    // The same ranks in the opposite order hold other elements, unless
+    // there is one rank
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+
+    MPI_Comm reversed = MPI_COMM_NULL;
+    MPI_Comm_split(comm, 0, size - 1 - rank, &reversed);
+
+    bool same_on_reversed = false;
+
+    {
+        const Partition2 on_reversed(reversed, {num_0, num_1}, {size, 1});
+
+        same_on_reversed = partition == on_reversed || on_reversed == partition;
+    }
+
+    MPI_Comm_free(&reversed);
+    REQUIRE(on_every_rank(same_on_reversed == (size == 1)));
+
+    // One element more in a direction, and the elements of the two
+    // directions exchanged, which are as many in all
+    const Partition2 longer_0(comm, {num_0 + 1, num_1}, {size, 1});
+    const Partition2 longer_1(comm, {num_0, num_1 + 1}, {size, 1});
+    const Partition2 exchanged(comm, {num_1, num_0}, {size, 1});
+
+    REQUIRE(on_every_rank(partition != longer_0 && longer_0 != partition));
+    REQUIRE(on_every_rank(partition != longer_1 && longer_1 != partition));
+    REQUIRE(on_every_rank(partition != exchanged && exchanged != partition));
+
+    // The same elements cut along the other direction are other boxes,
+    // unless there is one rank
+    const Partition2 cut_along_1(comm, {num_0, num_1}, {1, size});
+
+    REQUIRE(on_every_rank((partition == cut_along_1) == (size == 1)));
+    REQUIRE(on_every_rank((cut_along_1 == partition) == (size == 1)));
+}
+
 TEST_CASE("A face of a grid in one direction is a point, and both faces of "
           "a direction with one element lie on the same elements",
           "[cartesian_partition]")
@@ -615,6 +872,26 @@ TEST_CASE("Invalid partitions are rejected", "[cartesian_partition]")
     if (size <= 4) {
         REQUIRE_THROWS_AS(Partition2(comm, {2'000'000, 2'000'000}, {size, 1}),
                           std::invalid_argument);
+    }
+
+    // A rank lists the layer after its box too. When another rank follows
+    // it along a direction, the layer has the elements of the box across
+    // that direction: with a box one element thick, as many again. Twice
+    // 2^30 elements are one more than a 32-bit index holds, and twice
+    // 2^30 - 1 fit
+    const int half = 1'073'741'824;
+
+    if (size > 1) {
+        REQUIRE_THROWS_AS(Partition2(comm, {size, half}, {size, 1}),
+                          std::invalid_argument);
+        REQUIRE_NOTHROW(Partition2(comm, {size, half - 1}, {size, 1}));
+        REQUIRE_THROWS_AS(Partition2(comm, {half, size}, {1, size}),
+                          std::invalid_argument);
+        REQUIRE_NOTHROW(Partition2(comm, {half - 1, size}, {1, size}));
+    }
+    else {
+        // A rank alone lists its own elements, as many as the index holds
+        REQUIRE_NOTHROW(Partition2(comm, {1, 2 * (half - 1) + 1}, {1, 1}));
     }
 }
 

@@ -12,8 +12,6 @@
 #include <span>
 #include <vector>
 
-#include <mpi.h>
-
 #include "iguanax/basis/bspline.hpp"
 
 namespace iguanax
@@ -55,12 +53,8 @@ template<int d> requires(d >= 1 && d <= 3)
 bool FunctionSpace<d>::has_elements_of(
     const FunctionSpace& other) const noexcept
 {
-    // Communicators with the same ranks in the same order partition alike.
-    // PETSc does not compare communicators, and this query is local
-    int comparison = MPI_UNEQUAL;
-    MPI_Comm_compare(elements_.comm(), other.elements_.comm(), &comparison);
-
-    if (comparison != MPI_IDENT && comparison != MPI_CONGRUENT) {
+    // As many elements in each direction, partitioned alike
+    if (elements_ != other.elements_) {
         return false;
     }
 
@@ -72,11 +66,6 @@ bool FunctionSpace<d>::has_elements_of(
         const std::span<const double> knots = knot_vector.knots();
         const std::span<const double> other_knots = other_knot_vector.knots();
         const int num_elements = knot_vector.num_elements();
-
-        if (elements_.num_ranks(k) != other.elements_.num_ranks(k)
-            || num_elements != other_knot_vector.num_elements()) {
-            return false;
-        }
 
         // Loop over the elements e of the direction: each starts at the
         // knot of its span and ends at the next one

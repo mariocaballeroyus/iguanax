@@ -130,11 +130,41 @@ CartesianPartition<d>::CartesianPartition(MPI_Comm comm,
         largest_box *= cuts_[k][1];
     }
 
-    if (largest_box > std::numeric_limits<std::int32_t>::max()) {
+    // It also lists a layer after its box along every direction with other
+    // ranks, each with the elements of the box across that direction, so no
+    // rank lists more elements. They are no more than those of the grid, so
+    // the sum does not overflow
+    std::int64_t largest_list = largest_box;
+
+    for (int k = 0; k < d; ++k) {
+        if (num_ranks[k] > 1) {
+            largest_list += largest_box / cuts_[k][1];
+        }
+    }
+
+    if (largest_list > std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument(
             "CartesianPartition: "
             "too many elements per rank for 32-bit indices");
     }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+bool CartesianPartition<d>::operator==(
+    const CartesianPartition& other) const noexcept
+{
+    // Communicators with the same ranks in the same order partition alike.
+    // PETSc does not compare communicators, and this query is local
+    int comparison = MPI_UNEQUAL;
+    MPI_Comm_compare(comm_, other.comm_, &comparison);
+
+    if (comparison != MPI_IDENT && comparison != MPI_CONGRUENT) {
+        return false;
+    }
+
+    // The elements and the ranks of a direction give its cuts
+    return num_elements_ == other.num_elements_
+           && num_ranks_ == other.num_ranks_;
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -208,6 +238,25 @@ auto CartesianPartition<d>::owned_box_before(int direction) const noexcept
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+auto CartesianPartition<d>::layer_after(int direction) const noexcept -> Box
+{
+    assert(0 <= direction && direction < d);
+
+    Box box = owned_box();
+
+    // The one element past the box along the direction, or none where the
+    // box ends the grid: nothing is added to the last index there, which
+    // may be the largest that an integer holds
+    box.begin[direction] = box.end[direction];
+
+    if (box.end[direction] < num_elements_[direction]) {
+        ++box.end[direction];
+    }
+
+    return box;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 std::int32_t CartesianPartition<d>::num_owned() const noexcept
 {
     const auto [begin, end] = owned_box();
@@ -215,6 +264,24 @@ std::int32_t CartesianPartition<d>::num_owned() const noexcept
 
     for (int k = 0; k < d; ++k) {
         count *= end[k] - begin[k];
+    }
+
+    return count;
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+std::int32_t CartesianPartition<d>::num_listed() const noexcept
+{
+    const auto [begin, end] = owned_box();
+    const std::int32_t num_in_box = num_owned();
+    std::int32_t count = num_in_box;
+
+    // One layer for each direction where the grid goes on after the box,
+    // with the elements of the box across that direction
+    for (int k = 0; k < d; ++k) {
+        if (end[k] < num_elements_[k]) {
+            count += num_in_box / (end[k] - begin[k]);
+        }
     }
 
     return count;
