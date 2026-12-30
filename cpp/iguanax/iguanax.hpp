@@ -23,6 +23,7 @@
 #include "iguanax/forms/skeleton_bilinear_form.hpp"
 #include "iguanax/forms/skeleton_linear_form.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
+#include "iguanax/grid/element_weights.hpp"
 #include "iguanax/grid/face.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 #include "iguanax/linalg/linear_solver.hpp"
