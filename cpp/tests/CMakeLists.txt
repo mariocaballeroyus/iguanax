@@ -11,6 +11,7 @@ add_executable(iguanax_tests
     conditions/test_mixed_nitsche_condition.cpp
     conditions/test_nitsche_condition.cpp
     conditions/test_nitsche_convergence.cpp
+    conditions/test_skeleton_nitsche_condition.cpp
     dofs/test_dof_map.cpp
     dofs/test_function_partition.cpp
     dofs/test_index_map.cpp
