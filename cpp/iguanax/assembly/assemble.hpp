@@ -13,6 +13,7 @@
 
 #include "iguanax/conditions/mixed_nitsche_condition.hpp"
 #include "iguanax/conditions/nitsche_condition.hpp"
+#include "iguanax/conditions/skeleton_nitsche_condition.hpp"
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
 #include "iguanax/forms/separable_bilinear_form.hpp"
@@ -60,7 +61,9 @@ using Coefficient =
  * the data there, which the caller has already sized: of size
  * (num_points,1) for the condition of one space, and of size
  * (num_points,num_imposed), with a column per imposed field, for that of a
- * space of several
+ * space of several. A condition on the faces between two elements calls it
+ * on the faces where the weights of the two elements differ, and on no
+ * other
  */
 using ConditionData =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
@@ -467,6 +470,91 @@ template<int d> requires(d >= 1 && d <= 3)
 void assemble(const NitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
               const ConditionData& data,
+              VectorBlock vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a condition on the faces between
+ *        two elements of other weights, on the faces that belong to the
+ *        calling rank
+ *
+ * A face between two elements belongs to the rank of the element before
+ * it. For the faces normal to each direction, every rank reads the weights
+ * of the two elements of each face after one of its own elements and,
+ * where they differ, adds the matrix of the condition on the face to the
+ * rows and the columns of the functions active on either element, as
+ * FunctionSpace::dofs_across() lists them. A face of equal weights adds
+ * nothing, and each of the others is added once. It does not communicate:
+ * the rows of the functions that other ranks own are kept by the matrix,
+ * and Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on the faces between two elements
+ * @param space Space of the test and the trial functions
+ * @param weights Weights of the elements
+ * @param matrix Block of the space with itself in a matrix, to which its
+ *        own matrix converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the space
+ *         in rows and in columns
+ * @throws std::invalid_argument If the matrix was not created with
+ *         Pattern::faces, which every rank finds alike
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p condition was built on @p space, and @p matrix is its block with
+ *      itself: the sizes do not tell two spaces of equal sizes apart
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ElementWeights<d>& weights,
+              MatrixBlock matrix);
+
+/**
+ * @brief Adds to a vector the vectors of a condition on the faces between
+ *        two elements of other weights, on the faces that belong to the
+ *        calling rank
+ *
+ * A face between two elements belongs to the rank of the element before
+ * it. For the faces normal to each direction, every rank reads the weights
+ * of the two elements of each face after one of its own elements and,
+ * where they differ, evaluates the data at the points of the face, the
+ * values that the condition imposes there, and adds the vector of the
+ * condition on the face to the functions active on either element, as
+ * FunctionSpace::dofs_across() lists them. A face of equal weights adds
+ * nothing, and the data are not evaluated on it. It does not communicate:
+ * the values of the functions that other ranks own are kept by the vector,
+ * and Vector::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on the faces between two elements
+ * @param space Space of the test functions
+ * @param data Values that the condition imposes, at the points of a face
+ * @param weights Weights of the elements
+ * @param vector Block of the space in a vector, to which the vector of
+ *        its index map converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the space
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p condition was built on @p space, and @p vector is its block: the
+ *      size does not tell two spaces of equal sizes apart
+ * @pre @p data does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ConditionData& data,
+              const ElementWeights<d>& weights,
               VectorBlock vector);
 
 /**

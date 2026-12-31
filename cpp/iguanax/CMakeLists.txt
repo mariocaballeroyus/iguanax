@@ -5,6 +5,7 @@ add_library(iguanax
     basis/tensor_bspline.cpp
     conditions/mixed_nitsche_condition.cpp
     conditions/nitsche_condition.cpp
+    conditions/skeleton_nitsche_condition.cpp
     dofs/dof_map.cpp
     dofs/function_partition.cpp
     forms/bilinear_form.cpp

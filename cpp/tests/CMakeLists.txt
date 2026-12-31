@@ -3,6 +3,7 @@ add_executable(iguanax_tests
     assembly/test_assemble.cpp
     assembly/test_darcy.cpp
     assembly/test_skeleton.cpp
+    assembly/test_skeleton_nitsche.cpp
     assembly/test_stokes.cpp
     assembly/test_weighted.cpp
     basis/test_bspline.cpp
@@ -11,6 +12,8 @@ add_executable(iguanax_tests
     conditions/test_mixed_nitsche_condition.cpp
     conditions/test_nitsche_condition.cpp
     conditions/test_nitsche_convergence.cpp
+    conditions/test_skeleton_nitsche_condition.cpp
+    conditions/test_skeleton_nitsche_convergence.cpp
     dofs/test_dof_map.cpp
     dofs/test_function_partition.cpp
     dofs/test_index_map.cpp
