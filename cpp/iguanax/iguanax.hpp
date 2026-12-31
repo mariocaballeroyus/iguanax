@@ -13,6 +13,7 @@
 #include "iguanax/conditions/flux.hpp"
 #include "iguanax/conditions/mixed_nitsche_condition.hpp"
 #include "iguanax/conditions/nitsche_condition.hpp"
+#include "iguanax/conditions/skeleton_nitsche_condition.hpp"
 #include "iguanax/dofs/dof_map.hpp"
 #include "iguanax/dofs/function_partition.hpp"
 #include "iguanax/dofs/index_map.hpp"
