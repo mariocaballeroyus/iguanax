@@ -3,6 +3,7 @@ add_executable(iguanax_tests
     assembly/test_assemble.cpp
     assembly/test_darcy.cpp
     assembly/test_skeleton.cpp
+    assembly/test_skeleton_nitsche.cpp
     assembly/test_stokes.cpp
     assembly/test_weighted.cpp
     basis/test_bspline.cpp
