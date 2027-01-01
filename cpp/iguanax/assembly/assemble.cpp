@@ -1272,11 +1272,10 @@ void assemble(const SkeletonGhostPenalty<d>& penalty,
     // of the layers after its box
     const double* const weight_of = weights.values().data();
 
-    // Matrix and functions of a face and scratch memory, reused by every
-    // face: they are allocated again only where the number of functions of
-    // a face differs from that of the face before, between directions and
-    // at knots of another multiplicity
-    typename SkeletonGhostPenalty<d>::Workspace workspace;
+    // Matrix and functions of a face, reused by every face: they are
+    // allocated again only where the number of functions of a face differs
+    // from that of the face before, between directions and at knots of
+    // another multiplicity
     Eigen::MatrixXd face_matrix;
     std::vector<std::int32_t> dofs;
 
@@ -1297,7 +1296,7 @@ void assemble(const SkeletonGhostPenalty<d>& penalty,
 
                 // A face of two weights of at least one adds nothing
                 if (std::min(before, after) < 1.0) {
-                    penalty.matrix_on(k, {e_0}, workspace, face_matrix);
+                    penalty.matrix_on(k, {e_0}, face_matrix);
                     space.dofs_across(e, k, dofs);
                     matrix.add(dofs, dofs, face_matrix);
                 }
@@ -1322,8 +1321,7 @@ void assemble(const SkeletonGhostPenalty<d>& penalty,
 
                     // A face of two weights of at least one adds nothing
                     if (std::min(before, after) < 1.0) {
-                        penalty.matrix_on(k, {e_0, e_1}, workspace,
-                                          face_matrix);
+                        penalty.matrix_on(k, {e_0, e_1}, face_matrix);
                         space.dofs_across(e, k, dofs);
                         matrix.add(dofs, dofs, face_matrix);
                     }
@@ -1356,8 +1354,7 @@ void assemble(const SkeletonGhostPenalty<d>& penalty,
 
                         // A face of two weights of at least one adds nothing
                         if (std::min(before, after) < 1.0) {
-                            penalty.matrix_on(k, {e_0, e_1, e_2}, workspace,
-                                              face_matrix);
+                            penalty.matrix_on(k, {e_0, e_1, e_2}, face_matrix);
                             space.dofs_across(e, k, dofs);
                             matrix.add(dofs, dofs, face_matrix);
                         }

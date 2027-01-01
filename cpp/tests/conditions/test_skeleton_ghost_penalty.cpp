@@ -349,7 +349,6 @@ double largest_error(const std::array<KnotVector, d>& knots,
     const SkeletonGhostPenalty<d> penalty(FunctionSpace<d>(knots, elements),
                                           quadrature, kappa);
 
-    typename SkeletonGhostPenalty<d>::Workspace workspace;
     Eigen::MatrixXd matrix;
     double error = 0.0;
 
@@ -364,7 +363,7 @@ double largest_error(const std::array<KnotVector, d>& knots,
             const Eigen::MatrixXd expected =
                 reference_on<d>(knots, quadrature, kappa, k, element);
 
-            penalty.matrix_on(k, element, workspace, matrix);
+            penalty.matrix_on(k, element, matrix);
 
             if (matrix.rows() != expected.rows()
                 || matrix.cols() != expected.cols() || !matrix.allFinite()) {
@@ -426,7 +425,6 @@ template<int d> Properties properties_of(double kappa)
     const SkeletonGhostPenalty<d> penalty(space, quadrature, kappa);
     const SkeletonGhostPenalty<d> twice(space, quadrature, 2.0 * kappa);
 
-    typename SkeletonGhostPenalty<d>::Workspace workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd doubled;
     Eigen::VectorXd coordinate;
@@ -460,8 +458,8 @@ template<int d> Properties properties_of(double kappa)
                 }
             }
 
-            penalty.matrix_on(k, element, workspace, matrix);
-            twice.matrix_on(k, element, workspace, doubled);
+            penalty.matrix_on(k, element, matrix);
+            twice.matrix_on(k, element, doubled);
 
             const double largest = matrix.cwiseAbs().maxCoeff();
 
@@ -614,29 +612,26 @@ TEST_CASE("The matrix of the penalty on a face is, along its normal, the "
     }
 }
 
-TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
-          "zeros to its matrix, where another knot of the direction makes "
-          "the penalty hold its order",
+TEST_CASE("The matrix of a face depends on its two elements alone: it is the "
+          "same, to the last bit, whatever the knots before it in its "
+          "direction",
           "[skeleton_ghost_penalty]")
 {
     // Degree 2 on seven elements of unequal lengths with simple knots, and
-    // the same with the last knot repeated three times. The functions of
-    // the first five elements are the same in both, and so are the faces
-    // between them, at simple knots. The penalty of the second holds the
-    // derivatives of every order for its last knot, and that of the first
-    // the second derivatives alone. With these lengths the two elements of
-    // a face give some continuous derivatives with another round-off, and
-    // a penalty that scaled their jumps would leave it in its matrix
-    const std::vector<double> breakpoints{0.0, 1.9,  2.9,  6.6,
-                                          7.6, 11.4, 12.4, 14.3};
+    // the same with the first knot repeated three times, where the
+    // functions are discontinuous. The functions of the last five elements
+    // are the same in both, and so are the faces between them. Before
+    // their matrices the second penalty holds a larger one, that of its
+    // first knot, with the jumps of every order
+    const std::vector<double> breakpoints{0.0, 0.5, 1.5, 2.0,
+                                          3.0, 3.5, 4.5, 5.0};
     const KnotVector smooth =
         basis_over(2, breakpoints, {1, 1, 1, 1, 1, 1}).knot_vector();
     const KnotVector broken =
-        basis_over(2, breakpoints, {1, 1, 1, 1, 1, 3}).knot_vector();
+        basis_over(2, breakpoints, {3, 1, 1, 1, 1, 1}).knot_vector();
     const KnotVector along = test_knots()[1];
     const Quadrature<2> quadrature = quadrature_of<2>();
 
-    SkeletonGhostPenalty<2>::Workspace workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd expected;
 
@@ -654,10 +649,10 @@ TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
         const SkeletonGhostPenalty<2> broken_penalty(
             FunctionSpace<2>(broken_knots, elements), quadrature, 1.5);
 
-        // The faces between the first five elements along the normal
+        // The faces between the last five elements along the normal
         CartesianPartition<2>::Box box = elements.owned_box_before(k);
 
-        box.end[k] = 4;
+        box.begin[k] = 2;
 
         int num_equal = 0;
         double largest = 0.0;
@@ -666,8 +661,8 @@ TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
         for (int n = 0; n < num_in<2>(box); ++n) {
             const std::array<int, 2> element = element_of<2>(box, n);
 
-            smooth_penalty.matrix_on(k, element, workspace, expected);
-            broken_penalty.matrix_on(k, element, workspace, matrix);
+            smooth_penalty.matrix_on(k, element, expected);
+            broken_penalty.matrix_on(k, element, matrix);
 
             if (matrix.rows() == expected.rows()
                 && matrix.cols() == expected.cols() && matrix == expected) {
@@ -729,10 +724,9 @@ TEST_CASE("On uniform elements with simple knots, the matrix of a face is "
             FunctionSpace<1>(knots, elements_of<1>(knots)), quadrature_of<1>(),
             kappa);
 
-        SkeletonGhostPenalty<1>::Workspace workspace;
         Eigen::MatrixXd matrix;
 
-        penalty.matrix_on(0, {degree}, workspace, matrix);
+        penalty.matrix_on(0, {degree}, matrix);
 
         // Binomial coefficients of p + 1, one per function r of the face
         Eigen::VectorXd binomial = Eigen::VectorXd::Ones(degree + 2);
