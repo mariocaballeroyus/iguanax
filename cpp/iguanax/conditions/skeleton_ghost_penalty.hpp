@@ -7,11 +7,11 @@
 #define IGUANAX_CONDITIONS_SKELETON_GHOST_PENALTY_HPP
 
 #include <array>
+#include <cstddef>
 #include <vector>
 
 #include <Eigen/Core>
 
-#include "iguanax/forms/skeleton_bilinear_form.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/spaces/function_space.hpp"
 
@@ -58,9 +58,15 @@ namespace iguanax
  * functions of the space, whose derivatives jump: the penalty adds to the
  * discrete solution an error that grows with kappa, and that converges at
  * the orders of the degree. Its matrix is symmetric and positive
- * semidefinite. A jump is the difference of the terms of its two sides, so
- * an order takes four products of matrices. An order that does not jump at
- * the knot of a face adds exact zeros there
+ * semidefinite
+ *
+ * The constants and the length are the same all along a face, and a
+ * function is a product of functions of one direction each. So the matrix
+ * of a face is a Kronecker product: the matrix of the jumps at its knot
+ * along the normal, its orders added up, by the mass matrix of its element
+ * along every other direction. The penalty holds those matrices of each
+ * direction, integrated once, and the matrix of a face is one product of
+ * them
  *
  * The penalty reads no weights: an assembly gives it the faces on which
  * it acts
@@ -79,26 +85,16 @@ public:
     using MultiIndex = std::array<int, d>;
 
     /**
-     * @brief Scratch memory of the penalty, which a caller keeps for every
-     *        face. All of it is resized when needed
-     */
-    struct Workspace
-    {
-        /// @brief Scratch memory of the form of the matrix
-        std::array<Eigen::MatrixXd, 3> tables;
-
-        /// @brief Coefficients of the terms of the form at the points of a
-        ///        face, of size (num_points,num_terms)
-        Eigen::MatrixXd coefficients;
-    };
-
-    /**
-     * @brief Tabulates the jumps of the functions of a space, on the faces
-     *        normal to every direction that belong to the calling rank
+     * @brief Integrates the matrices of each direction: the matrix of the
+     *        jumps at the knot after each element of the calling rank that
+     *        has an element after it and, from two directions on, the mass
+     *        matrix of each of its elements
      *
      * @param space Space of the test and the trial functions
-     * @param quadrature Tensor-product rule of the elements, whose rule
-     *        along the normal of a face is not used on it
+     * @param quadrature Tensor-product rule of the elements, whose rule of
+     *        each direction integrates the mass matrices of that direction.
+     *        One of p_k + 1 points or more integrates them exactly. In one
+     *        direction a face has no mass matrix, and the rule is not used
      * @param kappa Constant of the penalty, positive
      *
      * @throws std::invalid_argument If @p kappa is not finite or is not
@@ -114,7 +110,6 @@ public:
      *
      * @param direction Direction k normal to the face
      * @param element Index in each direction of the element before the face
-     * @param workspace Scratch memory
      * @param matrix Matrix of the face, with a row per test function and a
      *        column per trial function of the face: those active on the
      *        element or on the one after it, as
@@ -124,41 +119,53 @@ public:
      * @pre @p direction lies in [0, d)
      * @pre @p element is one of the calling rank that has an element after
      *      it along the direction
-     * @pre @p workspace and @p matrix share no storage
      */
     void matrix_on(int direction,
                    const MultiIndex& element,
-                   Workspace& workspace,
                    Eigen::MatrixXd& matrix) const;
 
 private:
-    /// @brief Degree p_k of the space along each direction
-    std::array<int, d> degrees_;
-
-    /// @brief Lowest order of the derivatives that the form of each
-    ///        direction holds: the lowest that jumps at the knot of a face
-    ///        of the calling rank
-    std::array<int, d> lowest_orders_;
-
-    /// @brief Number of points of a face normal to each direction
-    std::array<Eigen::Index, d> num_points_;
+    /**
+     * @brief Factor of a direction in the matrix of a face: the matrix of
+     *        the jumps along the normal of the face, and the mass matrix of
+     *        its element along any other direction
+     *
+     * @param direction Direction l of the factor
+     * @param normal Direction k normal to the face
+     * @param element Element of the face along direction l: the one before
+     *        the face along its normal
+     * @return View of the factor, valid while the penalty lives
+     */
+    Eigen::Map<const Eigen::MatrixXd> factor_on(int direction,
+                                                int normal,
+                                                int element) const noexcept;
 
     /// @brief First element of the calling rank in each direction
     MultiIndex first_element_;
 
-    /// @brief Length along each direction k of the elements that the rank
-    ///        reads along it: its own, and the one after the last of them
-    ///        where the grid goes on
-    std::array<std::vector<double>, d> lengths_;
+    /// @brief Number of functions active on an element in each direction,
+    ///        p_k + 1
+    std::array<Eigen::Index, d> num_active_;
 
-    /// @brief Multiplicity along each direction k of the knot after each
-    ///        element of the rank that has an element after it along k
-    std::array<std::vector<int>, d> multiplicities_;
+    /// @brief Mass matrices of each direction: element after element of the
+    ///        calling rank, each of size (p_k+1,p_k+1) stored by columns.
+    ///        None in one direction, where no face takes them
+    std::array<std::vector<double>, d> masses_;
 
-    /// @brief Form of the jumps on the faces normal to each direction: for
-    ///        each order that it holds, the four pairs of sides of the two
-    ///        functions
-    std::vector<SkeletonBilinearForm<d>> forms_;
+    /// @brief Matrices of the jumps of each direction: face after face, one
+    ///        after each element of the calling rank that has an element
+    ///        after it, each of size (p_k+1+r,p_k+1+r) stored by columns,
+    ///        with the multiplicity r of its knot
+    std::array<std::vector<double>, d> jumps_;
+
+    /// @brief Number of functions of each of those faces along its normal,
+    ///        p_k + 1 + r: those of the element before it, and those that
+    ///        the element after it alone has
+    std::array<std::vector<Eigen::Index>, d> num_across_;
+
+    /// @brief Place among the matrices of the jumps of each direction where
+    ///        that of each face starts
+    std::array<std::vector<std::size_t>, d> jump_begin_;
 };
 
 extern template class SkeletonGhostPenalty<1>;

@@ -5,7 +5,9 @@
 
 #include <iguanax/basis/bspline.hpp>
 #include <iguanax/conditions/skeleton_ghost_penalty.hpp>
+#include <iguanax/forms/skeleton_bilinear_form.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
+#include <iguanax/grid/face.hpp>
 #include <iguanax/grid/knot_vector.hpp>
 #include <iguanax/quadrature/gauss_legendre.hpp>
 #include <iguanax/quadrature/quadrature.hpp>
@@ -32,6 +34,9 @@ using iguanax::FunctionSpace;
 using iguanax::GaussLegendre;
 using iguanax::KnotVector;
 using iguanax::Quadrature;
+using iguanax::Side;
+using iguanax::SkeletonBilinearForm;
+using iguanax::SkeletonBilinearTerm;
 using iguanax::SkeletonGhostPenalty;
 
 namespace
@@ -44,6 +49,9 @@ constexpr double tolerance = 1e-12;
 ///        tests take another to be positive: every one that a jump gives
 ///        lies well above it, and the others are round-off
 constexpr double positive_share = 1e-10;
+
+/// @brief The two sides of a face: the element before it and the one after
+constexpr std::array<Side, 2> sides{Side::lower, Side::upper};
 
 /// @brief Reduces a condition over the ranks: true when it holds on all
 bool on_every_rank(bool condition)
@@ -99,20 +107,22 @@ std::array<KnotVector, d> first_of(const std::array<KnotVector, 3>& three)
     }
 }
 
-/// @brief Rule of the tests, with 3, 4 and 2 points in the three directions:
-///        as many as the knot vectors of the tests have functions on an
-///        element, so that its mass matrices are not singular
-template<int d> Quadrature<d> quadrature_of()
+/// @brief Rule with as many points in each direction as an element has
+///        functions there, p_k + 1: it integrates the mass matrices of a
+///        penalty exactly
+template<int d> Quadrature<d> rule_of(const std::array<KnotVector, d>& knots)
 {
     if constexpr (d == 1) {
-        return Quadrature<1>({GaussLegendre(3)});
+        return Quadrature<1>({GaussLegendre(knots[0].num_active())});
     }
     else if constexpr (d == 2) {
-        return Quadrature<2>({GaussLegendre(3), GaussLegendre(4)});
+        return Quadrature<2>({GaussLegendre(knots[0].num_active()),
+                              GaussLegendre(knots[1].num_active())});
     }
     else {
-        return Quadrature<3>(
-            {GaussLegendre(3), GaussLegendre(4), GaussLegendre(2)});
+        return Quadrature<3>({GaussLegendre(knots[0].num_active()),
+                              GaussLegendre(knots[1].num_active()),
+                              GaussLegendre(knots[2].num_active())});
     }
 }
 
@@ -132,20 +142,27 @@ CartesianPartition<d> elements_of(const std::array<KnotVector, d>& knots)
     return CartesianPartition<d>(MPI_COMM_SELF, num_elements, num_ranks);
 }
 
-/// @brief Knot vector of a degree on two elements per rank of the tests and
-///        one more, of three lengths in turn, whose knots take in turn every
-///        multiplicity up to a largest one
-KnotVector knots_for_ranks(int degree, int largest_multiplicity)
+/// @brief Number of ranks of the communicator of the tests
+int num_ranks()
 {
     int size = 0;
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
-    const int num_elements = 2 * size + 1;
+    return size;
+}
+
+/// @brief Knot vector of a degree on a number of elements, of four lengths
+///        in turn, whose knots take in turn every multiplicity up to a
+///        largest one
+KnotVector knots_for_ranks(int degree,
+                           int largest_multiplicity,
+                           int num_elements)
+{
     std::vector<double> breakpoints{0.0};
     std::vector<int> multiplicities;
 
     for (int e = 0; e < num_elements; ++e) {
-        breakpoints.push_back(breakpoints.back() + 0.5 + 0.25 * (e % 3));
+        breakpoints.push_back(breakpoints.back() + 0.5 + 0.25 * (e % 4));
     }
 
     for (int b = 1; b < num_elements; ++b) {
@@ -335,21 +352,19 @@ Eigen::MatrixXd reference_on(const std::array<KnotVector, d>& knots,
 
 /// @brief Largest difference, over the faces of the calling rank normal to
 ///        every direction, between the matrix of a penalty and the Kronecker
-///        product that it stands for, relative to the largest entry of the
-///        product
+///        product that it stands for, both with a given rule, relative to
+///        the largest entry of the product
 template<int d>
 double largest_error(const std::array<KnotVector, d>& knots,
                      const CartesianPartition<d>& elements,
+                     const Quadrature<d>& quadrature,
                      double kappa)
 {
-    const Quadrature<d> quadrature = quadrature_of<d>();
-
     // A penalty keeps nothing of its space: this one outlives the one that
     // it is built from
     const SkeletonGhostPenalty<d> penalty(FunctionSpace<d>(knots, elements),
                                           quadrature, kappa);
 
-    typename SkeletonGhostPenalty<d>::Workspace workspace;
     Eigen::MatrixXd matrix;
     double error = 0.0;
 
@@ -364,7 +379,106 @@ double largest_error(const std::array<KnotVector, d>& knots,
             const Eigen::MatrixXd expected =
                 reference_on<d>(knots, quadrature, kappa, k, element);
 
-            penalty.matrix_on(k, element, workspace, matrix);
+            penalty.matrix_on(k, element, matrix);
+
+            if (matrix.rows() != expected.rows()
+                || matrix.cols() != expected.cols() || !matrix.allFinite()) {
+                return std::numeric_limits<double>::infinity();
+            }
+
+            error = std::max(error, (matrix - expected).cwiseAbs().maxCoeff()
+                                        / expected.cwiseAbs().maxCoeff());
+        }
+    }
+
+    return error;
+}
+
+/// @brief Largest difference, over the faces normal to every direction,
+///        between the matrix of a penalty and the same jumps through the
+///        forms on the faces between two elements, which integrate at the
+///        points of a face: the derivatives of each order along the normal,
+///        from the four pairs of sides of the two functions, with the
+///        constant of the order and the power of the mean length as the
+///        coefficient of their terms. A derivative that is continuous at
+///        the knot of a face has no jump there, so every order is taken at
+///        every face. Relative to the largest entry
+template<int d>
+double largest_error_to_forms(const std::array<KnotVector, d>& knots,
+                              double kappa)
+{
+    const CartesianPartition<d> elements = elements_of<d>(knots);
+    const FunctionSpace<d> space(knots, elements);
+    const Quadrature<d> quadrature = rule_of<d>(knots);
+    const SkeletonGhostPenalty<d> penalty(space, quadrature, kappa);
+
+    std::array<Eigen::MatrixXd, 3> tables;
+    Eigen::MatrixXd coefficients;
+    Eigen::MatrixXd matrix;
+    Eigen::MatrixXd expected;
+    double error = 0.0;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        const int degree = knots[k].degree();
+
+        // A jump is the function of the element after less that of the
+        // element before, so two functions of one side have the sign plus
+        // and two of other sides the sign minus
+        std::vector<SkeletonBilinearTerm<d>> terms;
+
+        // Loop over the orders l of the derivatives
+        for (int l = 0; l <= degree; ++l) {
+            std::array<int, d> orders{};
+
+            orders[k] = l;
+
+            // Loop over the sides of the test function
+            for (const Side test_side : sides) {
+                // Loop over the sides of the trial function
+                for (const Side trial_side : sides) {
+                    terms.push_back({test_side, orders, trial_side, orders,
+                                     test_side == trial_side ? 1.0 : -1.0});
+                }
+            }
+        }
+
+        const SkeletonBilinearForm<d> form(space, space, quadrature, k, terms);
+
+        // Points of a face: those of the rule in every direction but the
+        // normal
+        Eigen::Index num_points = 1;
+
+        // Loop over the directions m along the face
+        for (int m = 0; m < d; ++m) {
+            if (m != k) {
+                num_points *= quadrature.rule(m).num_points();
+            }
+        }
+
+        const typename CartesianPartition<d>::Box box =
+            elements.owned_box_before(k);
+
+        // Loop over the faces n normal to direction k
+        for (int n = 0; n < num_in<d>(box); ++n) {
+            const std::array<int, d> element = element_of<d>(box, n);
+            const double length = 0.5
+                                  * (length_of(knots[k], element[k])
+                                     + length_of(knots[k], element[k] + 1));
+
+            coefficients.resize(num_points, form.num_terms());
+
+            // Loop over the orders l, four terms each
+            for (int l = 0; l <= degree; ++l) {
+                const double factorial = std::tgamma(l + 1.0);
+
+                coefficients.middleCols(4 * l, 4).setConstant(
+                    kappa / (factorial * factorial * (2 * l + 1))
+                    * std::pow(length, 2 * l - 1));
+            }
+
+            form.matrix_on(element, coefficients, tables, expected);
+            penalty.matrix_on(k, element, matrix);
 
             if (matrix.rows() != expected.rows()
                 || matrix.cols() != expected.cols() || !matrix.allFinite()) {
@@ -422,11 +536,10 @@ template<int d> Properties properties_of(double kappa)
     const std::array<KnotVector, d> knots = first_of<d>(test_knots());
     const CartesianPartition<d> elements = elements_of<d>(knots);
     const FunctionSpace<d> space(knots, elements);
-    const Quadrature<d> quadrature = quadrature_of<d>();
+    const Quadrature<d> quadrature = rule_of<d>(knots);
     const SkeletonGhostPenalty<d> penalty(space, quadrature, kappa);
     const SkeletonGhostPenalty<d> twice(space, quadrature, 2.0 * kappa);
 
-    typename SkeletonGhostPenalty<d>::Workspace workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd doubled;
     Eigen::VectorXd coordinate;
@@ -460,8 +573,8 @@ template<int d> Properties properties_of(double kappa)
                 }
             }
 
-            penalty.matrix_on(k, element, workspace, matrix);
-            twice.matrix_on(k, element, workspace, doubled);
+            penalty.matrix_on(k, element, matrix);
+            twice.matrix_on(k, element, doubled);
 
             const double largest = matrix.cwiseAbs().maxCoeff();
 
@@ -538,18 +651,23 @@ TEST_CASE("The matrix of the penalty on a face is, along its normal, the "
 {
     SECTION("In one direction, from the degree zero")
     {
-        // Degrees 0 to 4: piecewise constants, whose jumps are those of
-        // the functions themselves, and a degree whose factorials are large
-        const std::array<KnotVector, 5> every{
+        // Degrees 0 to 4 and 7: piecewise constants, whose jumps are those
+        // of the functions themselves, and degrees whose factorials are
+        // large, at knots of several multiplicities
+        const std::array<KnotVector, 6> every{
             basis_over(0, {0.0, 0.5, 1.5, 1.75}, {1, 1}).knot_vector(),
-            test_knots()[2], test_knots()[0], test_knots()[1],
+            test_knots()[2],
+            test_knots()[0],
+            test_knots()[1],
             basis_over(4, {0.0, 1.0, 1.25, 2.0, 3.5, 4.0}, {1, 5, 3, 2})
+                .knot_vector(),
+            basis_over(7, {0.0, 0.75, 1.0, 2.5, 3.0, 4.5}, {3, 8, 1, 5})
                 .knot_vector()};
 
         for (const KnotVector& knot_vector : every) {
             const std::array<KnotVector, 1> knots{knot_vector};
-            const double error =
-                largest_error<1>(knots, elements_of<1>(knots), 1.5);
+            const double error = largest_error<1>(knots, elements_of<1>(knots),
+                                                  rule_of<1>(knots), 1.5);
 
             CAPTURE(knot_vector.degree(), error);
             REQUIRE(on_every_rank(error <= tolerance));
@@ -559,8 +677,8 @@ TEST_CASE("The matrix of the penalty on a face is, along its normal, the "
     SECTION("In two directions")
     {
         const std::array<KnotVector, 2> knots = first_of<2>(test_knots());
-        const double error =
-            largest_error<2>(knots, elements_of<2>(knots), 0.5);
+        const double error = largest_error<2>(knots, elements_of<2>(knots),
+                                              rule_of<2>(knots), 0.5);
 
         CAPTURE(error);
         REQUIRE(on_every_rank(error <= tolerance));
@@ -569,11 +687,53 @@ TEST_CASE("The matrix of the penalty on a face is, along its normal, the "
     SECTION("In three directions")
     {
         const std::array<KnotVector, 3> knots = test_knots();
-        const double error =
-            largest_error<3>(knots, elements_of<3>(knots), 1.5);
+        const double error = largest_error<3>(knots, elements_of<3>(knots),
+                                              rule_of<3>(knots), 1.5);
 
         CAPTURE(error);
         REQUIRE(on_every_rank(error <= tolerance));
+    }
+
+    SECTION("In two directions, one of them of degree zero")
+    {
+        // Along a direction of piecewise constants a face has one function
+        // of each element, and the mass matrix of an element is its length
+        const KnotVector constants =
+            basis_over(0, {0.0, 0.5, 1.5, 1.75}, {1, 1}).knot_vector();
+
+        // Loop over the directions c of the constants
+        for (int c = 0; c < 2; ++c) {
+            const std::array<KnotVector, 2> knots =
+                c == 0 ? std::array<KnotVector, 2>{constants, test_knots()[0]}
+                       : std::array<KnotVector, 2>{test_knots()[0], constants};
+            const double error = largest_error<2>(knots, elements_of<2>(knots),
+                                                  rule_of<2>(knots), 1.5);
+
+            CAPTURE(c, error);
+            REQUIRE(on_every_rank(error <= tolerance));
+        }
+    }
+
+    SECTION("With rules of fewer points than an element has functions")
+    {
+        // A penalty integrates the mass matrices of each direction with the
+        // rule that its caller gives for that direction, whatever its
+        // points. These have fewer than the degrees need, another number
+        // in each direction, and the matrices are those of the rules all
+        // the same
+        const std::array<KnotVector, 2> knots_2 = first_of<2>(test_knots());
+        const std::array<KnotVector, 3> knots_3 = test_knots();
+        const Quadrature<2> rule_2({GaussLegendre(1), GaussLegendre(2)});
+        const Quadrature<3> rule_3(
+            {GaussLegendre(2), GaussLegendre(3), GaussLegendre(1)});
+        const double error_2 =
+            largest_error<2>(knots_2, elements_of<2>(knots_2), rule_2, 0.5);
+        const double error_3 =
+            largest_error<3>(knots_3, elements_of<3>(knots_3), rule_3, 1.5);
+
+        CAPTURE(error_2, error_3);
+        REQUIRE(on_every_rank(error_2 <= tolerance));
+        REQUIRE(on_every_rank(error_3 <= tolerance));
     }
 
     SECTION("On the faces of each rank of a space cut along direction 0")
@@ -581,62 +741,104 @@ TEST_CASE("The matrix of the penalty on a face is, along its normal, the "
         // A rank other than the first holds elements that do not start the
         // grid, and every rank but the last reads the length of an element
         // of the next one and the multiplicity of the knot before it
-        int size = 0;
-        MPI_Comm_size(MPI_COMM_WORLD, &size);
-
-        const std::array<KnotVector, 2> knots{knots_for_ranks(2, 3),
-                                              test_knots()[1]};
+        const int size = num_ranks();
+        const std::array<KnotVector, 2> knots{
+            knots_for_ranks(2, 3, 2 * size + 1), test_knots()[1]};
         const CartesianPartition<2> elements(
             MPI_COMM_WORLD, {knots[0].num_elements(), knots[1].num_elements()},
             {size, 1});
-        const double error = largest_error<2>(knots, elements, 1.5);
+        const double error =
+            largest_error<2>(knots, elements, rule_of<2>(knots), 1.5);
 
         CAPTURE(error);
         REQUIRE(on_every_rank(error <= tolerance));
     }
 
-    SECTION("On the faces of each rank of a space cut along direction 2")
+    SECTION("On the faces of each rank of a space cut along direction 1, "
+            "with one element per rank")
     {
-        int size = 0;
-        MPI_Comm_size(MPI_COMM_WORLD, &size);
+        // Along direction 1 the last rank has no element after its own, and
+        // so no face normal to it: it takes the mass matrix of its element
+        // all the same, for its faces normal to direction 0
+        const int size = num_ranks();
+        const std::array<KnotVector, 2> knots{test_knots()[0],
+                                              knots_for_ranks(2, 3, size)};
+        const CartesianPartition<2> elements(
+            MPI_COMM_WORLD, {knots[0].num_elements(), knots[1].num_elements()},
+            {1, size});
+        const double error =
+            largest_error<2>(knots, elements, rule_of<2>(knots), 0.5);
 
-        const std::array<KnotVector, 3> knots{test_knots()[0], test_knots()[2],
-                                              knots_for_ranks(3, 4)};
+        CAPTURE(error);
+        REQUIRE(on_every_rank(error <= tolerance));
+    }
+
+    SECTION("On the faces of each rank of a space cut along direction 2, "
+            "with a rule of other points than the functions of an element")
+    {
+        // The rule has more points than the degree 1 needs along direction
+        // 1, and fewer than the degree 3 needs along direction 2, which
+        // the ranks cut
+        const int size = num_ranks();
+        const std::array<KnotVector, 3> knots{
+            test_knots()[0], test_knots()[2],
+            knots_for_ranks(3, 4, 2 * size + 1)};
         const CartesianPartition<3> elements(MPI_COMM_WORLD,
                                              {knots[0].num_elements(),
                                               knots[1].num_elements(),
                                               knots[2].num_elements()},
                                              {1, 1, size});
-        const double error = largest_error<3>(knots, elements, 0.5);
+        const Quadrature<3> rule(
+            {GaussLegendre(3), GaussLegendre(4), GaussLegendre(2)});
+        const double error = largest_error<3>(knots, elements, rule, 0.5);
 
         CAPTURE(error);
         REQUIRE(on_every_rank(error <= tolerance));
     }
 }
 
-TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
-          "zeros to its matrix, where another knot of the direction makes "
-          "the penalty hold its order",
+TEST_CASE("The matrix of the penalty on a face is the one that the forms on "
+          "the faces between two elements give, from the four pairs of sides "
+          "of the derivatives of every order",
+          "[skeleton_ghost_penalty]")
+{
+    SECTION("In two directions")
+    {
+        const double error =
+            largest_error_to_forms<2>(first_of<2>(test_knots()), 1.5);
+
+        CAPTURE(error);
+        REQUIRE(on_every_rank(error <= tolerance));
+    }
+
+    SECTION("In three directions")
+    {
+        const double error = largest_error_to_forms<3>(test_knots(), 0.5);
+
+        CAPTURE(error);
+        REQUIRE(on_every_rank(error <= tolerance));
+    }
+}
+
+TEST_CASE("The matrix of a face depends on its two elements alone: it is the "
+          "same, to the last bit, whatever the knots before it in its "
+          "direction",
           "[skeleton_ghost_penalty]")
 {
     // Degree 2 on seven elements of unequal lengths with simple knots, and
-    // the same with the last knot repeated three times. The functions of
-    // the first five elements are the same in both, and so are the faces
-    // between them, at simple knots. The penalty of the second holds the
-    // derivatives of every order for its last knot, and that of the first
-    // the second derivatives alone. With these lengths the two elements of
-    // a face give some continuous derivatives with another round-off, and
-    // a penalty that scaled their jumps would leave it in its matrix
-    const std::vector<double> breakpoints{0.0, 1.9,  2.9,  6.6,
-                                          7.6, 11.4, 12.4, 14.3};
+    // the same with the first knot repeated three times, where the
+    // functions are discontinuous. The functions of the last five elements
+    // are the same in both, and so are the faces between them. Before
+    // their matrices the second penalty holds a larger one, that of its
+    // first knot, with the jumps of every order
+    const std::vector<double> breakpoints{0.0, 0.5, 1.5, 2.0,
+                                          3.0, 3.5, 4.5, 5.0};
     const KnotVector smooth =
         basis_over(2, breakpoints, {1, 1, 1, 1, 1, 1}).knot_vector();
     const KnotVector broken =
-        basis_over(2, breakpoints, {1, 1, 1, 1, 1, 3}).knot_vector();
+        basis_over(2, breakpoints, {3, 1, 1, 1, 1, 1}).knot_vector();
     const KnotVector along = test_knots()[1];
-    const Quadrature<2> quadrature = quadrature_of<2>();
 
-    SkeletonGhostPenalty<2>::Workspace workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd expected;
 
@@ -649,15 +851,16 @@ TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
             k == 0 ? std::array<KnotVector, 2>{broken, along}
                    : std::array<KnotVector, 2>{along, broken};
         const CartesianPartition<2> elements = elements_of<2>(smooth_knots);
+        const Quadrature<2> quadrature = rule_of<2>(smooth_knots);
         const SkeletonGhostPenalty<2> smooth_penalty(
             FunctionSpace<2>(smooth_knots, elements), quadrature, 1.5);
         const SkeletonGhostPenalty<2> broken_penalty(
             FunctionSpace<2>(broken_knots, elements), quadrature, 1.5);
 
-        // The faces between the first five elements along the normal
+        // The faces between the last five elements along the normal
         CartesianPartition<2>::Box box = elements.owned_box_before(k);
 
-        box.end[k] = 4;
+        box.begin[k] = 2;
 
         int num_equal = 0;
         double largest = 0.0;
@@ -666,8 +869,8 @@ TEST_CASE("A derivative that is continuous at the knot of a face adds exact "
         for (int n = 0; n < num_in<2>(box); ++n) {
             const std::array<int, 2> element = element_of<2>(box, n);
 
-            smooth_penalty.matrix_on(k, element, workspace, expected);
-            broken_penalty.matrix_on(k, element, workspace, matrix);
+            smooth_penalty.matrix_on(k, element, expected);
+            broken_penalty.matrix_on(k, element, matrix);
 
             if (matrix.rows() == expected.rows()
                 && matrix.cols() == expected.cols() && matrix == expected) {
@@ -726,13 +929,12 @@ TEST_CASE("On uniform elements with simple knots, the matrix of a face is "
                 std::vector<int>(static_cast<std::size_t>(num_elements) - 1, 1))
                 .knot_vector()};
         const SkeletonGhostPenalty<1> penalty(
-            FunctionSpace<1>(knots, elements_of<1>(knots)), quadrature_of<1>(),
+            FunctionSpace<1>(knots, elements_of<1>(knots)), rule_of<1>(knots),
             kappa);
 
-        SkeletonGhostPenalty<1>::Workspace workspace;
         Eigen::MatrixXd matrix;
 
-        penalty.matrix_on(0, {degree}, workspace, matrix);
+        penalty.matrix_on(0, {degree}, matrix);
 
         // Binomial coefficients of p + 1, one per function r of the face
         Eigen::VectorXd binomial = Eigen::VectorXd::Ones(degree + 2);
@@ -813,7 +1015,7 @@ TEST_CASE("A penalty refuses a constant that is not positive and finite",
 
     const std::array<KnotVector, 2> knots = first_of<2>(test_knots());
     const FunctionSpace<2> space(knots, elements_of<2>(knots));
-    const Quadrature<2> quadrature = quadrature_of<2>();
+    const Quadrature<2> quadrature = rule_of<2>(knots);
     const double infinity = std::numeric_limits<double>::infinity();
     const double not_a_number = std::numeric_limits<double>::quiet_NaN();
 
