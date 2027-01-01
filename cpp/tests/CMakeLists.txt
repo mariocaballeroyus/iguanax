@@ -2,6 +2,7 @@ add_executable(iguanax_tests
     main.cpp
     assembly/test_assemble.cpp
     assembly/test_darcy.cpp
+    assembly/test_ghost_penalty.cpp
     assembly/test_skeleton.cpp
     assembly/test_skeleton_nitsche.cpp
     assembly/test_stokes.cpp
@@ -12,6 +13,8 @@ add_executable(iguanax_tests
     conditions/test_mixed_nitsche_condition.cpp
     conditions/test_nitsche_condition.cpp
     conditions/test_nitsche_convergence.cpp
+    conditions/test_skeleton_ghost_penalty.cpp
+    conditions/test_skeleton_ghost_penalty_convergence.cpp
     conditions/test_skeleton_nitsche_condition.cpp
     conditions/test_skeleton_nitsche_convergence.cpp
     dofs/test_dof_map.cpp

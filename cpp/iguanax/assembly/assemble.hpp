@@ -13,6 +13,7 @@
 
 #include "iguanax/conditions/mixed_nitsche_condition.hpp"
 #include "iguanax/conditions/nitsche_condition.hpp"
+#include "iguanax/conditions/skeleton_ghost_penalty.hpp"
 #include "iguanax/conditions/skeleton_nitsche_condition.hpp"
 #include "iguanax/forms/bilinear_form.hpp"
 #include "iguanax/forms/linear_form.hpp"
@@ -556,6 +557,50 @@ void assemble(const SkeletonNitscheCondition<d>& condition,
               const ConditionData& data,
               const ElementWeights<d>& weights,
               VectorBlock vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a ghost penalty on the faces next
+ *        to an element that is not full, on the faces that belong to the
+ *        calling rank
+ *
+ * A face between two elements belongs to the rank of the element before
+ * it. For the faces normal to each direction, every rank reads the weights
+ * of the two elements of each face after one of its own elements and,
+ * where the smaller of the two is below one, adds the matrix of the penalty
+ * on the face to the rows and the columns of the functions active on either
+ * element, as FunctionSpace::dofs_across() lists them. A face between two
+ * elements of weights of at least one adds nothing, and each of the others
+ * is added once: the faces of every element of a weight below one, those
+ * between two elements of weight zero included. It does not communicate:
+ * the rows of the functions that other ranks own are kept by the matrix,
+ * and Matrix::finalize() then sends them
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param penalty Ghost penalty on the faces between two elements
+ * @param space Space of the test and the trial functions
+ * @param weights Weights of the elements
+ * @param matrix Block of the space with itself in a matrix, to which its
+ *        own matrix converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the space
+ *         in rows and in columns
+ * @throws std::invalid_argument If the matrix was not created with
+ *         Pattern::faces, which every rank finds alike
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p penalty was built on @p space, and @p matrix is its block with
+ *      itself: the sizes do not tell two spaces of equal sizes apart
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonGhostPenalty<d>& penalty,
+              const FunctionSpace<d>& space,
+              const ElementWeights<d>& weights,
+              MatrixBlock matrix);
 
 /**
  * @brief Adds to a matrix the matrices of a condition on some fields of a
