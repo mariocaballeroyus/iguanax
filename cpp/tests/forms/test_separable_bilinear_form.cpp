@@ -147,9 +147,8 @@ Eigen::MatrixXd integrals_on(const BSpline& test,
         univariate_form(test, trial, 0, test.knot_vector().num_elements(),
                         num_points, {{{alpha}, {beta}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
-    form.matrix_on({element}, workspace, matrix);
+    form.matrix_on({element}, matrix);
 
     return matrix;
 }
@@ -309,7 +308,6 @@ std::vector<double> row_from_elements(const SeparableBilinearForm<d>& form,
     }
 
     std::vector<double> row(stencil_size, 0.0);
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
 
     // Loop over the elements n of the support
@@ -328,7 +326,7 @@ std::vector<double> row_from_elements(const SeparableBilinearForm<d>& form,
             stride *= num_test[k];
         }
 
-        form.matrix_on(element, workspace, matrix);
+        form.matrix_on(element, matrix);
 
         // Loop over the trial functions s active on the element
         for (int s = 0; s < num_columns; ++s) {
@@ -487,7 +485,6 @@ TEST_CASE("The form of the derivative of a product gives its jump between "
         const BSplineTable test_ends(test, 0, num_elements, ends, 1);
         const BSplineTable trial_ends(trial, 0, num_elements, ends, 1);
 
-        Eigen::MatrixXd workspace;
         Eigen::MatrixXd integral;
 
         for (int e = 0; e < num_elements; ++e) {
@@ -501,7 +498,7 @@ TEST_CASE("The form of the derivative of a product gives its jump between "
                 test_values.col(1) * trial_values.col(1).transpose()
                 - test_values.col(0) * trial_values.col(0).transpose();
 
-            form.matrix_on({e}, workspace, integral);
+            form.matrix_on({e}, integral);
 
             CAPTURE(test.knot_vector().degree(), e);
             REQUIRE(difference(integral, jump) <= tolerance);
@@ -577,7 +574,6 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
         const SeparableBilinearForm<1> whole =
             univariate_form(test, trial, 0, num_elements, num_points, terms);
 
-        Eigen::MatrixXd workspace;
         Eigen::MatrixXd of_part;
         Eigen::MatrixXd of_whole;
 
@@ -589,8 +585,8 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
                     univariate_form(test, trial, begin, end, num_points, terms);
 
                 for (int e = begin; e < end; ++e) {
-                    part.matrix_on({e}, workspace, of_part);
-                    whole.matrix_on({e}, workspace, of_whole);
+                    part.matrix_on({e}, of_part);
+                    whole.matrix_on({e}, of_whole);
 
                     CAPTURE(begin, end, e);
                     REQUIRE(of_part == of_whole);
@@ -611,14 +607,13 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
         Quadrature<3>({GaussLegendre(4), GaussLegendre(4), GaussLegendre(4)}),
         terms_3d);
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd of_part;
     Eigen::MatrixXd of_whole;
 
     // Loop over the elements e_2 of the box along direction 2
     for (int e_2 = 0; e_2 < 2; ++e_2) {
-        part.matrix_on({2, 1, e_2}, workspace, of_part);
-        whole.matrix_on({2, 1, e_2}, workspace, of_whole);
+        part.matrix_on({2, 1, e_2}, of_part);
+        whole.matrix_on({2, 1, e_2}, of_whole);
 
         CAPTURE(e_2);
         REQUIRE(of_part == of_whole);
@@ -663,7 +658,6 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
     Eigen::MatrixXd test_values;
     Eigen::MatrixXd trial_values;
     Eigen::MatrixXd all_weights;
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
 
     // Loop over the terms t, each a form of its own, whose matrix is
@@ -679,7 +673,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
         const SeparableBilinearForm<1> form_1d = univariate_form(
             test[0], trial[0], 0, 3, n[0], {{{alpha[0]}, {beta[0]}, c}});
 
-        form_1d.matrix_on({e[0]}, workspace, matrix);
+        form_1d.matrix_on({e[0]}, matrix);
 
         const Eigen::MatrixXd expected_1d =
             c * rows[0].factor_on(e[0], alpha[0])
@@ -695,7 +689,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
             Quadrature<2>({rules[0], rules[1]}),
             {{{alpha[0], alpha[1]}, {beta[0], beta[1]}, c}});
 
-        form_2d.matrix_on({e[0], e[1]}, workspace, matrix);
+        form_2d.matrix_on({e[0], e[1]}, matrix);
 
         kronecker_product<2>({rows[0].factor_on(e[0], alpha[0]),
                               rows[1].factor_on(e[1], alpha[1])},
@@ -716,7 +710,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
             TensorBSpline<3>(test), TensorBSpline<3>(trial), {0, 0, 0},
             {3, 2, 3}, Quadrature<3>(rules), {terms[t]});
 
-        form_3d.matrix_on(e, workspace, matrix);
+        form_3d.matrix_on(e, matrix);
 
         kronecker_product<3>({rows[0].factor_on(e[0], alpha[0]),
                               rows[1].factor_on(e[1], alpha[1]),
@@ -751,18 +745,17 @@ TEST_CASE("The matrix of several terms is the sum of theirs",
         {{0, 1, 0}, {0, 1, 0}, 0.5},  {{0, 0, 1}, {0, 0, 1}, 0.5},
         {{0, 0, 0}, {0, 1, 0}, -3.0}, {{0, 0, 0}, {2, 0, 0}, 1.5}};
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd of_term;
 
-    form_of(test, trial, terms).matrix_on(e, workspace, matrix);
+    form_of(test, trial, terms).matrix_on(e, matrix);
 
     Eigen::MatrixXd expected =
         Eigen::MatrixXd::Zero(matrix.rows(), matrix.cols());
 
     // Loop over the terms t, each a form of its own
     for (std::size_t t = 0; t < terms.size(); ++t) {
-        form_of(test, trial, {terms[t]}).matrix_on(e, workspace, of_term);
+        form_of(test, trial, {terms[t]}).matrix_on(e, of_term);
         expected += of_term;
     }
 
@@ -793,12 +786,11 @@ TEST_CASE("The mass of an element adds up to its size, and its Laplacian "
                  {{0, 1, 0}, {0, 1, 0}, 1.0},
                  {{0, 0, 1}, {0, 0, 1}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd mass;
     Eigen::MatrixXd laplacian;
 
-    mass_form.matrix_on(e, workspace, mass);
-    laplacian_form.matrix_on(e, workspace, laplacian);
+    mass_form.matrix_on(e, mass);
+    laplacian_form.matrix_on(e, laplacian);
 
     // The functions add up to one, so their mass to the size of the element
     REQUIRE_THAT(mass.sum(), WithinRel(size, tolerance));
@@ -1071,7 +1063,6 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
         Quadrature<2>({GaussLegendre(4), GaussLegendre(4)}),
         {{{0, 0}, {0, 0}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd mass;
     double owned_size = 0.0;
 
@@ -1079,7 +1070,7 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
     for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
         // Loop over the elements e_0 of the box along direction 0
         for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
-            mass_form.matrix_on({e_0, e_1}, workspace, mass);
+            mass_form.matrix_on({e_0, e_1}, mass);
             owned_size += mass.sum();
         }
     }
@@ -1131,7 +1122,6 @@ TEST_CASE("The form of two spaces is the form of their bases on the elements "
                                             box.end, quadrature, terms);
 
     // Both integrate alike, so their values are equal to the last bit
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd expected_matrix;
     int same_matrices = 1;
@@ -1140,8 +1130,8 @@ TEST_CASE("The form of two spaces is the form of their bases on the elements "
     for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
         // Loop over the elements e_0 of the box along direction 0
         for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
-            of_spaces.matrix_on({e_0, e_1}, workspace, matrix);
-            of_bases.matrix_on({e_0, e_1}, workspace, expected_matrix);
+            of_spaces.matrix_on({e_0, e_1}, matrix);
+            of_bases.matrix_on({e_0, e_1}, expected_matrix);
 
             if (matrix.rows() != expected_matrix.rows()
                 || matrix.cols() != expected_matrix.cols()

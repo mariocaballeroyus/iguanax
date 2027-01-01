@@ -593,7 +593,6 @@ TEST_CASE("With coefficients of one, the matrix of a term on a face is the "
     // element as a separable form gives them, and across it the values at
     // the knot of the test functions by those of the trial ones
     std::array<Eigen::MatrixXd, 3> matrix_of;
-    Eigen::MatrixXd scratch;
 
     // Loop over the directions l
     for (int l = 0; l < 3; ++l) {
@@ -603,7 +602,7 @@ TEST_CASE("With coefficients of one, the matrix of a term on a face is the "
                 {element[l]}, {element[l] + 1}, Quadrature<1>({rule[l]}),
                 {{{term.test_orders[l]}, {term.trial_orders[l]}, 1.0}});
 
-            integrals.matrix_on({element[l]}, scratch, matrix_of[l]);
+            integrals.matrix_on({element[l]}, matrix_of[l]);
         }
         else {
             const KnotVector& knot_vector = test[l].knot_vector();

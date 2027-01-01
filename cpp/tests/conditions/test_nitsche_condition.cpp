@@ -674,9 +674,8 @@ Eigen::MatrixXd one_element_matrix(const std::array<KnotVector, d>& knots,
     const SeparableBilinearForm<d> stiffness(space, space, quadrature, terms);
     const std::array<int, d> element{};
 
-    Eigen::MatrixXd stiffness_workspace;
     Eigen::MatrixXd matrix;
-    stiffness.matrix_on(element, stiffness_workspace, matrix);
+    stiffness.matrix_on(element, matrix);
 
     typename NitscheCondition<d>::Workspace workspace;
     Eigen::MatrixXd face_matrix;

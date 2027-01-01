@@ -115,18 +115,14 @@ public:
      * @brief Element matrix of the form
      *
      * @param element Index of the element in each direction
-     * @param workspace Scratch memory, resized when needed
      * @param matrix Element matrix, with a row per test function and a
      *        column per trial function active on the element, both ordered
      *        as their multi-indices with direction 0 fastest. It is resized
      *        when needed
      *
      * @pre element[k] lies in [begin[k], end[k])
-     * @pre @p workspace and @p matrix share no storage
      */
-    void matrix_on(const MultiIndex& element,
-                   Eigen::MatrixXd& workspace,
-                   Eigen::MatrixXd& matrix) const;
+    void matrix_on(const MultiIndex& element, Eigen::MatrixXd& matrix) const;
 
     /**
      * @brief Row of a test function: its integrals, over the whole of its
