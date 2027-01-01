@@ -37,6 +37,7 @@ add_executable(iguanax_tests
     spaces/test_function_space.cpp
     spaces/test_mixed_function_space.cpp
     tensor/test_global_index.cpp
+    tensor/test_khatri_rao_product.cpp
     tensor/test_kronecker_product.cpp
     tensor/test_sum_factorization.cpp)
 
