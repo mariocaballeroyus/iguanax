@@ -271,7 +271,6 @@ const double* SeparableBilinearForm<d>::row_integrals_of(
 
 template<int d> requires(d >= 1 && d <= 3)
 void SeparableBilinearForm<d>::matrix_on(const MultiIndex& element,
-                                         Eigen::MatrixXd& workspace,
                                          Eigen::MatrixXd& matrix) const
 {
     std::array<double, max_functions * max_functions> storage;
@@ -289,29 +288,42 @@ void SeparableBilinearForm<d>::matrix_on(const MultiIndex& element,
                                            last.cols());
         scaled = terms_[t].constant * last;
 
-        // The first term is written to the matrix and the others to the
-        // workspace, from where they are added
-        Eigen::MatrixXd& product = t == 0 ? matrix : workspace;
-
         // c A_{d-1} x ... x A_0, with the integrals A_k of the orders alpha_k
-        // and beta_k on the element of direction k
+        // and beta_k on the element of direction k. The first term is
+        // written to the matrix, which takes its size from it, and the
+        // others are added to the matrix in place
         if constexpr (d == 1) {
-            kronecker_product<1>({scaled}, product);
+            const FactorViews<1> factors{scaled};
+
+            if (t == 0) {
+                kronecker_product<1>(factors, matrix);
+            }
+            else {
+                add_kronecker_product<1>(factors, matrix);
+            }
         }
         else if constexpr (d == 2) {
-            kronecker_product<2>(
-                {integrals_on(0, element[0], alpha[0], beta[0]), scaled},
-                product);
+            const FactorViews<2> factors{
+                integrals_on(0, element[0], alpha[0], beta[0]), scaled};
+
+            if (t == 0) {
+                kronecker_product<2>(factors, matrix);
+            }
+            else {
+                add_kronecker_product<2>(factors, matrix);
+            }
         }
         else {
-            kronecker_product<3>(
-                {integrals_on(0, element[0], alpha[0], beta[0]),
-                 integrals_on(1, element[1], alpha[1], beta[1]), scaled},
-                product);
-        }
+            const FactorViews<3> factors{
+                integrals_on(0, element[0], alpha[0], beta[0]),
+                integrals_on(1, element[1], alpha[1], beta[1]), scaled};
 
-        if (t != 0) {
-            matrix += workspace;
+            if (t == 0) {
+                kronecker_product<3>(factors, matrix);
+            }
+            else {
+                add_kronecker_product<3>(factors, matrix);
+            }
         }
     }
 }

@@ -390,11 +390,10 @@ Eigen::MatrixXd mass_matrix(const BSpline& basis)
 
     Eigen::MatrixXd matrix =
         Eigen::MatrixXd::Zero(knots.num_functions(), knots.num_functions());
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd of_element;
 
     for (int e = 0; e < knots.num_elements(); ++e) {
-        form.matrix_on({e}, workspace, of_element);
+        form.matrix_on({e}, of_element);
 
         matrix.block(knots.first_active(e), knots.first_active(e),
                      of_element.rows(), of_element.cols()) += of_element;

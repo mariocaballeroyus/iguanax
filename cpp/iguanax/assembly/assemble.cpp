@@ -36,8 +36,7 @@ void assemble(const SeparableBilinearForm<d>& form,
 
     const auto [begin, end] = test.elements().owned_box();
 
-    // Matrix of an element and scratch memory, reused by every element
-    Eigen::MatrixXd workspace;
+    // Matrix of an element, reused by every element
     Eigen::MatrixXd element_matrix;
 
     // Number of the element among those of the rank, which the spaces
@@ -47,7 +46,7 @@ void assemble(const SeparableBilinearForm<d>& form,
     if constexpr (d == 1) {
         // Loop over the elements e_0 of the rank
         for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
-            form.matrix_on({e_0}, workspace, element_matrix);
+            form.matrix_on({e_0}, element_matrix);
             matrix.add(test.dofs_on(e), trial.dofs_on(e), element_matrix);
             ++e;
         }
@@ -57,7 +56,7 @@ void assemble(const SeparableBilinearForm<d>& form,
         for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
             // Loop over the elements e_0 of the rank along direction 0
             for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
-                form.matrix_on({e_0, e_1}, workspace, element_matrix);
+                form.matrix_on({e_0, e_1}, element_matrix);
                 matrix.add(test.dofs_on(e), trial.dofs_on(e), element_matrix);
                 ++e;
             }
@@ -70,7 +69,7 @@ void assemble(const SeparableBilinearForm<d>& form,
             for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
                 // Loop over the elements e_0 of the rank along direction 0
                 for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
-                    form.matrix_on({e_0, e_1, e_2}, workspace, element_matrix);
+                    form.matrix_on({e_0, e_1, e_2}, element_matrix);
                     matrix.add(test.dofs_on(e), trial.dofs_on(e),
                                element_matrix);
                     ++e;
@@ -108,8 +107,7 @@ void assemble(const SeparableBilinearForm<d>& form,
     // the order of its box
     const double* const weight_of = weights.values().data();
 
-    // Matrix of an element and scratch memory, reused by every element
-    Eigen::MatrixXd workspace;
+    // Matrix of an element, reused by every element
     Eigen::MatrixXd element_matrix;
 
     // Number of the element among those of the rank, which the spaces
@@ -123,7 +121,7 @@ void assemble(const SeparableBilinearForm<d>& form,
 
             // An element of weight zero adds nothing
             if (weight != 0.0) {
-                form.matrix_on({e_0}, workspace, element_matrix);
+                form.matrix_on({e_0}, element_matrix);
                 element_matrix *= weight;
                 matrix.add(test.dofs_on(e), trial.dofs_on(e), element_matrix);
             }
@@ -140,7 +138,7 @@ void assemble(const SeparableBilinearForm<d>& form,
 
                 // An element of weight zero adds nothing
                 if (weight != 0.0) {
-                    form.matrix_on({e_0, e_1}, workspace, element_matrix);
+                    form.matrix_on({e_0, e_1}, element_matrix);
                     element_matrix *= weight;
                     matrix.add(test.dofs_on(e), trial.dofs_on(e),
                                element_matrix);
@@ -161,8 +159,7 @@ void assemble(const SeparableBilinearForm<d>& form,
 
                     // An element of weight zero adds nothing
                     if (weight != 0.0) {
-                        form.matrix_on({e_0, e_1, e_2}, workspace,
-                                       element_matrix);
+                        form.matrix_on({e_0, e_1, e_2}, element_matrix);
                         element_matrix *= weight;
                         matrix.add(test.dofs_on(e), trial.dofs_on(e),
                                    element_matrix);

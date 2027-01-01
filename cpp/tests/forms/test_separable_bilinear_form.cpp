@@ -147,9 +147,8 @@ Eigen::MatrixXd integrals_on(const BSpline& test,
         univariate_form(test, trial, 0, test.knot_vector().num_elements(),
                         num_points, {{{alpha}, {beta}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
-    form.matrix_on({element}, workspace, matrix);
+    form.matrix_on({element}, matrix);
 
     return matrix;
 }
@@ -309,7 +308,6 @@ std::vector<double> row_from_elements(const SeparableBilinearForm<d>& form,
     }
 
     std::vector<double> row(stencil_size, 0.0);
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
 
     // Loop over the elements n of the support
@@ -328,7 +326,7 @@ std::vector<double> row_from_elements(const SeparableBilinearForm<d>& form,
             stride *= num_test[k];
         }
 
-        form.matrix_on(element, workspace, matrix);
+        form.matrix_on(element, matrix);
 
         // Loop over the trial functions s active on the element
         for (int s = 0; s < num_columns; ++s) {
@@ -411,6 +409,29 @@ double difference(const Eigen::Ref<const Eigen::MatrixXd>& computed,
     return (computed - expected).cwiseAbs().maxCoeff() / scale;
 }
 
+/// @brief Whether the matrix of an element is, to the last bit, the one that
+///        an empty matrix receives when the matrix held others before: one
+///        of another size, and one of its own size with other entries
+template<int d>
+bool is_written_over(const SeparableBilinearForm<d>& form,
+                     const std::array<int, d>& element)
+{
+    Eigen::MatrixXd expected;
+
+    form.matrix_on(element, expected);
+
+    Eigen::MatrixXd larger = Eigen::MatrixXd::Constant(
+        expected.rows() + 1, expected.cols() + 2, 7.0);
+    Eigen::MatrixXd filled =
+        Eigen::MatrixXd::Constant(expected.rows(), expected.cols(), 7.0);
+
+    form.matrix_on(element, larger);
+    form.matrix_on(element, filled);
+
+    return larger.rows() == expected.rows() && larger.cols() == expected.cols()
+           && larger == expected && filled == expected;
+}
+
 } // namespace
 
 TEST_CASE("A form in one direction is exact for Bernstein bases",
@@ -487,7 +508,6 @@ TEST_CASE("The form of the derivative of a product gives its jump between "
         const BSplineTable test_ends(test, 0, num_elements, ends, 1);
         const BSplineTable trial_ends(trial, 0, num_elements, ends, 1);
 
-        Eigen::MatrixXd workspace;
         Eigen::MatrixXd integral;
 
         for (int e = 0; e < num_elements; ++e) {
@@ -501,7 +521,7 @@ TEST_CASE("The form of the derivative of a product gives its jump between "
                 test_values.col(1) * trial_values.col(1).transpose()
                 - test_values.col(0) * trial_values.col(0).transpose();
 
-            form.matrix_on({e}, workspace, integral);
+            form.matrix_on({e}, integral);
 
             CAPTURE(test.knot_vector().degree(), e);
             REQUIRE(difference(integral, jump) <= tolerance);
@@ -577,7 +597,6 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
         const SeparableBilinearForm<1> whole =
             univariate_form(test, trial, 0, num_elements, num_points, terms);
 
-        Eigen::MatrixXd workspace;
         Eigen::MatrixXd of_part;
         Eigen::MatrixXd of_whole;
 
@@ -589,8 +608,8 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
                     univariate_form(test, trial, begin, end, num_points, terms);
 
                 for (int e = begin; e < end; ++e) {
-                    part.matrix_on({e}, workspace, of_part);
-                    whole.matrix_on({e}, workspace, of_whole);
+                    part.matrix_on({e}, of_part);
+                    whole.matrix_on({e}, of_whole);
 
                     CAPTURE(begin, end, e);
                     REQUIRE(of_part == of_whole);
@@ -611,14 +630,13 @@ TEST_CASE("The form of a box of elements gives the matrices of the whole",
         Quadrature<3>({GaussLegendre(4), GaussLegendre(4), GaussLegendre(4)}),
         terms_3d);
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd of_part;
     Eigen::MatrixXd of_whole;
 
     // Loop over the elements e_2 of the box along direction 2
     for (int e_2 = 0; e_2 < 2; ++e_2) {
-        part.matrix_on({2, 1, e_2}, workspace, of_part);
-        whole.matrix_on({2, 1, e_2}, workspace, of_whole);
+        part.matrix_on({2, 1, e_2}, of_part);
+        whole.matrix_on({2, 1, e_2}, of_whole);
 
         CAPTURE(e_2);
         REQUIRE(of_part == of_whole);
@@ -663,7 +681,6 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
     Eigen::MatrixXd test_values;
     Eigen::MatrixXd trial_values;
     Eigen::MatrixXd all_weights;
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
 
     // Loop over the terms t, each a form of its own, whose matrix is
@@ -679,7 +696,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
         const SeparableBilinearForm<1> form_1d = univariate_form(
             test[0], trial[0], 0, 3, n[0], {{{alpha[0]}, {beta[0]}, c}});
 
-        form_1d.matrix_on({e[0]}, workspace, matrix);
+        form_1d.matrix_on({e[0]}, matrix);
 
         const Eigen::MatrixXd expected_1d =
             c * rows[0].factor_on(e[0], alpha[0])
@@ -695,7 +712,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
             Quadrature<2>({rules[0], rules[1]}),
             {{{alpha[0], alpha[1]}, {beta[0], beta[1]}, c}});
 
-        form_2d.matrix_on({e[0], e[1]}, workspace, matrix);
+        form_2d.matrix_on({e[0], e[1]}, matrix);
 
         kronecker_product<2>({rows[0].factor_on(e[0], alpha[0]),
                               rows[1].factor_on(e[1], alpha[1])},
@@ -716,7 +733,7 @@ TEST_CASE("The matrix of a term equals its quadrature with the formed "
             TensorBSpline<3>(test), TensorBSpline<3>(trial), {0, 0, 0},
             {3, 2, 3}, Quadrature<3>(rules), {terms[t]});
 
-        form_3d.matrix_on(e, workspace, matrix);
+        form_3d.matrix_on(e, matrix);
 
         kronecker_product<3>({rows[0].factor_on(e[0], alpha[0]),
                               rows[1].factor_on(e[1], alpha[1]),
@@ -751,24 +768,150 @@ TEST_CASE("The matrix of several terms is the sum of theirs",
         {{0, 1, 0}, {0, 1, 0}, 0.5},  {{0, 0, 1}, {0, 0, 1}, 0.5},
         {{0, 0, 0}, {0, 1, 0}, -3.0}, {{0, 0, 0}, {2, 0, 0}, 1.5}};
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd of_term;
 
-    form_of(test, trial, terms).matrix_on(e, workspace, matrix);
+    form_of(test, trial, terms).matrix_on(e, matrix);
 
     Eigen::MatrixXd expected =
         Eigen::MatrixXd::Zero(matrix.rows(), matrix.cols());
 
     // Loop over the terms t, each a form of its own
     for (std::size_t t = 0; t < terms.size(); ++t) {
-        form_of(test, trial, {terms[t]}).matrix_on(e, workspace, of_term);
+        form_of(test, trial, {terms[t]}).matrix_on(e, of_term);
         expected += of_term;
     }
 
     REQUIRE(matrix.rows() == 3 * 4 * 2);
     REQUIRE(matrix.cols() == 4 * 3 * 3);
     REQUIRE(difference(matrix, expected) <= tolerance);
+
+    // The same in one direction, with the orders of the terms along
+    // direction 0
+    std::vector<BilinearTerm<1>> terms_1d;
+
+    for (const BilinearTerm<3>& term : terms) {
+        terms_1d.push_back(
+            {{term.test_orders[0]}, {term.trial_orders[0]}, term.constant});
+    }
+
+    univariate_form(test[0], trial[0], 0, 3, 4, terms_1d)
+        .matrix_on({e[0]}, matrix);
+
+    expected.setZero(matrix.rows(), matrix.cols());
+
+    // Loop over the terms, each a form of its own
+    for (const BilinearTerm<1>& term : terms_1d) {
+        univariate_form(test[0], trial[0], 0, 3, 4, {term})
+            .matrix_on({e[0]}, of_term);
+        expected += of_term;
+    }
+
+    REQUIRE(matrix.rows() == 3);
+    REQUIRE(matrix.cols() == 4);
+    REQUIRE(difference(matrix, expected) <= tolerance);
+
+    // And in two directions, with their orders along directions 0 and 1
+    std::vector<BilinearTerm<2>> terms_2d;
+
+    for (const BilinearTerm<3>& term : terms) {
+        terms_2d.push_back({{term.test_orders[0], term.test_orders[1]},
+                            {term.trial_orders[0], term.trial_orders[1]},
+                            term.constant});
+    }
+
+    const TensorBSpline<2> test_2d({test[0], test[1]});
+    const TensorBSpline<2> trial_2d({trial[0], trial[1]});
+    const Quadrature<2> rule_2d({GaussLegendre(4), GaussLegendre(4)});
+
+    SeparableBilinearForm<2>(test_2d, trial_2d, {0, 0}, {3, 2}, rule_2d,
+                             terms_2d)
+        .matrix_on({e[0], e[1]}, matrix);
+
+    expected.setZero(matrix.rows(), matrix.cols());
+
+    // Loop over the terms, each a form of its own
+    for (const BilinearTerm<2>& term : terms_2d) {
+        SeparableBilinearForm<2>(test_2d, trial_2d, {0, 0}, {3, 2}, rule_2d,
+                                 {term})
+            .matrix_on({e[0], e[1]}, of_term);
+        expected += of_term;
+    }
+
+    REQUIRE(matrix.rows() == 3 * 4);
+    REQUIRE(matrix.cols() == 4 * 3);
+    REQUIRE(difference(matrix, expected) <= tolerance);
+
+    // And in three directions with cubic bases, which have as many
+    // functions along the last direction as along the others: the
+    // Laplacian and a reaction
+    const BSpline cubic =
+        basis_over(3, std::vector<double>{0.0, 0.5, 1.5, 2.0}, 1);
+    const std::array<BSpline, 3> cubics{cubic, cubic, cubic};
+    const std::array<int, 3> e_cubic{1, 2, 0};
+    const std::vector<BilinearTerm<3>> terms_cubic{{{1, 0, 0}, {1, 0, 0}, 1.0},
+                                                   {{0, 1, 0}, {0, 1, 0}, 1.0},
+                                                   {{0, 0, 1}, {0, 0, 1}, 1.0},
+                                                   {{0, 0, 0}, {0, 0, 0}, 2.0}};
+
+    form_of(cubics, cubics, terms_cubic).matrix_on(e_cubic, matrix);
+
+    expected.setZero(matrix.rows(), matrix.cols());
+
+    // Loop over the terms, each a form of its own
+    for (const BilinearTerm<3>& term : terms_cubic) {
+        form_of(cubics, cubics, {term}).matrix_on(e_cubic, of_term);
+        expected += of_term;
+    }
+
+    REQUIRE(matrix.rows() == 4 * 4 * 4);
+    REQUIRE(matrix.cols() == 4 * 4 * 4);
+    REQUIRE(difference(matrix, expected) <= tolerance);
+}
+
+TEST_CASE("The matrix of an element does not depend on what the matrix held "
+          "before",
+          "[separable_bilinear_form]")
+{
+    // A form writes its first term to the matrix and adds the others to it,
+    // so the matrix must take its size, and lose its entries, with the first
+    // one. Forms of several terms, and of one, in one, two and three
+    // directions
+    const std::array<BSpline, 3> test = test_bases();
+    const std::array<BSpline, 3> trial = trial_bases();
+
+    const SeparableBilinearForm<1> several_1d =
+        univariate_form(test[0], trial[0], 0, 3, 4,
+                        {{{0}, {0}, 2.0}, {{1}, {1}, 0.5}, {{1}, {0}, -3.0}});
+    const SeparableBilinearForm<1> single_1d =
+        univariate_form(test[0], trial[0], 0, 3, 4, {{{1}, {2}, 1.5}});
+
+    REQUIRE(is_written_over<1>(several_1d, {2}));
+    REQUIRE(is_written_over<1>(single_1d, {1}));
+
+    const TensorBSpline<2> test_2d({test[0], test[1]});
+    const TensorBSpline<2> trial_2d({trial[0], trial[1]});
+    const Quadrature<2> rule_2d({GaussLegendre(4), GaussLegendre(4)});
+    const SeparableBilinearForm<2> several_2d(
+        test_2d, trial_2d, {0, 0}, {3, 2}, rule_2d,
+        {{{0, 0}, {0, 0}, 2.0}, {{1, 0}, {1, 0}, 0.5}, {{0, 1}, {0, 1}, 0.5}});
+    const SeparableBilinearForm<2> single_2d(test_2d, trial_2d, {0, 0}, {3, 2},
+                                             rule_2d, {{{1, 0}, {0, 1}, -3.0}});
+
+    REQUIRE(is_written_over<2>(several_2d, {2, 0}));
+    REQUIRE(is_written_over<2>(single_2d, {0, 1}));
+
+    const SeparableBilinearForm<3> several_3d =
+        form_of(test, trial,
+                {{{0, 0, 0}, {0, 0, 0}, 2.0},
+                 {{1, 0, 0}, {1, 0, 0}, 0.5},
+                 {{0, 1, 0}, {0, 1, 0}, 0.5},
+                 {{0, 0, 1}, {0, 0, 1}, 0.5}});
+    const SeparableBilinearForm<3> single_3d =
+        form_of(test, trial, {{{0, 1, 1}, {1, 0, 0}, -3.0}});
+
+    REQUIRE(is_written_over<3>(several_3d, {2, 0, 1}));
+    REQUIRE(is_written_over<3>(single_3d, {1, 1, 2}));
 }
 
 TEST_CASE("The mass of an element adds up to its size, and its Laplacian "
@@ -793,12 +936,11 @@ TEST_CASE("The mass of an element adds up to its size, and its Laplacian "
                  {{0, 1, 0}, {0, 1, 0}, 1.0},
                  {{0, 0, 1}, {0, 0, 1}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd mass;
     Eigen::MatrixXd laplacian;
 
-    mass_form.matrix_on(e, workspace, mass);
-    laplacian_form.matrix_on(e, workspace, laplacian);
+    mass_form.matrix_on(e, mass);
+    laplacian_form.matrix_on(e, laplacian);
 
     // The functions add up to one, so their mass to the size of the element
     REQUIRE_THAT(mass.sum(), WithinRel(size, tolerance));
@@ -1071,7 +1213,6 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
         Quadrature<2>({GaussLegendre(4), GaussLegendre(4)}),
         {{{0, 0}, {0, 0}, 1.0}});
 
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd mass;
     double owned_size = 0.0;
 
@@ -1079,7 +1220,7 @@ TEST_CASE("The masses of the elements of every rank add up to the size of "
     for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
         // Loop over the elements e_0 of the box along direction 0
         for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
-            mass_form.matrix_on({e_0, e_1}, workspace, mass);
+            mass_form.matrix_on({e_0, e_1}, mass);
             owned_size += mass.sum();
         }
     }
@@ -1131,7 +1272,6 @@ TEST_CASE("The form of two spaces is the form of their bases on the elements "
                                             box.end, quadrature, terms);
 
     // Both integrate alike, so their values are equal to the last bit
-    Eigen::MatrixXd workspace;
     Eigen::MatrixXd matrix;
     Eigen::MatrixXd expected_matrix;
     int same_matrices = 1;
@@ -1140,8 +1280,8 @@ TEST_CASE("The form of two spaces is the form of their bases on the elements "
     for (int e_1 = box.begin[1]; e_1 < box.end[1]; ++e_1) {
         // Loop over the elements e_0 of the box along direction 0
         for (int e_0 = box.begin[0]; e_0 < box.end[0]; ++e_0) {
-            of_spaces.matrix_on({e_0, e_1}, workspace, matrix);
-            of_bases.matrix_on({e_0, e_1}, workspace, expected_matrix);
+            of_spaces.matrix_on({e_0, e_1}, matrix);
+            of_bases.matrix_on({e_0, e_1}, expected_matrix);
 
             if (matrix.rows() != expected_matrix.rows()
                 || matrix.cols() != expected_matrix.cols()
