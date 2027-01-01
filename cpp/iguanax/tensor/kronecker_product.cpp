@@ -40,9 +40,9 @@ template<int a_0, Mode mode>
 void two_factors(const FactorViews<2>& factors, Eigen::MatrixXd& product)
 {
     // Entries of a block that are added at once: all but the last one where
-    // their number is odd. With vector instructions on four entries, those
-    // of AVX, the compiler masks the last entry of an addition of odd
-    // length, which is slow, so that entry is added apart
+    // their number is odd. With AVX, Eigen adds the last entry of an odd
+    // length through a masked load and store, which is slow, so that entry
+    // is added apart
     constexpr int num_at_once = a_0 - a_0 % 2;
 
     using Column = Eigen::Matrix<double, a_0, 1>;
