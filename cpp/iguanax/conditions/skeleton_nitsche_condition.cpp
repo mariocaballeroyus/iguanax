@@ -16,8 +16,12 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/basis/bspline.hpp"
+#include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/face.hpp"
 #include "iguanax/grid/knot_vector.hpp"
+#include "iguanax/quadrature/gauss_legendre.hpp"
+#include "iguanax/tensor/kronecker_product.hpp"
 
 namespace iguanax
 {
@@ -25,13 +29,14 @@ namespace iguanax
 namespace
 {
 
-// The two sides of a face, in the order in which the terms of a mean take
-// them: the element before the face, and then the one after it
-constexpr std::array<Side, 2> sides{Side::lower, Side::upper};
+// Largest number of entries of an operand that a product of matrices of
+// Eigen packs on the stack: beyond it, the product allocates at every call
+constexpr Eigen::Index max_packed =
+    static_cast<Eigen::Index>(EIGEN_STACK_ALLOCATION_LIMIT / sizeof(double));
 
 // The factor theta, after the checks of the arguments of a condition. They
 // depend on replicated data alone, so every rank throws alike, and they come
-// before any form is tabulated
+// before anything is tabulated
 template<int d>
 double checked_theta(const Flux<d>& flux, double theta, double chi)
 {
@@ -70,82 +75,6 @@ double checked_theta(const Flux<d>& flux, double theta, double chi)
     return theta;
 }
 
-// Terms of the consistency matrix E on the faces normal to a direction: for
-// each term of the flux along it, minus its constant by the test function
-// and by the derivative of the trial function, each from a side, for the
-// four pairs of sides
-template<int d>
-std::vector<SkeletonBilinearTerm<d>> consistency_terms(
-    const std::vector<FluxTerm<d>>& normal_flux)
-{
-    std::vector<SkeletonBilinearTerm<d>> terms;
-    terms.reserve(4 * normal_flux.size());
-
-    // Loop over the terms of the flux
-    for (const FluxTerm<d>& term : normal_flux) {
-        // Loop over the sides of the test function
-        for (const Side test_side : sides) {
-            // Loop over the sides of the trial function
-            for (const Side trial_side : sides) {
-                terms.push_back(SkeletonBilinearTerm<d>{
-                    test_side, {}, trial_side, term.orders, -term.constant});
-            }
-        }
-    }
-
-    return terms;
-}
-
-// Terms of the penalty matrix J: the constant of the penalty by the two
-// functions, each from a side, for the four pairs of sides
-template<int d>
-std::vector<SkeletonBilinearTerm<d>> penalty_terms(double penalty)
-{
-    std::vector<SkeletonBilinearTerm<d>> terms;
-    terms.reserve(4);
-
-    // Loop over the sides of the test function
-    for (const Side test_side : sides) {
-        // Loop over the sides of the trial function
-        for (const Side trial_side : sides) {
-            terms.push_back(SkeletonBilinearTerm<d>{
-                test_side, {}, trial_side, {}, penalty});
-        }
-    }
-
-    return terms;
-}
-
-// Terms of the vector: the derivatives of the test function in its flux
-// along the normal, from each side, for the adjoint term, unless theta is
-// zero, and then the test function itself from each side, for the penalty,
-// if there is one
-template<int d>
-std::vector<SkeletonLinearTerm<d>> vector_terms(
-    const std::vector<FluxTerm<d>>& normal_flux, double theta, double penalty)
-{
-    std::vector<SkeletonLinearTerm<d>> terms;
-    terms.reserve(2 * normal_flux.size() + 2);
-
-    if (theta != 0.0) {
-        // Loop over the terms of the flux
-        for (const FluxTerm<d>& term : normal_flux) {
-            // Loop over the sides of the test function
-            for (const Side side : sides) {
-                terms.push_back(SkeletonLinearTerm<d>{side, term.orders});
-            }
-        }
-    }
-
-    if (penalty > 0.0) {
-        for (const Side side : sides) {
-            terms.push_back(SkeletonLinearTerm<d>{side, {}});
-        }
-    }
-
-    return terms;
-}
-
 } // namespace
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -155,71 +84,102 @@ SkeletonNitscheCondition<d>::SkeletonNitscheCondition(
     const Flux<d>& flux,
     double theta,
     double chi)
-    : theta_(checked_theta<d>(flux, theta, chi))
+    : theta_(checked_theta<d>(flux, theta, chi)),
+      basis_(space.basis()),
+      flux_(flux)
 {
     const auto [begin, end] = space.elements().owned_box();
 
-    first_element_ = begin;
-    consistency_forms_.reserve(d);
-    vector_forms_.reserve(d);
+    at_points_.reserve(d);
+    before_.reserve(d);
+    after_.reserve(d);
 
-    if (chi > 0.0) {
-        penalty_forms_.reserve(d);
-    }
+    // Largest number of functions of a face normal to each direction:
+    // those of an element, with those of two along the normal
+    std::array<Eigen::Index, d> largest_across;
+    std::array<Eigen::Index, d> num_active;
 
-    // Loop over the directions k normal to the faces
-    for (int k = 0; k < d; ++k) {
-        const std::size_t direction = static_cast<std::size_t>(k);
-        const std::vector<FluxTerm<d>>& normal_flux = flux[direction];
-        const KnotVector& knot_vector = space.basis().bspline(k).knot_vector();
-        const std::span<const double> knots = knot_vector.knots();
-        const int num_active = knot_vector.num_active();
+    // Loop over the directions l, each tabulated on its own
+    for (int l = 0; l < d; ++l) {
+        const std::size_t direction = static_cast<std::size_t>(l);
+        const BSpline& bspline = basis_.bspline(l);
+        const KnotVector& knot_vector = bspline.knot_vector();
+        const GaussLegendre& rule = quadrature.rule(l);
 
-        penalties_[direction] = chi * num_active * num_active;
+        num_active[direction] = knot_vector.num_active();
+        penalties_[direction] =
+            chi * knot_vector.num_active() * knot_vector.num_active();
+        rule_points_[direction].assign(rule.points().begin(),
+                                       rule.points().end());
+        rule_weights_[direction].assign(rule.weights().begin(),
+                                        rule.weights().end());
 
-        // Points of a face: those of the rule in every direction but the
-        // normal
-        Eigen::Index num_points = 1;
+        // One order more than the largest along the direction of any term
+        // of the flux
+        int num_orders = 1;
 
-        // Loop over the directions l along the face
-        for (int l = 0; l < d; ++l) {
-            if (l != k) {
-                num_points *= quadrature.rule(l).num_points();
+        // Loop over the components of the flux
+        for (const std::vector<FluxTerm<d>>& component : flux_) {
+            // Loop over the terms of the component
+            for (const FluxTerm<d>& term : component) {
+                assert(term.orders[direction] >= 0);
+
+                num_orders = std::max(num_orders, term.orders[direction] + 1);
             }
         }
 
-        num_points_[direction] = num_points;
+        // Along a face, the functions of its element at the points of the
+        // rule
+        at_points_.emplace_back(bspline, begin[l], end[l], rule.points(),
+                                num_orders);
 
-        // Loop over the terms of the flux along the normal
-        for (const FluxTerm<d>& term : normal_flux) {
-            flux_constants_[direction].push_back(term.constant);
+        // Along the normal, the functions of the two elements of each face
+        // of the rank at its knot: the end of the element before, which is
+        // of the rank, and the start of the one after, which may not be
+        const typename CartesianPartition<d>::Box faces =
+            space.elements().owned_box_before(l);
+
+        before_.emplace_back(bspline, faces.begin[l], faces.end[l], Side::upper,
+                             num_orders);
+        after_.emplace_back(bspline, faces.begin[l] + 1, faces.end[l] + 1,
+                            Side::lower, num_orders);
+
+        Eigen::Index largest = num_active[direction];
+
+        // Loop over the faces, each after an element e_l of the rank
+        for (int e_l = faces.begin[l]; e_l < faces.end[l]; ++e_l) {
+            largest = std::max<Eigen::Index>(
+                largest, num_active[direction]
+                             + knot_vector.first_active(e_l + 1)
+                             - knot_vector.first_active(e_l));
         }
 
-        // Lengths along the direction of the elements of the rank and,
-        // where the grid goes on, of the one after the last of them
-        const int last = std::min(end[k], knot_vector.num_elements() - 1);
-
-        // Loop over the elements e_k of the direction that the rank reads
-        for (int e_k = begin[k]; e_k <= last; ++e_k) {
-            const std::size_t span =
-                static_cast<std::size_t>(knot_vector.element_span(e_k));
-
-            lengths_[direction].push_back(knots[span + 1] - knots[span]);
-        }
-
-        consistency_forms_.emplace_back(space, space, quadrature, k,
-                                        consistency_terms<d>(normal_flux));
-
-        if (chi > 0.0) {
-            penalty_forms_.emplace_back(
-                space, space, quadrature, k,
-                penalty_terms<d>(penalties_[direction]));
-        }
-
-        vector_forms_.emplace_back(
-            space, quadrature, k,
-            vector_terms<d>(normal_flux, theta, penalties_[direction]));
+        largest_across[direction] = largest;
     }
+
+    Eigen::Index largest_num_functions = 1;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        Eigen::Index num_functions = 1;
+
+        // Loop over the directions l of a face, its normal included
+        for (int l = 0; l < d; ++l) {
+            const std::size_t direction = static_cast<std::size_t>(l);
+
+            num_functions *=
+                l == k ? largest_across[direction] : num_active[direction];
+        }
+
+        largest_num_functions = std::max(largest_num_functions, num_functions);
+    }
+
+    // Eigen packs each operand of a product in a buffer of its own, of as
+    // many entries per point as a face has functions. A product of the
+    // tables takes as many points as keep both on the stack, and one at
+    // least
+    points_per_product_ =
+        std::max<Eigen::Index>(1, max_packed / largest_num_functions);
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -229,9 +189,384 @@ void SkeletonNitscheCondition<d>::points_on(int direction,
 {
     assert(0 <= direction && direction < d);
 
-    // The forms of a direction have the same points, to the last bit
-    vector_forms_[static_cast<std::size_t>(direction)].points_on(element,
-                                                                 points);
+    // Coordinates of the points of the face in each direction, and their
+    // number: those of the rule on the element, and along the normal the
+    // knot at which the element ends, one point
+    std::array<std::array<double, GaussLegendre::max_points>, d> coordinates;
+    std::array<Eigen::Index, d> num_points;
+
+    // Loop over the directions l
+    for (int l = 0; l < d; ++l) {
+        const std::size_t index = static_cast<std::size_t>(l);
+        const KnotVector& knot_vector = basis_.bspline(l).knot_vector();
+        const std::span<const double> knots = knot_vector.knots();
+        const std::size_t span =
+            static_cast<std::size_t>(knot_vector.element_span(element[index]));
+
+        if (l == direction) {
+            num_points[index] = 1;
+            coordinates[index][0] = knots[span + 1];
+        }
+        else {
+            // The element starts at a = t_s with the length h = t_{s+1} - t_s
+            const double a = knots[span];
+            const double h = knots[span + 1] - a;
+            const std::vector<double>& reference = rule_points_[index];
+
+            num_points[index] = static_cast<Eigen::Index>(reference.size());
+
+            // Loop over the points q of the rule, each at u_q = a + h x_q
+            for (std::size_t q = 0; q < reference.size(); ++q) {
+                coordinates[index][q] = a + h * reference[q];
+            }
+        }
+    }
+
+    if constexpr (d == 1) {
+        points.resize(1, 1);
+        points(0, 0) = coordinates[0][0];
+    }
+    else if constexpr (d == 2) {
+        const Eigen::Index n_0 = num_points[0], n_1 = num_points[1];
+
+        points.resize(2, n_0 * n_1);
+
+        Eigen::Index q = 0;
+
+        // Loop over the points q_1 of direction 1
+        for (Eigen::Index q_1 = 0; q_1 < n_1; ++q_1) {
+            // Loop over the points q_0 of direction 0
+            for (Eigen::Index q_0 = 0; q_0 < n_0; ++q_0) {
+                points(0, q) = coordinates[0][static_cast<std::size_t>(q_0)];
+                points(1, q) = coordinates[1][static_cast<std::size_t>(q_1)];
+                ++q;
+            }
+        }
+    }
+    else {
+        const Eigen::Index n_0 = num_points[0], n_1 = num_points[1];
+        const Eigen::Index n_2 = num_points[2];
+
+        points.resize(3, n_0 * n_1 * n_2);
+
+        Eigen::Index q = 0;
+
+        // Loop over the points q_2 of direction 2
+        for (Eigen::Index q_2 = 0; q_2 < n_2; ++q_2) {
+            // Loop over the points q_1 of direction 1
+            for (Eigen::Index q_1 = 0; q_1 < n_1; ++q_1) {
+                // Loop over the points q_0 of direction 0
+                for (Eigen::Index q_0 = 0; q_0 < n_0; ++q_0) {
+                    points(0, q) =
+                        coordinates[0][static_cast<std::size_t>(q_0)];
+                    points(1, q) =
+                        coordinates[1][static_cast<std::size_t>(q_1)];
+                    points(2, q) =
+                        coordinates[2][static_cast<std::size_t>(q_2)];
+                    ++q;
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::mean_along(int normal,
+                                             int element,
+                                             int order,
+                                             double share_before,
+                                             double share_after,
+                                             Eigen::MatrixXd& column) const
+{
+    const std::size_t k = static_cast<std::size_t>(normal);
+    const KnotVector& knot_vector = basis_.bspline(normal).knot_vector();
+    const Eigen::Index num_active = knot_vector.num_active();
+
+    // The element after a knot of multiplicity m has m functions that the
+    // one before has not: the face has p_k + 1 + m along its normal, those
+    // of the element before first and those of the element after last
+    const Eigen::Index multiplicity = knot_vector.first_active(element + 1)
+                                      - knot_vector.first_active(element);
+
+    column.setZero(num_active + multiplicity, 1);
+    column.col(0).head(num_active) +=
+        share_before * before_[k].factor_on(element, order).col(0);
+    column.col(0).tail(num_active) +=
+        share_after * after_[k].factor_on(element + 1, order).col(0);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+Eigen::Map<const Eigen::MatrixXd> SkeletonNitscheCondition<d>::factor_on(
+    int direction,
+    int normal,
+    int element,
+    int order,
+    const Eigen::MatrixXd& column) const noexcept
+{
+    // Along the normal, the mean at the knot of the functions of the face
+    if (direction == normal) {
+        return {column.data(), column.rows(), 1};
+    }
+
+    // Along the face, the functions of its element at the points of the
+    // rule
+    return at_points_[static_cast<std::size_t>(direction)].factor_on(element,
+                                                                     order);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::tabulate_on(
+    int direction,
+    const MultiIndex& element,
+    const std::array<double, 2>& shares,
+    Workspace& workspace) const
+{
+    const std::size_t k = static_cast<std::size_t>(direction);
+    const int e_k = element[k];
+    Eigen::MatrixXd& column = workspace.column;
+
+    // T_N: the mean of the functions, whose two sides differ in the factor
+    // along the normal alone, which takes their shares
+    mean_along(direction, e_k, 0, shares[0], shares[1], column);
+
+    if constexpr (d == 1) {
+        kronecker_product<1>({factor_on(0, direction, element[0], 0, column)},
+                             workspace.functions);
+    }
+    else if constexpr (d == 2) {
+        kronecker_product<2>({factor_on(0, direction, element[0], 0, column),
+                              factor_on(1, direction, element[1], 0, column)},
+                             workspace.functions);
+    }
+    else {
+        kronecker_product<3>({factor_on(0, direction, element[0], 0, column),
+                              factor_on(1, direction, element[1], 0, column),
+                              factor_on(2, direction, element[2], 0, column)},
+                             workspace.functions);
+    }
+
+    const std::vector<FluxTerm<d>>& normal_flux = flux_[k];
+
+    // T_F: the mean of the flux along the normal, term by term, each with
+    // its constant in the factor along the normal. Loop over the terms t
+    for (std::size_t t = 0; t < normal_flux.size(); ++t) {
+        const std::array<int, d>& gamma = normal_flux[t].orders;
+        const double c = normal_flux[t].constant;
+
+        mean_along(direction, e_k, gamma[k], c * shares[0], c * shares[1],
+                   column);
+
+        // The first term is written to the table and the others are added
+        if constexpr (d == 1) {
+            const FactorViews<1> factors{
+                factor_on(0, direction, element[0], gamma[0], column)};
+
+            if (t == 0) {
+                kronecker_product<1>(factors, workspace.flux);
+            }
+            else {
+                add_kronecker_product<1>(factors, workspace.flux);
+            }
+        }
+        else if constexpr (d == 2) {
+            const FactorViews<2> factors{
+                factor_on(0, direction, element[0], gamma[0], column),
+                factor_on(1, direction, element[1], gamma[1], column)};
+
+            if (t == 0) {
+                kronecker_product<2>(factors, workspace.flux);
+            }
+            else {
+                add_kronecker_product<2>(factors, workspace.flux);
+            }
+        }
+        else {
+            const FactorViews<3> factors{
+                factor_on(0, direction, element[0], gamma[0], column),
+                factor_on(1, direction, element[1], gamma[1], column),
+                factor_on(2, direction, element[2], gamma[2], column)};
+
+            if (t == 0) {
+                kronecker_product<3>(factors, workspace.flux);
+            }
+            else {
+                add_kronecker_product<3>(factors, workspace.flux);
+            }
+        }
+    }
+
+    // Weights of the points of each direction of the face, h w_q on its
+    // element, and one along the normal
+    std::array<std::array<double, GaussLegendre::max_points>, d> weights;
+    std::array<Eigen::Index, d> num_points;
+
+    // Loop over the directions l
+    for (int l = 0; l < d; ++l) {
+        const std::size_t index = static_cast<std::size_t>(l);
+
+        if (l == direction) {
+            num_points[index] = 1;
+            weights[index][0] = 1.0;
+        }
+        else {
+            const KnotVector& knot_vector = basis_.bspline(l).knot_vector();
+            const std::span<const double> knots = knot_vector.knots();
+            const std::size_t span = static_cast<std::size_t>(
+                knot_vector.element_span(element[index]));
+            const double h = knots[span + 1] - knots[span];
+            const std::vector<double>& rule = rule_weights_[index];
+
+            num_points[index] = static_cast<Eigen::Index>(rule.size());
+
+            // Loop over the points q of the rule
+            for (std::size_t q = 0; q < rule.size(); ++q) {
+                weights[index][q] = h * rule[q];
+            }
+        }
+    }
+
+    // W: the weight of a point of the face is the product of those of its
+    // directions
+    Eigen::VectorXd& face_weights = workspace.weights;
+
+    if constexpr (d == 1) {
+        face_weights.resize(1);
+        face_weights[0] = weights[0][0];
+    }
+    else if constexpr (d == 2) {
+        const Eigen::Index n_0 = num_points[0], n_1 = num_points[1];
+
+        face_weights.resize(n_0 * n_1);
+
+        Eigen::Index q = 0;
+
+        // Loop over the points q_1 of direction 1
+        for (Eigen::Index q_1 = 0; q_1 < n_1; ++q_1) {
+            // Loop over the points q_0 of direction 0
+            for (Eigen::Index q_0 = 0; q_0 < n_0; ++q_0) {
+                face_weights[q] = weights[1][static_cast<std::size_t>(q_1)]
+                                  * weights[0][static_cast<std::size_t>(q_0)];
+                ++q;
+            }
+        }
+    }
+    else {
+        const Eigen::Index n_0 = num_points[0], n_1 = num_points[1];
+        const Eigen::Index n_2 = num_points[2];
+
+        face_weights.resize(n_0 * n_1 * n_2);
+
+        Eigen::Index q = 0;
+
+        // Loop over the points q_2 of direction 2
+        for (Eigen::Index q_2 = 0; q_2 < n_2; ++q_2) {
+            // Loop over the points q_1 of direction 1
+            for (Eigen::Index q_1 = 0; q_1 < n_1; ++q_1) {
+                const double weight_12 =
+                    weights[2][static_cast<std::size_t>(q_2)]
+                    * weights[1][static_cast<std::size_t>(q_1)];
+
+                // Loop over the points q_0 of direction 0
+                for (Eigen::Index q_0 = 0; q_0 < n_0; ++q_0) {
+                    face_weights[q] =
+                        weight_12 * weights[0][static_cast<std::size_t>(q_0)];
+                    ++q;
+                }
+            }
+        }
+    }
+
+    // T_F W. Loop over the points q of the face
+    for (Eigen::Index q = 0; q < face_weights.size(); ++q) {
+        workspace.flux.col(q) *= face_weights[q];
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+double SkeletonNitscheCondition<d>::inverse_length_on(
+    int normal, int element, const std::array<double, 2>& shares) const
+{
+    const KnotVector& knot_vector = basis_.bspline(normal).knot_vector();
+    const std::span<const double> knots = knot_vector.knots();
+    const std::size_t before =
+        static_cast<std::size_t>(knot_vector.element_span(element));
+    const std::size_t after =
+        static_cast<std::size_t>(knot_vector.element_span(element + 1));
+
+    // 1 / h: the mean of the inverses of the lengths of the two elements
+    // along the normal, with the shares of the mean of a quantity
+    return shares[0] / (knots[before + 1] - knots[before])
+           + shares[1] / (knots[after + 1] - knots[after]);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::matrix_from(double jump,
+                                              double penalty,
+                                              Workspace& workspace,
+                                              Eigen::MatrixXd& matrix) const
+{
+    const Eigen::MatrixXd& functions = workspace.functions;
+    const Eigen::MatrixXd& flux = workspace.flux;
+    const Eigen::Index num_points = functions.cols();
+
+    matrix.setZero(functions.rows(), functions.rows());
+
+    if (penalty > 0.0) {
+        // beta |j| / h T_N W
+        workspace.scaled.resize(functions.rows(), num_points);
+
+        // Loop over the points q of the face
+        for (Eigen::Index q = 0; q < num_points; ++q) {
+            workspace.scaled.col(q) =
+                (penalty * workspace.weights[q]) * functions.col(q);
+        }
+    }
+
+    // Loop over the blocks of points, each from its first point q, which
+    // keep the products off the heap
+    for (Eigen::Index q = 0; q < num_points; q += points_per_product_) {
+        const Eigen::Index n = std::min(points_per_product_, num_points - q);
+
+        // -j T_N W T_F^T, the consistency term
+        matrix.noalias() -= jump * functions.middleCols(q, n)
+                            * flux.middleCols(q, n).transpose();
+
+        // -theta j T_F W T_N^T, the adjoint term
+        if (theta_ != 0.0) {
+            matrix.noalias() -= (theta_ * jump) * flux.middleCols(q, n)
+                                * functions.middleCols(q, n).transpose();
+        }
+
+        // beta |j| / h T_N W T_N^T, the penalty
+        if (penalty > 0.0) {
+            matrix.noalias() += workspace.scaled.middleCols(q, n)
+                                * functions.middleCols(q, n).transpose();
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::vector_from(double jump,
+                                              double penalty,
+                                              const Eigen::MatrixXd& values,
+                                              Workspace& workspace,
+                                              Eigen::VectorXd& vector) const
+{
+    assert(values.rows() == workspace.flux.cols() && values.cols() == 1);
+
+    vector.setZero(workspace.flux.rows());
+
+    // -theta j T_F W v, the adjoint term
+    if (theta_ != 0.0) {
+        vector.noalias() -= (theta_ * jump) * (workspace.flux * values.col(0));
+    }
+
+    // beta |j| / h T_N W v, the penalty
+    if (penalty > 0.0) {
+        workspace.weighted = workspace.weights.cwiseProduct(values.col(0));
+        vector.noalias() +=
+            penalty * (workspace.functions * workspace.weighted);
+    }
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -246,7 +581,6 @@ void SkeletonNitscheCondition<d>::matrix_on(int direction,
     assert(weight_before != weight_after);
 
     const std::size_t k = static_cast<std::size_t>(direction);
-    const SkeletonBilinearForm<d>& consistency_form = consistency_forms_[k];
 
     // Jump j of the weights, and share of each side in the mean of a
     // quantity: g for the element before the face and 1 - g for the one
@@ -254,54 +588,14 @@ void SkeletonNitscheCondition<d>::matrix_on(int direction,
     const double jump = weight_before - weight_after;
     const double share_before = weight_before / (weight_before + weight_after);
     const std::array<double, 2> shares{share_before, 1.0 - share_before};
+    const double penalty =
+        penalties_[k] > 0.0
+            ? penalties_[k] * std::abs(jump)
+                  * inverse_length_on(direction, element[k], shares)
+            : 0.0;
 
-    // Coefficient of each term of the consistency form, constant on the
-    // face: j by the shares of the sides of its two functions. The terms of
-    // a term of the flux follow one another: the pairs of sides, with that
-    // of the trial function fastest
-    const Eigen::Index num_terms = consistency_form.num_terms();
-
-    workspace.consistency_coefficients.resize(num_points_[k], num_terms);
-
-    // Loop over the terms t of the form
-    for (Eigen::Index t = 0; t < num_terms; ++t) {
-        const std::size_t test_side = static_cast<std::size_t>(t % 4) / 2;
-        const std::size_t trial_side = static_cast<std::size_t>(t % 2);
-
-        workspace.consistency_coefficients.col(t).setConstant(
-            jump * shares[test_side] * shares[trial_side]);
-    }
-
-    // E + theta E^T: the adjoint term has the functions of the consistency
-    // term exchanged, and both are of one space
-    consistency_form.matrix_on(element, workspace.consistency_coefficients,
-                               workspace.tables, workspace.block);
-    matrix = workspace.block + theta_ * workspace.block.transpose();
-
-    if (penalties_[k] > 0.0) {
-        // 1 / h: the mean of the inverses of the lengths of the two elements
-        // along the normal, with the shares of the mean of a quantity
-        const std::size_t e_k =
-            static_cast<std::size_t>(element[k] - first_element_[k]);
-        const double inverse_length =
-            shares[0] / lengths_[k][e_k] + shares[1] / lengths_[k][e_k + 1];
-        const double scale = std::abs(jump) * inverse_length;
-
-        workspace.penalty_coefficients.resize(num_points_[k], 4);
-
-        // Loop over the terms t of the form: the pairs of sides
-        for (Eigen::Index t = 0; t < 4; ++t) {
-            const std::size_t test_side = static_cast<std::size_t>(t) / 2;
-            const std::size_t trial_side = static_cast<std::size_t>(t % 2);
-
-            workspace.penalty_coefficients.col(t).setConstant(
-                scale * shares[test_side] * shares[trial_side]);
-        }
-
-        penalty_forms_[k].matrix_on(element, workspace.penalty_coefficients,
-                                    workspace.tables, workspace.block);
-        matrix += workspace.block;
-    }
+    tabulate_on(direction, element, shares, workspace);
+    matrix_from(jump, penalty, workspace, matrix);
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -317,7 +611,6 @@ void SkeletonNitscheCondition<d>::vector_on(int direction,
     assert(weight_before != weight_after);
 
     const std::size_t k = static_cast<std::size_t>(direction);
-    const SkeletonLinearForm<d>& form = vector_forms_[k];
 
     // Jump j of the weights, and share of each side in the mean of a
     // quantity: g for the element before the face and 1 - g for the one
@@ -325,42 +618,14 @@ void SkeletonNitscheCondition<d>::vector_on(int direction,
     const double jump = weight_before - weight_after;
     const double share_before = weight_before / (weight_before + weight_after);
     const std::array<double, 2> shares{share_before, 1.0 - share_before};
+    const double penalty =
+        penalties_[k] > 0.0
+            ? penalties_[k] * std::abs(jump)
+                  * inverse_length_on(direction, element[k], shares)
+            : 0.0;
 
-    // The source of each term is its factor by the values
-    workspace.sources.resize(values.rows(), form.num_terms());
-
-    Eigen::Index t = 0;
-
-    // -theta j <{{F(N)}}, v>: the two sides of each term of the flux
-    if (theta_ != 0.0) {
-        // Loop over the terms of the flux, by their constants
-        for (const double constant : flux_constants_[k]) {
-            // Loop over the sides of the test function
-            for (const double share : shares) {
-                workspace.sources.col(t) =
-                    (-theta_ * jump * constant * share) * values.col(0);
-                ++t;
-            }
-        }
-    }
-
-    // beta |j| / h <{{N}}, v>: the two sides of the test function
-    if (penalties_[k] > 0.0) {
-        // 1 / h: the mean of the inverses of the lengths of the two elements
-        // along the normal, with the shares of the mean of a quantity
-        const std::size_t e_k =
-            static_cast<std::size_t>(element[k] - first_element_[k]);
-        const double inverse_length =
-            shares[0] / lengths_[k][e_k] + shares[1] / lengths_[k][e_k + 1];
-        const double scale = penalties_[k] * std::abs(jump) * inverse_length;
-
-        for (const double share : shares) {
-            workspace.sources.col(t) = (scale * share) * values.col(0);
-            ++t;
-        }
-    }
-
-    form.vector_on(element, workspace.sources, workspace.vectors, vector);
+    tabulate_on(direction, element, shares, workspace);
+    vector_from(jump, penalty, values, workspace, vector);
 }
 
 template class SkeletonNitscheCondition<1>;

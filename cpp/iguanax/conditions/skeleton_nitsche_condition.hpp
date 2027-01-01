@@ -11,9 +11,9 @@
 
 #include <Eigen/Core>
 
+#include "iguanax/basis/bspline_table.hpp"
+#include "iguanax/basis/tensor_bspline.hpp"
 #include "iguanax/conditions/flux.hpp"
-#include "iguanax/forms/skeleton_bilinear_form.hpp"
-#include "iguanax/forms/skeleton_linear_form.hpp"
 #include "iguanax/quadrature/quadrature.hpp"
 #include "iguanax/spaces/function_space.hpp"
 
@@ -53,15 +53,7 @@ namespace iguanax
  *     -theta j <{{F(N)}}, v> + beta |j| / h <{{N}}, v>
  *
  * integrated on the face: the consistency term, which integration by parts
- * leaves there, the adjoint term and the penalty. Both functions are of one
- * space, so the adjoint term is theta times the transpose of the matrix E
- * of the consistency term, and the matrix of a face is
- *
- *     E + theta E^T + J
- *
- * with J that of the penalty. A mean is the sum of the terms of its two
- * sides, so E takes four products of matrices per term of the flux, and J
- * four
+ * leaves there, the adjoint term and the penalty
  *
  * The factor theta of the adjoint term, from -1 to 1, chooses the method as
  * in NitscheCondition: 1 the symmetric one, -1 the skew-symmetric one and 0
@@ -73,6 +65,14 @@ namespace iguanax
  * h_b and h_a along the normal of the element before and of the one after:
  * the inverse of h is the mean of the inverses of the two lengths. With
  * chi = 0 there is no penalty, which only theta = -1 allows
+ *
+ * A mean is one table over the functions of the face, those of its two
+ * elements: the two sides differ in the factor along the normal alone,
+ * which takes the shares g and 1 - g. So a face takes the tables T_N of
+ * the means of its functions at its points and T_F of those of their
+ * flux, and with the weights W of the points its matrix is
+ *
+ *     -j T_N W T_F^T - theta j T_F W T_N^T + beta |j| / h T_N W T_N^T
  *
  * With weights one and zero the condition is NitscheCondition on the face
  * of the element of weight one, term by term: the jump is one in absolute
@@ -93,8 +93,8 @@ namespace iguanax
  * the points of the faces, and the flux has constant coefficients
  *
  * Rank-local: a rank builds it for the faces of a space that belong to it,
- * those after its own elements, without communicating. It keeps nothing of
- * the space
+ * those after its own elements, without communicating. It keeps a copy of
+ * the basis of the space, and nothing else of it
  *
  * @tparam d Number of parametric directions, from 1 to 3
  */
@@ -111,30 +111,31 @@ public:
      */
     struct Workspace
     {
-        /// @brief Scratch memory of the forms of the matrix
-        std::array<Eigen::MatrixXd, 3> tables;
+        /// @brief Table T_N of the means of the functions of a face at its
+        ///        points, of size (num_functions,num_points)
+        Eigen::MatrixXd functions;
 
-        /// @brief Matrix of one form on a face
-        Eigen::MatrixXd block;
+        /// @brief Table T_F W of the means of the flux of those functions,
+        ///        by the weights of the points, of the same size
+        Eigen::MatrixXd flux;
 
-        /// @brief Coefficients of the terms of the consistency form at the
-        ///        points of a face, of size (num_points,num_terms)
-        Eigen::MatrixXd consistency_coefficients;
+        /// @brief A table by the weights of the points
+        Eigen::MatrixXd scaled;
 
-        /// @brief Coefficients of the terms of the penalty form at the
-        ///        points of a face, of size (num_points,4)
-        Eigen::MatrixXd penalty_coefficients;
+        /// @brief Factor along the normal of a table at the points of a
+        ///        face: the mean of the functions of the face along the
+        ///        normal at the knot, a column
+        Eigen::MatrixXd column;
 
-        /// @brief Sources of the terms of the vector at the points of a
-        ///        face, of size (num_points,num_terms)
-        Eigen::MatrixXd sources;
+        /// @brief Weights W of the points of a face
+        Eigen::VectorXd weights;
 
-        /// @brief Scratch memory of the form of the vector
-        std::array<Eigen::VectorXd, 2> vectors;
+        /// @brief Values to impose by the weights of the points
+        Eigen::VectorXd weighted;
     };
 
     /**
-     * @brief Tabulates the terms of the method for a space, on the faces
+     * @brief Tabulates the functions of a space at the points of the faces
      *        normal to every direction that belong to the calling rank
      *
      * @param space Space of the test and the trial functions
@@ -248,44 +249,139 @@ public:
                    Eigen::VectorXd& vector) const;
 
 private:
+    /**
+     * @brief Mean along the normal of a face of a derivative of the
+     *        functions of the face, at its knot: a column over those
+     *        functions along the normal, with the shares of the two sides
+     *
+     * @param normal Direction k normal to the face
+     * @param element Element before the face along the normal
+     * @param order Order of the derivative along the normal
+     * @param share_before Share of the element before the face
+     * @param share_after Share of the element after the face
+     * @param column Column of p_k + 1 + m entries, with the multiplicity m
+     *        of the knot. It is resized when needed
+     */
+    void mean_along(int normal,
+                    int element,
+                    int order,
+                    double share_before,
+                    double share_after,
+                    Eigen::MatrixXd& column) const;
+
+    /**
+     * @brief Factor of a direction in a table at the points of a face:
+     *        along the normal a column over the functions of the face, and
+     *        along any other direction the functions of the element at its
+     *        points
+     *
+     * @param direction Direction l of the factor
+     * @param normal Direction k normal to the face
+     * @param element Element of the face along direction l
+     * @param order Order of the derivative along direction l
+     * @param column Factor along the normal
+     * @return View of the factor, valid while the condition and the column
+     *         live
+     */
+    Eigen::Map<const Eigen::MatrixXd> factor_on(
+        int direction,
+        int normal,
+        int element,
+        int order,
+        const Eigen::MatrixXd& column) const noexcept;
+
+    /**
+     * @brief Fills the tables of a face at its points: T_N of the means of
+     *        its functions, T_F W of those of their flux by the weights of
+     *        the points, and those weights
+     *
+     * @param direction Direction k normal to the face
+     * @param element Index in each direction of the element before the face
+     * @param shares Shares g and 1 - g of the two sides
+     * @param workspace Scratch memory, which receives them
+     */
+    void tabulate_on(int direction,
+                     const MultiIndex& element,
+                     const std::array<double, 2>& shares,
+                     Workspace& workspace) const;
+
+    /**
+     * @brief Mean of the inverses of the lengths along the normal of the
+     *        two elements of a face, 1 / h
+     *
+     * @param normal Direction k normal to the face
+     * @param element Element before the face along the normal
+     * @param shares Shares g and 1 - g of the two sides
+     */
+    double inverse_length_on(int normal,
+                             int element,
+                             const std::array<double, 2>& shares) const;
+
+    /**
+     * @brief Matrix of a face from its tables
+     *
+     * @param jump Jump j of the weights
+     * @param penalty Factor beta |j| / h of the penalty, zero without one
+     * @param workspace Scratch memory, with the tables of tabulate_on()
+     * @param matrix Matrix of the face, resized when needed
+     */
+    void matrix_from(double jump,
+                     double penalty,
+                     Workspace& workspace,
+                     Eigen::MatrixXd& matrix) const;
+
+    /**
+     * @brief Vector of a face from its tables
+     *
+     * @param jump Jump j of the weights
+     * @param penalty Factor beta |j| / h of the penalty, zero without one
+     * @param values Values to impose, of size (num_points,1)
+     * @param workspace Scratch memory, with the tables of tabulate_on()
+     * @param vector Vector of the face, resized when needed
+     */
+    void vector_from(double jump,
+                     double penalty,
+                     const Eigen::MatrixXd& values,
+                     Workspace& workspace,
+                     Eigen::VectorXd& vector) const;
+
     /// @brief Factor theta of the adjoint term. It is the first member, so
     ///        that the arguments are checked before anything is tabulated
     double theta_;
+
+    /// @brief Basis of the space, for the knots of its directions
+    TensorBSpline<d> basis_;
+
+    /// @brief Flux of the formulation
+    Flux<d> flux_;
 
     /// @brief Constant beta = chi (p_k + 1)^2 of the penalty on the faces
     ///        normal to each direction k, zero without a penalty
     std::array<double, d> penalties_;
 
-    /// @brief Number of points of a face normal to each direction
-    std::array<Eigen::Index, d> num_points_;
+    /// @brief Points of the rule of each direction, on [0, 1]
+    std::array<std::vector<double>, d> rule_points_;
 
-    /// @brief Constant c_j of each term of the component of the flux along
-    ///        each direction
-    std::array<std::vector<double>, d> flux_constants_;
+    /// @brief Weights of the rule of each direction
+    std::array<std::vector<double>, d> rule_weights_;
 
-    /// @brief First element of the calling rank in each direction
-    MultiIndex first_element_;
+    /// @brief Functions of each direction and their derivatives, up to the
+    ///        largest order of the flux along it, at the points of the rule
+    ///        on the elements of the calling rank
+    std::vector<BSplineTable> at_points_;
 
-    /// @brief Length along each direction k of the elements that the rank
-    ///        reads along it: its own, and the one after the last of them
-    ///        where the grid goes on
-    std::array<std::vector<double>, d> lengths_;
+    /// @brief The same at the end of each element of the rank that has an
+    ///        element after it along the direction: the knot of the face
+    ///        between the two, from the element before
+    std::vector<BSplineTable> before_;
 
-    /// @brief Form of the consistency term on the faces normal to each
-    ///        direction, whose matrix is E: for each term of the flux, the
-    ///        four pairs of sides of the two functions
-    std::vector<SkeletonBilinearForm<d>> consistency_forms_;
+    /// @brief The same at the start of the element after each of those:
+    ///        the knot of the face, from the element after
+    std::vector<BSplineTable> after_;
 
-    /// @brief Form of the penalty on the faces normal to each direction,
-    ///        whose matrix is J, if there is a penalty: the four pairs of
-    ///        sides of the two functions
-    std::vector<SkeletonBilinearForm<d>> penalty_forms_;
-
-    /// @brief Form of the vector on the faces normal to each direction:
-    ///        the two sides of each term of the flux, for the adjoint term,
-    ///        unless theta is zero, and then the two sides of the test
-    ///        function, for the penalty, if there is one
-    std::vector<SkeletonLinearForm<d>> vector_forms_;
+    /// @brief Number of points that one product of the tables takes: few
+    ///        enough for it to keep its scratch memory on the stack
+    Eigen::Index points_per_product_;
 };
 
 extern template class SkeletonNitscheCondition<1>;
