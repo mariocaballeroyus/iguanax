@@ -38,6 +38,7 @@
 #include "iguanax/spaces/function_space.hpp"
 #include "iguanax/spaces/mixed_function_space.hpp"
 #include "iguanax/tensor/global_index.hpp"
+#include "iguanax/tensor/khatri_rao_product.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
 #include "iguanax/tensor/sum_factorization.hpp"
 

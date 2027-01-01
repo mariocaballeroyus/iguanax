@@ -26,6 +26,7 @@ add_library(iguanax
     spaces/function_space.cpp
     spaces/mixed_function_space.cpp
     tensor/global_index.cpp
+    tensor/khatri_rao_product.cpp
     tensor/kronecker_product.cpp
     tensor/sum_factorization.cpp)
 
