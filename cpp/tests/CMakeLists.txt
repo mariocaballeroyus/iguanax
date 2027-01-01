@@ -2,6 +2,7 @@ add_executable(iguanax_tests
     main.cpp
     assembly/test_assemble.cpp
     assembly/test_darcy.cpp
+    assembly/test_ghost_penalty.cpp
     assembly/test_skeleton.cpp
     assembly/test_skeleton_nitsche.cpp
     assembly/test_stokes.cpp
