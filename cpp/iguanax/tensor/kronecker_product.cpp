@@ -171,7 +171,7 @@ void kronecker_product(const FactorViews<d>& factors, Eigen::MatrixXd& product)
         }
     }
     else {
-        // From 2 to 4 rows of F_0 and of F_1, the numbers of rows are fixed at
+        // From 2 to 5 rows of F_0 and of F_1, the numbers of rows are fixed at
         // compile time
         switch (factors[0].rows()) {
         case 2:
@@ -182,6 +182,8 @@ void kronecker_product(const FactorViews<d>& factors, Eigen::MatrixXd& product)
                 return three_factors<2, 3>(factors, product);
             case 4:
                 return three_factors<2, 4>(factors, product);
+            case 5:
+                return three_factors<2, 5>(factors, product);
             }
             break;
         case 3:
@@ -192,6 +194,8 @@ void kronecker_product(const FactorViews<d>& factors, Eigen::MatrixXd& product)
                 return three_factors<3, 3>(factors, product);
             case 4:
                 return three_factors<3, 4>(factors, product);
+            case 5:
+                return three_factors<3, 5>(factors, product);
             }
             break;
         case 4:
@@ -202,6 +206,20 @@ void kronecker_product(const FactorViews<d>& factors, Eigen::MatrixXd& product)
                 return three_factors<4, 3>(factors, product);
             case 4:
                 return three_factors<4, 4>(factors, product);
+            case 5:
+                return three_factors<4, 5>(factors, product);
+            }
+            break;
+        case 5:
+            switch (factors[1].rows()) {
+            case 2:
+                return three_factors<5, 2>(factors, product);
+            case 3:
+                return three_factors<5, 3>(factors, product);
+            case 4:
+                return three_factors<5, 4>(factors, product);
+            case 5:
+                return three_factors<5, 5>(factors, product);
             }
             break;
         }
