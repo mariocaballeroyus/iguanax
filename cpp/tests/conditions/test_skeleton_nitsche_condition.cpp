@@ -278,16 +278,18 @@ std::size_t natural_index(const std::array<KnotVector, d>& knots,
 ///        its sides and its constant. Each is relative to the largest entry
 ///        of its face when that exceeds one. The weights of a face are a
 ///        pair of the tests, chosen by the place of its element in the
-///        grid, from a first pair on
+///        grid, from a first pair on. The rule is that of the tests, unless
+///        another is given
 template<int d>
-std::array<double, 2> largest_errors(const FunctionSpace<d>& space,
-                                     const std::array<KnotVector, d>& knots,
-                                     const Flux<d>& flux,
-                                     double theta,
-                                     double chi,
-                                     std::size_t first_pair)
+std::array<double, 2> largest_errors(
+    const FunctionSpace<d>& space,
+    const std::array<KnotVector, d>& knots,
+    const Flux<d>& flux,
+    double theta,
+    double chi,
+    std::size_t first_pair,
+    const Quadrature<d>& quadrature = quadrature_of<d>())
 {
-    const Quadrature<d> quadrature = quadrature_of<d>();
     const SkeletonNitscheCondition<d> condition(space, quadrature, flux, theta,
                                                 chi);
 
@@ -744,6 +746,51 @@ TEST_CASE("The matrix and the vector of a face between two elements of other "
             REQUIRE(on_every_rank(errors[1] <= tolerance));
         }
     }
+}
+
+TEST_CASE("The matrix and the vector of a face between two elements with more "
+          "points than one product of its tables takes are the terms of the "
+          "method",
+          "[skeleton_nitsche_condition]")
+{
+    // Degree 3 in three directions, on two elements along the normal that a
+    // discontinuity separates, with 12 points per direction: 128 functions
+    // and 144 points on a face. A product of the tables takes fewer points
+    // than that at once, so that it needs no allocation, and the face takes
+    // two of them
+    const int k = GENERATE(0, 1, 2);
+    CAPTURE(k);
+
+    std::array<std::vector<double>, 3> breakpoints{
+        std::vector<double>{0.0, 1.3}, std::vector<double>{-0.5, 0.25},
+        std::vector<double>{2.0, 2.5}};
+    breakpoints[k].push_back(breakpoints[k].back() + 0.75);
+
+    std::array<std::vector<int>, 3> multiplicities;
+    multiplicities[k] = {4};
+
+    const std::array<KnotVector, 3> knots{
+        basis_over(3, breakpoints[0], multiplicities[0]).knot_vector(),
+        basis_over(3, breakpoints[1], multiplicities[1]).knot_vector(),
+        basis_over(3, breakpoints[2], multiplicities[2]).knot_vector()};
+    const FunctionSpace<3> space = space_of<3>(knots);
+    const GaussLegendre rule(12);
+    const Quadrature<3> quadrature({rule, rule, rule});
+
+    // The premise: one product takes fewer points than a face has
+    REQUIRE(
+        static_cast<Eigen::Index>(EIGEN_STACK_ALLOCATION_LIMIT / sizeof(double))
+            / 128
+        < 144);
+
+    // The symmetric method, whose three terms each take the two products,
+    // with fractions for weights
+    const std::array<double, 2> errors =
+        largest_errors<3>(space, knots, gradient<3>(), 1.0, 3.0, 2, quadrature);
+
+    CAPTURE(errors[0], errors[1]);
+    REQUIRE(on_every_rank(errors[0] <= tolerance));
+    REQUIRE(on_every_rank(errors[1] <= tolerance));
 }
 
 TEST_CASE("With weights one and zero, the condition between two elements is "
