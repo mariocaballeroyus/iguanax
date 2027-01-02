@@ -52,6 +52,7 @@ using iguanax::GaussLegendre;
 using iguanax::global_index;
 using iguanax::KnotVector;
 using iguanax::Matrix;
+using iguanax::MatrixBlock;
 using iguanax::Pattern;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
@@ -63,6 +64,7 @@ using iguanax::SkeletonLinearTerm;
 using iguanax::SkeletonNitscheCondition;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
+using iguanax::VectorBlock;
 
 namespace
 {
@@ -724,6 +726,222 @@ std::array<double, 3> added_with_equal_weights(
     return {norm, vector_norm, on_every_rank(!evaluated) ? 0.0 : 1.0};
 }
 
+/// @brief Closest points of the tests to some points: each moved along every
+///        direction by a smooth function of its coordinates, to either side
+void moved_from(const Eigen::MatrixXd& points, Eigen::MatrixXd& closest)
+{
+    // Loop over the points q
+    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+        double sum = 0.0;
+
+        // Loop over the directions k, for a sum of the coordinates
+        for (Eigen::Index k = 0; k < points.rows(); ++k) {
+            sum += static_cast<double>(k + 1) * points(k, q);
+        }
+
+        // Loop over the directions k, each moved on its own
+        for (Eigen::Index k = 0; k < points.rows(); ++k) {
+            closest(k, q) =
+                points(k, q)
+                + 0.4
+                      * std::sin(2.0 * sum + 0.7 * static_cast<double>(k)
+                                 + 0.3);
+        }
+    }
+}
+
+/// @brief What the assemblies of a condition with its values at the closest
+///        points give against its faces added here one by one, each with
+///        the closest points of its own points and the data there: the
+///        differences of the matrix and of the vector, relative to their
+///        norms, those norms, and whether on every rank the closest points
+///        were asked once per face where the weights differ for the matrix,
+///        and they and the data once for the vector, as one or zero
+template<int d>
+std::array<double, 5> shifted_assembly_errors(
+    const CartesianPartition<d>& elements,
+    const Flux<d>& flux,
+    double theta,
+    double chi)
+{
+    const std::array<KnotVector, d> knots = knots_of<d>(test_bases());
+    const FunctionSpace<d> space(knots, elements);
+    const Quadrature<d> quadrature = quadrature_of<d>();
+    const ElementWeights<d> weights(
+        elements, owned_weights<d>(elements, scattered_weight<d>));
+    const std::span<const double> weight_of = weights.values();
+
+    const SkeletonNitscheCondition<d> condition(space, quadrature, flux, theta,
+                                                chi);
+
+    Matrix matrix(space, space, Pattern::faces);
+    Matrix expected(space, space, Pattern::faces);
+    Vector vector(space.index_map());
+    Vector expected_vector(space.index_map());
+
+    // Calls of the closest points for the matrix, of them for the vector
+    // and of the data
+    std::array<int, 3> num_calls{0, 0, 0};
+
+    assemble(
+        condition, space,
+        [&num_calls](const Eigen::MatrixXd& points, Eigen::MatrixXd& closest) {
+            ++num_calls[0];
+            moved_from(points, closest);
+        },
+        weights, matrix);
+    assemble(
+        condition, space,
+        [&num_calls](const Eigen::MatrixXd& points, Eigen::MatrixXd& closest) {
+            ++num_calls[1];
+            moved_from(points, closest);
+        },
+        [&num_calls](const Eigen::MatrixXd& points, Eigen::MatrixXd& values) {
+            ++num_calls[2];
+            imposed_at(points, values);
+        },
+        weights, vector);
+
+    MatrixBlock block = expected;
+    VectorBlock vector_block = expected_vector;
+
+    typename SkeletonNitscheCondition<d>::Workspace workspace;
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd closest;
+    Eigen::MatrixXd values;
+    Eigen::MatrixXd face_matrix;
+    Eigen::VectorXd face_vector;
+    std::vector<std::int32_t> dofs;
+
+    const auto [begin, end] = elements.owned_box();
+    int num_faces = 0;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        const typename CartesianPartition<d>::Box box =
+            elements.owned_box_before(k);
+        int count = 1;
+
+        // Loop over the directions l, for the number of faces of the rank
+        for (int l = 0; l < d; ++l) {
+            count *= box.end[l] - box.begin[l];
+        }
+
+        // Loop over the faces n of the rank normal to direction k
+        for (int n = 0; n < count; ++n) {
+            // The element before the face, and its number among those of
+            // the rank, which are numbered as their box with direction 0
+            // fastest
+            std::array<int, d> element;
+            std::int32_t e = 0;
+            std::int32_t stride = 1;
+            int rest = n;
+
+            // Loop over the directions l, direction 0 fastest
+            for (int l = 0; l < d; ++l) {
+                const int width = box.end[l] - box.begin[l];
+
+                element[l] = box.begin[l] + rest % width;
+                rest /= width;
+                e += stride * (element[l] - begin[l]);
+                stride *= end[l] - begin[l];
+            }
+
+            const double before = weight_of[static_cast<std::size_t>(e)];
+            const double after =
+                weight_of[static_cast<std::size_t>(elements.after(e, k))];
+
+            if (before == after) {
+                continue;
+            }
+
+            ++num_faces;
+
+            condition.points_on(k, element, points);
+            closest.resize(points.rows(), points.cols());
+            moved_from(points, closest);
+            values.resize(points.cols(), 1);
+            imposed_at(closest, values);
+
+            condition.matrix_on(k, element, before, after, closest, workspace,
+                                face_matrix);
+            condition.vector_on(k, element, before, after, closest, values,
+                                workspace, face_vector);
+            space.dofs_across(e, k, dofs);
+            block.add(dofs, dofs, face_matrix);
+            vector_block.add(dofs, face_vector);
+        }
+    }
+
+    matrix.finalize();
+    vector.finalize();
+    expected.finalize();
+    expected_vector.finalize();
+
+    PetscReal norm = 0.0;
+    PetscReal error = 0.0;
+    PetscReal vector_norm = 0.0;
+    PetscReal vector_error = 0.0;
+    check(MatNorm(expected.mat(), NORM_FROBENIUS, &norm));
+    check(MatAXPY(matrix.mat(), -1.0, expected.mat(), SAME_NONZERO_PATTERN));
+    check(MatNorm(matrix.mat(), NORM_FROBENIUS, &error));
+    check(VecNorm(expected_vector.vec(), NORM_2, &vector_norm));
+    check(VecAXPY(vector.vec(), -1.0, expected_vector.vec()));
+    check(VecNorm(vector.vec(), NORM_2, &vector_error));
+
+    const bool asked_once =
+        on_every_rank(num_calls[0] == num_faces && num_calls[1] == num_faces
+                      && num_calls[2] == num_faces);
+
+    return {error / norm, vector_error / vector_norm, norm, vector_norm,
+            asked_once ? 1.0 : 0.0};
+}
+
+/// @brief What a condition with its values at the closest points adds where
+///        every element has the same weight: the norms of its matrix and of
+///        its vector, and whether a rank asked for closest points or for
+///        data, as one or zero
+template<int d>
+std::array<double, 3> shifted_added_with_equal_weights(
+    const CartesianPartition<d>& elements, double weight)
+{
+    const std::array<KnotVector, d> knots = knots_of<d>(test_bases());
+    const FunctionSpace<d> space(knots, elements);
+    const SkeletonNitscheCondition<d> condition(space, quadrature_of<d>(),
+                                                tensor_flux<d>(), 1.0, 2.0);
+    const ElementWeights<d> weights(
+        elements, std::vector<double>(
+                      static_cast<std::size_t>(elements.num_owned()), weight));
+
+    Matrix matrix(space, space, Pattern::faces);
+    Vector vector(space.index_map());
+    bool asked = false;
+
+    const auto closest = [&asked](const Eigen::MatrixXd& points,
+                                  Eigen::MatrixXd& moved) {
+        asked = true;
+        moved = points;
+    };
+
+    assemble(condition, space, closest, weights, matrix);
+    assemble(
+        condition, space, closest,
+        [&asked](const Eigen::MatrixXd&, Eigen::MatrixXd& values) {
+            asked = true;
+            values.setOnes();
+        },
+        weights, vector);
+    matrix.finalize();
+    vector.finalize();
+
+    PetscReal norm = 1.0;
+    PetscReal vector_norm = 1.0;
+    check(MatNorm(matrix.mat(), NORM_FROBENIUS, &norm));
+    check(VecNorm(vector.vec(), NORM_2, &vector_norm));
+
+    return {norm, vector_norm, on_every_rank(!asked) ? 0.0 : 1.0};
+}
+
 } // namespace
 
 TEST_CASE("A condition assembled on the faces where the weights of two "
@@ -1071,6 +1289,220 @@ TEST_CASE("With every weight multiplied by a small power of two, a condition "
     REQUIRE(vector_difference == 0.0);
 }
 
+TEST_CASE("A condition assembled with its values at the closest points is "
+          "its faces where the weights differ, each with the closest points "
+          "of its own points and the data at them",
+          "[skeleton_nitsche]")
+{
+    const int size = num_ranks();
+
+    // The skew-symmetric method without a penalty, the symmetric one, and
+    // one between the incomplete and the symmetric
+    const std::array<std::array<double, 2>, 3> methods{
+        {{-1.0, 0.0}, {1.0, 3.0}, {0.5, 2.0}}};
+
+    SECTION("In one direction")
+    {
+        if (size > 5) {
+            SKIP("Written for at most 5 ranks");
+        }
+
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+
+        for (const std::array<double, 2>& method : methods) {
+            const std::array<double, 5> errors = shifted_assembly_errors<1>(
+                elements, tensor_flux<1>(), method[0], method[1]);
+
+            CAPTURE(method[0], method[1], errors[0], errors[1]);
+            REQUIRE(errors[2] > 1.0);
+            REQUIRE(errors[3] > 0.1);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+            REQUIRE(errors[4] == 1.0);
+        }
+    }
+
+    SECTION("In two directions")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<2> elements(MPI_COMM_WORLD, {5, 3},
+                                             grids_2d.at(size));
+
+        for (const std::array<double, 2>& method : methods) {
+            const std::array<double, 5> errors = shifted_assembly_errors<2>(
+                elements, tensor_flux<2>(), method[0], method[1]);
+
+            CAPTURE(method[0], method[1], errors[0], errors[1]);
+            REQUIRE(errors[2] > 1.0);
+            REQUIRE(errors[3] > 0.1);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+            REQUIRE(errors[4] == 1.0);
+        }
+    }
+
+    SECTION("In three directions")
+    {
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+
+        for (const std::array<double, 2>& method : methods) {
+            const std::array<double, 5> errors = shifted_assembly_errors<3>(
+                elements, tensor_flux<3>(), method[0], method[1]);
+
+            CAPTURE(method[0], method[1], errors[0], errors[1]);
+            REQUIRE(errors[2] > 1.0);
+            REQUIRE(errors[3] > 0.1);
+            REQUIRE(errors[0] <= tolerance);
+            REQUIRE(errors[1] <= tolerance);
+            REQUIRE(errors[4] == 1.0);
+        }
+    }
+
+    SECTION("In two directions, on a communicator with the same ranks in the "
+            "opposite order")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // The box of a rank is that of its rank in the communicator of the
+        // partition, not in that of the world
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+
+        MPI_Comm reversed = MPI_COMM_NULL;
+        MPI_Comm_split(MPI_COMM_WORLD, 0, size - 1 - rank, &reversed);
+
+        std::array<double, 5> errors{};
+
+        {
+            const CartesianPartition<2> elements(reversed, {5, 3},
+                                                 grids_2d.at(size));
+
+            errors = shifted_assembly_errors<2>(elements, tensor_flux<2>(),
+                                                -1.0, 0.0);
+        }
+
+        MPI_Comm_free(&reversed);
+
+        CAPTURE(errors[0], errors[1]);
+        REQUIRE(errors[2] > 1.0);
+        REQUIRE(errors[3] > 0.1);
+        REQUIRE(errors[0] <= tolerance);
+        REQUIRE(errors[1] <= tolerance);
+        REQUIRE(errors[4] == 1.0);
+    }
+}
+
+TEST_CASE("With the closest points at the points of the faces, a condition "
+          "assembled with them is the one with its values at those points",
+          "[skeleton_nitsche]")
+{
+    const int size = num_ranks();
+
+    if (!grids_3d.contains(size)) {
+        SKIP("Written for 1 to 4 and for 8 ranks");
+    }
+
+    const std::array<KnotVector, 3> knots = knots_of<3>(test_bases());
+    const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                         grids_3d.at(size));
+    const FunctionSpace<3> space(knots, elements);
+    const SkeletonNitscheCondition<3> condition(space, quadrature_of<3>(),
+                                                tensor_flux<3>(), 0.5, 2.0);
+    const ElementWeights<3> weights(
+        elements, owned_weights<3>(elements, scattered_weight<3>));
+
+    const auto same = [](const Eigen::MatrixXd& points,
+                         Eigen::MatrixXd& closest) { closest = points; };
+    const auto imposed = [](const Eigen::MatrixXd& points,
+                            Eigen::MatrixXd& values) {
+        imposed_at(points, values);
+    };
+
+    Matrix matrix(space, space, Pattern::faces);
+    Matrix shifted(space, space, Pattern::faces);
+    Vector vector(space.index_map());
+    Vector shifted_vector(space.index_map());
+
+    assemble(condition, space, weights, matrix);
+    assemble(condition, space, same, weights, shifted);
+    assemble(condition, space, imposed, weights, vector);
+    assemble(condition, space, same, imposed, weights, shifted_vector);
+    matrix.finalize();
+    shifted.finalize();
+    vector.finalize();
+    shifted_vector.finalize();
+
+    PetscReal norm = 0.0;
+    PetscReal difference = 1.0;
+    PetscReal vector_norm = 0.0;
+    PetscReal vector_difference = 1.0;
+    check(MatNorm(matrix.mat(), NORM_FROBENIUS, &norm));
+    check(MatAXPY(shifted.mat(), -1.0, matrix.mat(), SAME_NONZERO_PATTERN));
+    check(MatNorm(shifted.mat(), NORM_FROBENIUS, &difference));
+    check(VecNorm(vector.vec(), NORM_2, &vector_norm));
+    check(VecAXPY(shifted_vector.vec(), -1.0, vector.vec()));
+    check(VecNorm(shifted_vector.vec(), NORM_2, &vector_difference));
+
+    REQUIRE(norm > 1.0);
+    REQUIRE(vector_norm > 0.1);
+    REQUIRE(difference <= tolerance * norm);
+    REQUIRE(vector_difference <= tolerance * vector_norm);
+}
+
+TEST_CASE("Where the weights of the elements are all equal, a condition with "
+          "its values at the closest points adds nothing, and neither the "
+          "closest points nor the data are asked",
+          "[skeleton_nitsche]")
+{
+    const int size = num_ranks();
+
+    // The same weight on every element: one, zero, and a fraction
+    const double weight = GENERATE(1.0, 0.0, 0.35);
+
+    CAPTURE(weight);
+
+    SECTION("In one direction")
+    {
+        if (size > 5) {
+            SKIP("Written for at most 5 ranks");
+        }
+
+        const CartesianPartition<1> elements(MPI_COMM_WORLD, {5}, {size});
+        const std::array<double, 3> added =
+            shifted_added_with_equal_weights<1>(elements, weight);
+
+        REQUIRE(added[0] == 0.0);
+        REQUIRE(added[1] == 0.0);
+        REQUIRE(added[2] == 0.0);
+    }
+
+    SECTION("In three directions")
+    {
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        const CartesianPartition<3> elements(MPI_COMM_WORLD, {5, 3, 2},
+                                             grids_3d.at(size));
+        const std::array<double, 3> added =
+            shifted_added_with_equal_weights<3>(elements, weight);
+
+        REQUIRE(added[0] == 0.0);
+        REQUIRE(added[1] == 0.0);
+        REQUIRE(added[2] == 0.0);
+    }
+}
+
 TEST_CASE("A condition between two elements is refused by a matrix that "
           "does not couple the faces, by weights of another partition, and "
           "by a block or a vector of other sizes",
@@ -1149,8 +1581,30 @@ TEST_CASE("A condition between two elements is refused by a matrix that "
     REQUIRE_THROWS_AS(assemble(condition, space, one, weights, of_other_vector),
                       std::invalid_argument);
 
+    // The same with the values at the closest points
+    const auto same = [](const Eigen::MatrixXd& points,
+                         Eigen::MatrixXd& closest) { closest = points; };
+
+    REQUIRE_THROWS_AS(assemble(condition, space, same, weights, narrow),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, space, same, of_longer, matrix),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, space, same, one, of_longer, vector),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, space, same, weights, of_other),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, space, same, weights, other_rows),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(assemble(condition, space, same, weights, other_columns),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        assemble(condition, space, same, one, weights, of_other_vector),
+        std::invalid_argument);
+
     REQUIRE_NOTHROW(assemble(condition, space, weights, matrix));
     REQUIRE_NOTHROW(assemble(condition, space, one, weights, vector));
+    REQUIRE_NOTHROW(assemble(condition, space, same, weights, matrix));
+    REQUIRE_NOTHROW(assemble(condition, space, same, one, weights, vector));
 
     matrix.finalize();
     vector.finalize();
