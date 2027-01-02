@@ -14,6 +14,7 @@ add_library(iguanax
     forms/separable_bilinear_form.cpp
     forms/skeleton_bilinear_form.cpp
     forms/skeleton_linear_form.cpp
+    geometry/closest_point_search.cpp
     geometry/faceted_boundary.cpp
     geometry/volume_fractions.cpp
     grid/cartesian_partition.cpp
