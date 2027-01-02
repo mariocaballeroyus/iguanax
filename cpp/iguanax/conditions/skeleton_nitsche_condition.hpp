@@ -23,7 +23,8 @@ namespace iguanax
 /**
  * @brief Condition that imposes values on the faces where the weights of
  *        two elements differ, by Nitsche's method, through the flux
- *        conjugate to them
+ *        conjugate to them, at the points of the faces or at the closest
+ *        points of a boundary
  *
  * A form on the elements, multiplied on each element by its weight, leaves
  * on the face between two elements, when it is integrated by parts, the
@@ -48,12 +49,20 @@ namespace iguanax
  * test functions N, the trial functions M and the values v to impose, the
  * condition adds to the matrix and to the vector of a problem
  *
- *     -j <{{N}}, {{F(M)}}> - theta j <{{F(N)}}, {{M}}>
- *         + beta |j| / h <{{N}}, {{M}}>
- *     -theta j <{{F(N)}}, v> + beta |j| / h <{{N}}, v>
+ *     -j <{{N}}, {{F(M)}}> - theta j <{{F(N)}}, {{S M}}>
+ *         + beta |j| / h <{{S N}}, {{S M}}>
+ *     -theta j <{{F(N)}}, v> + beta |j| / h <{{S N}}, v>
  *
  * integrated on the face: the consistency term, which integration by parts
- * leaves there, the adjoint term and the penalty
+ * leaves there, the adjoint term and the penalty. S shifts a function to
+ * the point where its value is imposed. Where the values are imposed at the
+ * points of the face, S M is M. Where the face does not lie on the boundary
+ * they are imposed at the closest point x of the boundary to each point of
+ * the face, and S M is there the polynomial that M is on the element of its
+ * side, evaluated at x. It is the series of M about the point of the face
+ * with every derivative of an order up to the degree in each direction,
+ * which for such a polynomial is exact. The values v are then those at the
+ * closest points
  *
  * The factor theta of the adjoint term, from -1 to 1, chooses the method as
  * in NitscheCondition: 1 the symmetric one, -1 the skew-symmetric one and 0
@@ -69,17 +78,18 @@ namespace iguanax
  * A mean is one table over the functions of the face, those of its two
  * elements: the two sides differ in the factor along the normal alone,
  * which takes the shares g and 1 - g. So a face takes the tables T_N of
- * the means of its functions at its points and T_F of those of their
- * flux, and with the weights W of the points its matrix is
+ * the means of its functions at its points, T_F of those of their flux and
+ * T_S of those of the shifted functions, and with the weights W of the
+ * points its matrix is
  *
- *     -j T_N W T_F^T - theta j T_F W T_N^T + beta |j| / h T_N W T_N^T
+ *     -j T_N W T_F^T - theta j T_F W T_S^T + beta |j| / h T_S W T_S^T
  *
- * With weights one and zero the condition is NitscheCondition on the face
- * of the element of weight one, term by term: the jump is one in absolute
- * value, the means are the quantities of that element, and h is its
- * length. For the Laplacian, on a face whose two elements have no other
- * face of the condition normal to the same direction, the symmetric method
- * is coercive when
+ * Without a shift T_S is T_N. Then, with weights one and zero, the
+ * condition is NitscheCondition on the face of the element of weight one,
+ * term by term: the jump is one in absolute value, the means are the
+ * quantities of that element, and h is its length. For the Laplacian, on a
+ * face whose two elements have no other face of the condition normal to the
+ * same direction, the symmetric method is then coercive when
  *
  *     chi > (p_k / (p_k + 1))^2 |j| / (a_b + a_a)
  *
@@ -89,8 +99,8 @@ namespace iguanax
  * the lengths of the two elements
  *
  * The method is meant for functions that are continuous across the faces,
- * whose mean on a face is the function itself. The values are imposed at
- * the points of the faces, and the flux has constant coefficients
+ * whose mean on a face is the function itself, and the flux has constant
+ * coefficients
  *
  * Rank-local: a rank builds it for the faces of a space that belong to it,
  * those after its own elements, without communicating. It keeps a copy of
@@ -119,13 +129,29 @@ public:
         ///        by the weights of the points, of the same size
         Eigen::MatrixXd flux;
 
+        /// @brief Table T_S of the means of the shifted functions, of the
+        ///        same size
+        Eigen::MatrixXd shifted;
+
         /// @brief A table by the weights of the points
         Eigen::MatrixXd scaled;
+
+        /// @brief Factor of each direction of the table of the shifted
+        ///        functions: the functions of the face along the direction
+        ///        at the closest points, of size (rows,num_points)
+        std::array<Eigen::MatrixXd, 3> factors;
 
         /// @brief Factor along the normal of a table at the points of a
         ///        face: the mean of the functions of the face along the
         ///        normal at the knot, a column
         Eigen::MatrixXd column;
+
+        /// @brief Functions of an element of one direction at the closest
+        ///        points
+        Eigen::MatrixXd values;
+
+        /// @brief Coordinates of the closest points along one direction
+        std::vector<double> coordinates;
 
         /// @brief Weights W of the points of a face
         Eigen::VectorXd weights;
@@ -172,7 +198,8 @@ public:
 
     /**
      * @brief Points of the rule on the face after an element along a
-     *        direction, where the values to impose are given
+     *        direction, where the values to impose are given, or whose
+     *        closest points are
      *
      * @param direction Direction k normal to the face
      * @param element Index in each direction of the element before the face
@@ -190,7 +217,7 @@ public:
 
     /**
      * @brief Matrix of the condition on the face after an element along a
-     *        direction
+     *        direction, with the values imposed at the points of the face
      *
      * @param direction Direction k normal to the face
      * @param element Index in each direction of the element before the face
@@ -218,8 +245,41 @@ public:
                    Eigen::MatrixXd& matrix) const;
 
     /**
+     * @brief Matrix of the condition on the face after an element along a
+     *        direction, with the values imposed at the closest points of a
+     *        boundary
+     *
+     * @param direction Direction k normal to the face
+     * @param element Index in each direction of the element before the face
+     * @param weight_before Weight a_b of the element before the face
+     * @param weight_after Weight a_a of the element after the face
+     * @param closest_points Coordinates of the closest point of the
+     *        boundary to each point of the face, of size (d,num_points), in
+     *        the order of points_on(). They may lie outside the two
+     *        elements
+     * @param workspace Scratch memory
+     * @param matrix Matrix of the face, as that of the values imposed at
+     *        its points. It is resized when needed
+     *
+     * @pre @p direction lies in [0, d)
+     * @pre @p element is one of the calling rank that has an element after
+     *      it along the direction
+     * @pre The two weights are finite, not negative and different, so that
+     *      their sum is positive
+     * @pre @p workspace and @p matrix share no storage with each other or
+     *      with @p closest_points
+     */
+    void matrix_on(int direction,
+                   const MultiIndex& element,
+                   double weight_before,
+                   double weight_after,
+                   const Eigen::MatrixXd& closest_points,
+                   Workspace& workspace,
+                   Eigen::MatrixXd& matrix) const;
+
+    /**
      * @brief Vector of the condition on the face after an element along a
-     *        direction
+     *        direction, with the values imposed at the points of the face
      *
      * @param direction Direction k normal to the face
      * @param element Index in each direction of the element before the face
@@ -244,6 +304,42 @@ public:
                    const MultiIndex& element,
                    double weight_before,
                    double weight_after,
+                   const Eigen::MatrixXd& values,
+                   Workspace& workspace,
+                   Eigen::VectorXd& vector) const;
+
+    /**
+     * @brief Vector of the condition on the face after an element along a
+     *        direction, with the values imposed at the closest points of a
+     *        boundary
+     *
+     * @param direction Direction k normal to the face
+     * @param element Index in each direction of the element before the face
+     * @param weight_before Weight a_b of the element before the face
+     * @param weight_after Weight a_a of the element after the face
+     * @param closest_points Coordinates of the closest point of the
+     *        boundary to each point of the face, of size (d,num_points), in
+     *        the order of points_on(). The penalty alone reads them: without
+     *        one the vector takes them through @p values only
+     * @param values Values to impose at the closest points, of size
+     *        (num_points,1), in the same order
+     * @param workspace Scratch memory
+     * @param vector Vector of the face, as that of the values imposed at
+     *        its points. It is resized when needed
+     *
+     * @pre @p direction lies in [0, d)
+     * @pre @p element is one of the calling rank that has an element after
+     *      it along the direction
+     * @pre The two weights are finite, not negative and different, so that
+     *      their sum is positive
+     * @pre @p workspace and @p vector share no storage with each other,
+     *      with @p closest_points or with @p values
+     */
+    void vector_on(int direction,
+                   const MultiIndex& element,
+                   double weight_before,
+                   double weight_after,
+                   const Eigen::MatrixXd& closest_points,
                    const Eigen::MatrixXd& values,
                    Workspace& workspace,
                    Eigen::VectorXd& vector) const;
@@ -306,6 +402,23 @@ private:
                      Workspace& workspace) const;
 
     /**
+     * @brief Fills the table T_S of the means of the functions of a face
+     *        shifted to the closest points
+     *
+     * @param direction Direction k normal to the face
+     * @param element Index in each direction of the element before the face
+     * @param shares Shares g and 1 - g of the two sides
+     * @param closest_points Closest points, of size (d,num_points)
+     * @param workspace Scratch memory, with the tables of tabulate_on(),
+     *        which receives it
+     */
+    void shift_on(int direction,
+                  const MultiIndex& element,
+                  const std::array<double, 2>& shares,
+                  const Eigen::MatrixXd& closest_points,
+                  Workspace& workspace) const;
+
+    /**
      * @brief Mean of the inverses of the lengths along the normal of the
      *        two elements of a face, 1 / h
      *
@@ -322,11 +435,13 @@ private:
      *
      * @param jump Jump j of the weights
      * @param penalty Factor beta |j| / h of the penalty, zero without one
+     * @param shifted Table T_S, or T_N without a shift
      * @param workspace Scratch memory, with the tables of tabulate_on()
      * @param matrix Matrix of the face, resized when needed
      */
     void matrix_from(double jump,
                      double penalty,
+                     const Eigen::MatrixXd& shifted,
                      Workspace& workspace,
                      Eigen::MatrixXd& matrix) const;
 
@@ -335,12 +450,14 @@ private:
      *
      * @param jump Jump j of the weights
      * @param penalty Factor beta |j| / h of the penalty, zero without one
+     * @param shifted Table T_S, or T_N without a shift
      * @param values Values to impose, of size (num_points,1)
      * @param workspace Scratch memory, with the tables of tabulate_on()
      * @param vector Vector of the face, resized when needed
      */
     void vector_from(double jump,
                      double penalty,
+                     const Eigen::MatrixXd& shifted,
                      const Eigen::MatrixXd& values,
                      Workspace& workspace,
                      Eigen::VectorXd& vector) const;
@@ -349,7 +466,8 @@ private:
     ///        that the arguments are checked before anything is tabulated
     double theta_;
 
-    /// @brief Basis of the space, for the knots of its directions
+    /// @brief Basis of the space, whose functions the shift evaluates
+    ///        beyond their elements
     TensorBSpline<d> basis_;
 
     /// @brief Flux of the formulation

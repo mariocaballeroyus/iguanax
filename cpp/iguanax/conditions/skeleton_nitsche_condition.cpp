@@ -21,6 +21,7 @@
 #include "iguanax/grid/face.hpp"
 #include "iguanax/grid/knot_vector.hpp"
 #include "iguanax/quadrature/gauss_legendre.hpp"
+#include "iguanax/tensor/khatri_rao_product.hpp"
 #include "iguanax/tensor/kronecker_product.hpp"
 
 namespace iguanax
@@ -483,6 +484,80 @@ void SkeletonNitscheCondition<d>::tabulate_on(
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::shift_on(
+    int direction,
+    const MultiIndex& element,
+    const std::array<double, 2>& shares,
+    const Eigen::MatrixXd& closest_points,
+    Workspace& workspace) const
+{
+    const Eigen::Index num_points = closest_points.cols();
+
+    // As many closest points as the face has points, which the tables of
+    // tabulate_on() hold
+    assert(closest_points.rows() == d);
+    assert(num_points == workspace.weights.size());
+
+    workspace.coordinates.resize(static_cast<std::size_t>(num_points));
+
+    // Loop over the directions l, each with the functions of the face along
+    // it at the closest points: the polynomials that they are on their
+    // elements, which the points may lie beyond
+    for (int l = 0; l < d; ++l) {
+        const std::size_t index = static_cast<std::size_t>(l);
+        const BSpline& bspline = basis_.bspline(l);
+        Eigen::MatrixXd& factor = workspace.factors[index];
+
+        // Loop over the points q, for their coordinates along direction l
+        for (Eigen::Index q = 0; q < num_points; ++q) {
+            workspace.coordinates[static_cast<std::size_t>(q)] =
+                closest_points(l, q);
+        }
+
+        if (l != direction) {
+            // Along the face both sides have the functions of one element
+            bspline.evaluate_on(element[index], workspace.coordinates, factor);
+        }
+        else {
+            // Along the normal, the functions of the element before come
+            // first and those of the element after last, each side with
+            // its share: a function of both takes the mean of its two
+            // polynomials
+            const KnotVector& knot_vector = bspline.knot_vector();
+            const Eigen::Index num_active = knot_vector.num_active();
+            const Eigen::Index multiplicity =
+                knot_vector.first_active(element[index] + 1)
+                - knot_vector.first_active(element[index]);
+
+            factor.setZero(num_active + multiplicity, num_points);
+
+            bspline.evaluate_on(element[index], workspace.coordinates,
+                                workspace.values);
+            factor.topRows(num_active) += shares[0] * workspace.values;
+
+            bspline.evaluate_on(element[index] + 1, workspace.coordinates,
+                                workspace.values);
+            factor.bottomRows(num_active) += shares[1] * workspace.values;
+        }
+    }
+
+    // T_S: at each closest point, the product of the functions of the
+    // directions
+    if constexpr (d == 1) {
+        khatri_rao_product<1>({workspace.factors[0]}, workspace.shifted);
+    }
+    else if constexpr (d == 2) {
+        khatri_rao_product<2>({workspace.factors[0], workspace.factors[1]},
+                              workspace.shifted);
+    }
+    else {
+        khatri_rao_product<3>(
+            {workspace.factors[0], workspace.factors[1], workspace.factors[2]},
+            workspace.shifted);
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 double SkeletonNitscheCondition<d>::inverse_length_on(
     int normal, int element, const std::array<double, 2>& shares) const
 {
@@ -502,6 +577,7 @@ double SkeletonNitscheCondition<d>::inverse_length_on(
 template<int d> requires(d >= 1 && d <= 3)
 void SkeletonNitscheCondition<d>::matrix_from(double jump,
                                               double penalty,
+                                              const Eigen::MatrixXd& shifted,
                                               Workspace& workspace,
                                               Eigen::MatrixXd& matrix) const
 {
@@ -512,13 +588,13 @@ void SkeletonNitscheCondition<d>::matrix_from(double jump,
     matrix.setZero(functions.rows(), functions.rows());
 
     if (penalty > 0.0) {
-        // beta |j| / h T_N W
-        workspace.scaled.resize(functions.rows(), num_points);
+        // beta |j| / h T_S W
+        workspace.scaled.resize(shifted.rows(), num_points);
 
         // Loop over the points q of the face
         for (Eigen::Index q = 0; q < num_points; ++q) {
             workspace.scaled.col(q) =
-                (penalty * workspace.weights[q]) * functions.col(q);
+                (penalty * workspace.weights[q]) * shifted.col(q);
         }
     }
 
@@ -531,16 +607,16 @@ void SkeletonNitscheCondition<d>::matrix_from(double jump,
         matrix.noalias() -= jump * functions.middleCols(q, n)
                             * flux.middleCols(q, n).transpose();
 
-        // -theta j T_F W T_N^T, the adjoint term
+        // -theta j T_F W T_S^T, the adjoint term
         if (theta_ != 0.0) {
             matrix.noalias() -= (theta_ * jump) * flux.middleCols(q, n)
-                                * functions.middleCols(q, n).transpose();
+                                * shifted.middleCols(q, n).transpose();
         }
 
-        // beta |j| / h T_N W T_N^T, the penalty
+        // beta |j| / h T_S W T_S^T, the penalty
         if (penalty > 0.0) {
             matrix.noalias() += workspace.scaled.middleCols(q, n)
-                                * functions.middleCols(q, n).transpose();
+                                * shifted.middleCols(q, n).transpose();
         }
     }
 }
@@ -548,6 +624,7 @@ void SkeletonNitscheCondition<d>::matrix_from(double jump,
 template<int d> requires(d >= 1 && d <= 3)
 void SkeletonNitscheCondition<d>::vector_from(double jump,
                                               double penalty,
+                                              const Eigen::MatrixXd& shifted,
                                               const Eigen::MatrixXd& values,
                                               Workspace& workspace,
                                               Eigen::VectorXd& vector) const
@@ -561,11 +638,10 @@ void SkeletonNitscheCondition<d>::vector_from(double jump,
         vector.noalias() -= (theta_ * jump) * (workspace.flux * values.col(0));
     }
 
-    // beta |j| / h T_N W v, the penalty
+    // beta |j| / h T_S W v, the penalty
     if (penalty > 0.0) {
         workspace.weighted = workspace.weights.cwiseProduct(values.col(0));
-        vector.noalias() +=
-            penalty * (workspace.functions * workspace.weighted);
+        vector.noalias() += penalty * (shifted * workspace.weighted);
     }
 }
 
@@ -594,8 +670,42 @@ void SkeletonNitscheCondition<d>::matrix_on(int direction,
                   * inverse_length_on(direction, element[k], shares)
             : 0.0;
 
+    // The values are imposed at the points of the face, where the shifted
+    // functions are the functions
     tabulate_on(direction, element, shares, workspace);
-    matrix_from(jump, penalty, workspace, matrix);
+    matrix_from(jump, penalty, workspace.functions, workspace, matrix);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::matrix_on(
+    int direction,
+    const MultiIndex& element,
+    double weight_before,
+    double weight_after,
+    const Eigen::MatrixXd& closest_points,
+    Workspace& workspace,
+    Eigen::MatrixXd& matrix) const
+{
+    assert(0 <= direction && direction < d);
+    assert(weight_before != weight_after);
+
+    const std::size_t k = static_cast<std::size_t>(direction);
+
+    // Jump j of the weights, and share of each side in the mean of a
+    // quantity: g for the element before the face and 1 - g for the one
+    // after it
+    const double jump = weight_before - weight_after;
+    const double share_before = weight_before / (weight_before + weight_after);
+    const std::array<double, 2> shares{share_before, 1.0 - share_before};
+    const double penalty =
+        penalties_[k] > 0.0
+            ? penalties_[k] * std::abs(jump)
+                  * inverse_length_on(direction, element[k], shares)
+            : 0.0;
+
+    tabulate_on(direction, element, shares, workspace);
+    shift_on(direction, element, shares, closest_points, workspace);
+    matrix_from(jump, penalty, workspace.shifted, workspace, matrix);
 }
 
 template<int d> requires(d >= 1 && d <= 3)
@@ -625,7 +735,45 @@ void SkeletonNitscheCondition<d>::vector_on(int direction,
             : 0.0;
 
     tabulate_on(direction, element, shares, workspace);
-    vector_from(jump, penalty, values, workspace, vector);
+    vector_from(jump, penalty, workspace.functions, values, workspace, vector);
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void SkeletonNitscheCondition<d>::vector_on(
+    int direction,
+    const MultiIndex& element,
+    double weight_before,
+    double weight_after,
+    const Eigen::MatrixXd& closest_points,
+    const Eigen::MatrixXd& values,
+    Workspace& workspace,
+    Eigen::VectorXd& vector) const
+{
+    assert(0 <= direction && direction < d);
+    assert(weight_before != weight_after);
+
+    const std::size_t k = static_cast<std::size_t>(direction);
+
+    // Jump j of the weights, and share of each side in the mean of a
+    // quantity: g for the element before the face and 1 - g for the one
+    // after it
+    const double jump = weight_before - weight_after;
+    const double share_before = weight_before / (weight_before + weight_after);
+    const std::array<double, 2> shares{share_before, 1.0 - share_before};
+    const double penalty =
+        penalties_[k] > 0.0
+            ? penalties_[k] * std::abs(jump)
+                  * inverse_length_on(direction, element[k], shares)
+            : 0.0;
+
+    tabulate_on(direction, element, shares, workspace);
+
+    // The shifted functions enter the vector through the penalty alone
+    if (penalty > 0.0) {
+        shift_on(direction, element, shares, closest_points, workspace);
+    }
+
+    vector_from(jump, penalty, workspace.shifted, values, workspace, vector);
 }
 
 template class SkeletonNitscheCondition<1>;
