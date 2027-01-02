@@ -13,6 +13,9 @@
 #include <iguanax/forms/bilinear_term.hpp>
 #include <iguanax/forms/linear_form.hpp>
 #include <iguanax/forms/separable_bilinear_form.hpp>
+#include <iguanax/geometry/closest_point_search.hpp>
+#include <iguanax/geometry/faceted_boundary.hpp>
+#include <iguanax/geometry/volume_fractions.hpp>
 #include <iguanax/grid/cartesian_partition.hpp>
 #include <iguanax/grid/element_weights.hpp>
 #include <iguanax/grid/face.hpp>
@@ -29,7 +32,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <numbers>
 #include <span>
 #include <vector>
 
@@ -42,7 +47,10 @@
 using iguanax::assemble;
 using iguanax::BilinearTerm;
 using iguanax::CartesianPartition;
+using iguanax::ClosestPoints;
+using iguanax::ClosestPointSearch;
 using iguanax::ElementWeights;
+using iguanax::FacetedBoundary;
 using iguanax::Flux;
 using iguanax::FluxTerm;
 using iguanax::FunctionSpace;
@@ -61,6 +69,7 @@ using iguanax::SkeletonGhostPenalty;
 using iguanax::SkeletonNitscheCondition;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
+using iguanax::volume_fractions;
 
 namespace
 {
@@ -673,32 +682,40 @@ std::vector<double> fractions_outside(const CartesianPartition<d>& elements,
     return owned;
 }
 
+/// @brief Fractions of the elements of the calling rank outside a body, from
+///        the knot vectors and the partition of the elements
+template<int d>
+using Fractions = std::function<std::vector<double>(
+    const std::array<KnotVector, d>&, const CartesianPartition<d>&)>;
+
 /// @brief Errors in L2 and in the H1 seminorm, by the weights of the
 ///        elements, of the Poisson problem with the solution of the tests on
-///        [-1, 1] in every direction without the disk or the ball of the
-///        tests, on a uniform grid: the stiffness and the source by the
-///        fraction of each element outside the body, the values imposed at
-///        the closest points of the body from the faces where the fractions
-///        differ, the ghost penalty, and on the faces of the grid the fitted
-///        method
+///        [-1, 1] in every direction without a body, on a uniform grid: the
+///        stiffness and the source by the fraction of each element outside
+///        the body, the values imposed at the closest points of the body
+///        from the faces where the fractions differ, the ghost penalty, and
+///        on the faces of the grid the fitted method. The fractions and the
+///        closest points of the body are given
 template<int d>
-std::array<double, 2> errors_around(
+std::array<double, 2> errors_with(
     MPI_Comm comm,
     const typename CartesianPartition<d>::MultiIndex& grid_of_ranks,
     int degree,
     int num_elements,
     double theta,
-    double chi)
+    double chi,
+    const Fractions<d>& fractions,
+    const ClosestPoints& closest)
 {
     const CartesianPartition<d> elements(
         comm, in_each_direction<d, int>(num_elements), grid_of_ranks);
-    const FunctionSpace<d> space(
-        in_each_direction<d, KnotVector>(uniform_on(degree, num_elements)),
-        elements);
+    const std::array<KnotVector, d> knot_vectors =
+        in_each_direction<d, KnotVector>(uniform_on(degree, num_elements));
+    const FunctionSpace<d> space(knot_vectors, elements);
     const Quadrature<d> quadrature(
         in_each_direction<d, GaussLegendre>(GaussLegendre(degree + 2)));
-    const ElementWeights<d> weights(
-        elements, fractions_outside<d>(elements, num_elements));
+    const ElementWeights<d> weights(elements,
+                                    fractions(knot_vectors, elements));
 
     Matrix matrix(space, space, Pattern::faces);
     Vector load(space.index_map());
@@ -713,8 +730,8 @@ std::array<double, 2> errors_around(
 
     assemble(form, space, space, weights, matrix);
     assemble(load_form, space, source_at<d>, weights, load);
-    assemble(condition, space, closest_on_body<d>, weights, matrix);
-    assemble(condition, space, closest_on_body<d>, values_at<d>, weights, load);
+    assemble(condition, space, closest, weights, matrix);
+    assemble(condition, space, closest, values_at<d>, weights, load);
     assemble(penalty, space, weights, matrix);
 
     // Loop over the directions k normal to the faces of the grid
@@ -737,6 +754,120 @@ std::array<double, 2> errors_around(
     solution.update_ghosts();
 
     return error_norms<d>(space, solution, weights.values(), degree + 4);
+}
+
+/// @brief Those errors around the disk or the ball of the tests, with the
+///        fractions by samples and the closest points in closed form
+template<int d>
+std::array<double, 2> errors_around(
+    MPI_Comm comm,
+    const typename CartesianPartition<d>::MultiIndex& grid_of_ranks,
+    int degree,
+    int num_elements,
+    double theta,
+    double chi)
+{
+    return errors_with<d>(
+        comm, grid_of_ranks, degree, num_elements, theta, chi,
+        [num_elements](const std::array<KnotVector, d>&,
+                       const CartesianPartition<d>& elements) {
+            return fractions_outside<d>(elements, num_elements);
+        },
+        closest_on_body<d>);
+}
+
+/// @brief Those errors around a body of flat facets, with the fractions and
+///        the closest points that the library finds from its boundary, and
+///        the method without a penalty
+template<int d>
+std::array<double, 2> errors_around(
+    MPI_Comm comm,
+    const typename CartesianPartition<d>::MultiIndex& grid_of_ranks,
+    int degree,
+    int num_elements,
+    const FacetedBoundary<d>& boundary)
+{
+    const ClosestPointSearch<d> search(boundary);
+
+    return errors_with<d>(
+        comm, grid_of_ranks, degree, num_elements, -1.0, 0.0,
+        [&boundary](const std::array<KnotVector, d>& knot_vectors,
+                    const CartesianPartition<d>& elements) {
+            return volume_fractions<d>(boundary, knot_vectors, elements);
+        },
+        [&search](const Eigen::MatrixXd& points, Eigen::MatrixXd& closest) {
+            search.closest_to(points, closest);
+        });
+}
+
+/// @brief Boundary of the domain around a star of five points, whose
+///        corners lie in turn at the distances 0.5 and 0.25 from the centre
+///        of the tests: its facets run clockwise, and point into it
+FacetedBoundary<2> around_star()
+{
+    Eigen::MatrixXd vertices(2, 10);
+    std::vector<FacetedBoundary<2>::Facet> facets;
+
+    for (std::int32_t v = 0; v < 10; ++v) {
+        const double distance = v % 2 == 0 ? 0.5 : 0.25;
+        const double angle = 0.3 + std::numbers::pi * v / 5.0;
+
+        vertices(0, v) = centre[0] + distance * std::cos(angle);
+        vertices(1, v) = centre[1] + distance * std::sin(angle);
+        facets.push_back({(v + 1) % 10, v});
+    }
+
+    return FacetedBoundary<2>(vertices, facets);
+}
+
+/// @brief Boundary of the domain around an octahedron whose six corners lie
+///        at the distance 0.5 from the centre of the tests, along three
+///        directions that are none of the grid: its facets point into it
+FacetedBoundary<3> around_octahedron()
+{
+    // Three directions across one another, turned about every direction
+    // of the grid
+    Eigen::Matrix3d about_0;
+    Eigen::Matrix3d about_1;
+    Eigen::Matrix3d about_2;
+
+    about_0 << 1.0, 0.0, 0.0, 0.0, std::cos(0.4), -std::sin(0.4), 0.0,
+        std::sin(0.4), std::cos(0.4);
+    about_1 << std::cos(0.7), 0.0, std::sin(0.7), 0.0, 1.0, 0.0, -std::sin(0.7),
+        0.0, std::cos(0.7);
+    about_2 << std::cos(0.2), -std::sin(0.2), 0.0, std::sin(0.2), std::cos(0.2),
+        0.0, 0.0, 0.0, 1.0;
+
+    const Eigen::Matrix3d directions = about_2 * about_1 * about_0;
+    const Eigen::Vector3d middle(centre[0], centre[1], centre[2]);
+    Eigen::MatrixXd vertices(3, 6);
+    std::vector<FacetedBoundary<3>::Facet> facets;
+
+    // Loop over the three directions l: a corner on each side of the centre
+    for (int l = 0; l < 3; ++l) {
+        vertices.col(2 * l) = middle + 0.5 * directions.col(l);
+        vertices.col(2 * l + 1) = middle - 0.5 * directions.col(l);
+    }
+
+    // Loop over the eight faces, each with a corner of each direction: the
+    // bits of its number are the sides s_0, s_1 and s_2 of the centre on
+    // which those corners lie
+    for (std::int32_t face = 0; face < 8; ++face) {
+        const std::int32_t s_0 = face % 2;
+        const std::int32_t s_1 = face / 2 % 2;
+        const std::int32_t s_2 = face / 4;
+
+        // The order of the corners that points into the body turns with
+        // every corner taken on the other side
+        if ((s_0 + s_1 + s_2) % 2 == 0) {
+            facets.push_back({s_0, 4 + s_2, 2 + s_1});
+        }
+        else {
+            facets.push_back({s_0, 2 + s_1, 4 + s_2});
+        }
+    }
+
+    return FacetedBoundary<3>(vertices, facets);
 }
 
 } // namespace
@@ -908,6 +1039,92 @@ TEST_CASE("Around a circle and a sphere, the Poisson problem with its values "
             errors_around<2>(MPI_COMM_SELF, {1, 1}, 2, 16, -1.0, 0.0);
         const std::array<double, 2> together = errors_around<2>(
             MPI_COMM_WORLD, grids_2d.at(size), 2, 16, -1.0, 0.0);
+
+        double difference = largest_difference(alone, together);
+
+        MPI_Allreduce(MPI_IN_PLACE, &difference, 1, MPI_DOUBLE, MPI_MAX,
+                      MPI_COMM_WORLD);
+
+        CAPTURE(alone[0], alone[1], together[0], together[1]);
+        REQUIRE(together[0] < 5e-3);
+        REQUIRE(difference <= 1e-8);
+    }
+}
+
+TEST_CASE("Around a polygon and a polyhedron, the Poisson problem with the "
+          "fractions of the elements and the closest points found from "
+          "their facets converges at the orders of the degree",
+          "[skeleton_nitsche_convergence]")
+{
+    const int size = num_ranks();
+
+    SECTION("Around a star")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // The domain around the star, which is not bounded. The orders are
+        // those of two refinements, from 8 to 32 elements per direction
+        const FacetedBoundary<2> boundary = around_star();
+
+        REQUIRE_FALSE(boundary.bounded());
+
+        for (int degree = 1; degree <= 3; ++degree) {
+            const std::array<double, 2> coarse = errors_around<2>(
+                MPI_COMM_WORLD, grids_2d.at(size), degree, 8, boundary);
+            const std::array<double, 2> fine = errors_around<2>(
+                MPI_COMM_WORLD, grids_2d.at(size), degree, 32, boundary);
+            const std::array<double, 2> orders{
+                0.5 * std::log2(coarse[0] / fine[0]),
+                0.5 * std::log2(coarse[1] / fine[1])};
+
+            // Half an order below the best one is asked in L2, and the
+            // degree less a margin in H1, as around the circle
+            CAPTURE(degree, coarse[0], coarse[1], fine[0], fine[1], orders[0],
+                    orders[1]);
+            REQUIRE(orders[0] > degree + 0.5);
+            REQUIRE(orders[1] > degree - 0.2);
+        }
+    }
+
+    SECTION("Around an octahedron")
+    {
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // Degree 2, on 8 and on 12 elements per direction
+        const FacetedBoundary<3> boundary = around_octahedron();
+
+        REQUIRE_FALSE(boundary.bounded());
+
+        const std::array<double, 2> coarse =
+            errors_around<3>(MPI_COMM_WORLD, grids_3d.at(size), 2, 8, boundary);
+        const std::array<double, 2> fine = errors_around<3>(
+            MPI_COMM_WORLD, grids_3d.at(size), 2, 12, boundary);
+        const std::array<double, 2> orders{
+            std::log(coarse[0] / fine[0]) / std::log(1.5),
+            std::log(coarse[1] / fine[1]) / std::log(1.5)};
+
+        CAPTURE(coarse[0], coarse[1], fine[0], fine[1], orders[0], orders[1]);
+        REQUIRE(orders[0] > 2.5);
+        REQUIRE(orders[1] > 1.8);
+    }
+
+    SECTION("Around a star, with the errors of a rank alone")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // The same problem on every rank by itself and on all of them
+        // together: the errors agree to the round-off of the two solves
+        const FacetedBoundary<2> boundary = around_star();
+        const std::array<double, 2> alone =
+            errors_around<2>(MPI_COMM_SELF, {1, 1}, 2, 16, boundary);
+        const std::array<double, 2> together = errors_around<2>(
+            MPI_COMM_WORLD, grids_2d.at(size), 2, 16, boundary);
 
         double difference = largest_difference(alone, together);
 
