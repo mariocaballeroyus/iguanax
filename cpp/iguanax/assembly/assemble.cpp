@@ -1235,6 +1235,313 @@ void assemble(const SkeletonNitscheCondition<d>& condition,
 }
 
 template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ClosestPoints& closest,
+              const ElementWeights<d>& weights,
+              MatrixBlock matrix)
+{
+    // The sizes, the pattern and the partitions are the same on every rank,
+    // so that all of them throw alike
+    if (matrix.num_rows() != space.index_map().num_global()
+        || matrix.num_columns() != space.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the size of the space");
+    }
+
+    if (matrix.pattern() != Pattern::faces) {
+        throw std::invalid_argument("assemble: "
+                                    "the matrix must couple the faces");
+    }
+
+    if (weights.elements() != space.elements()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the weights must be those of the elements of the space");
+    }
+
+    // Elements of the rank, which the space numbers as their box with
+    // direction 0 fastest
+    const CartesianPartition<d>& elements = space.elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+
+    // Weight of each element that the rank lists: its own, and then those
+    // of the layers after its box
+    const double* const weight_of = weights.values().data();
+
+    // Points, closest points, matrix and functions of a face and scratch
+    // memory, reused by every face: they are allocated again only where
+    // the number of functions of a face differs from that of the face
+    // before, between directions and at knots of another multiplicity
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd closest_points;
+    typename SkeletonNitscheCondition<d>::Workspace workspace;
+    Eigen::MatrixXd face_matrix;
+    std::vector<std::int32_t> dofs;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        // Elements of the rank that have one after them along direction k:
+        // the faces between the two are those of the rank
+        const auto [begin, end] = elements.owned_box_before(k);
+
+        if constexpr (d == 1) {
+            // Number of the first element among those of the rank
+            std::int32_t e = begin[0] - owned.begin[0];
+
+            // Loop over the elements e_0 before the faces
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                const double before = weight_of[e];
+                const double after = weight_of[elements.after(e, k)];
+
+                // A face of equal weights adds nothing, and its closest
+                // points are not asked
+                if (before != after) {
+                    condition.points_on(k, {e_0}, points);
+                    closest_points.resize(points.rows(), points.cols());
+                    closest(points, closest_points);
+                    condition.matrix_on(k, {e_0}, before, after, closest_points,
+                                        workspace, face_matrix);
+                    space.dofs_across(e, k, dofs);
+                    matrix.add(dofs, dofs, face_matrix);
+                }
+
+                ++e;
+            }
+        }
+        else if constexpr (d == 2) {
+            const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+            // Loop over the elements e_1 before the faces, along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0 * (e_1 - owned.begin[1]);
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    const double before = weight_of[e];
+                    const double after = weight_of[elements.after(e, k)];
+
+                    // A face of equal weights adds nothing, and its
+                    // closest points are not asked
+                    if (before != after) {
+                        condition.points_on(k, {e_0, e_1}, points);
+                        closest_points.resize(points.rows(), points.cols());
+                        closest(points, closest_points);
+                        condition.matrix_on(k, {e_0, e_1}, before, after,
+                                            closest_points, workspace,
+                                            face_matrix);
+                        space.dofs_across(e, k, dofs);
+                        matrix.add(dofs, dofs, face_matrix);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+        else {
+            const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+            const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+            // Loop over the elements e_2 before the faces, along direction 2
+            for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+                // Loop over the elements e_1 along direction 1
+                for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                    // Number of the first element of the row among those
+                    // of the rank
+                    std::int32_t e =
+                        (begin[0] - owned.begin[0])
+                        + width_0
+                              * ((e_1 - owned.begin[1])
+                                 + width_1 * (e_2 - owned.begin[2]));
+
+                    // Loop over the elements e_0 of the row along
+                    // direction 0
+                    for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                        const double before = weight_of[e];
+                        const double after = weight_of[elements.after(e, k)];
+
+                        // A face of equal weights adds nothing, and its
+                        // closest points are not asked
+                        if (before != after) {
+                            condition.points_on(k, {e_0, e_1, e_2}, points);
+                            closest_points.resize(points.rows(), points.cols());
+                            closest(points, closest_points);
+                            condition.matrix_on(k, {e_0, e_1, e_2}, before,
+                                                after, closest_points,
+                                                workspace, face_matrix);
+                            space.dofs_across(e, k, dofs);
+                            matrix.add(dofs, dofs, face_matrix);
+                        }
+
+                        ++e;
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ClosestPoints& closest,
+              const ConditionData& data,
+              const ElementWeights<d>& weights,
+              VectorBlock vector)
+{
+    // The sizes and the partitions are the same on every rank, so that all
+    // of them throw alike
+    if (vector.num_global() != space.index_map().num_global()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the block must have the size of the space");
+    }
+
+    if (weights.elements() != space.elements()) {
+        throw std::invalid_argument(
+            "assemble: "
+            "the weights must be those of the elements of the space");
+    }
+
+    // Elements of the rank, which the space numbers as their box with
+    // direction 0 fastest
+    const CartesianPartition<d>& elements = space.elements();
+    const typename CartesianPartition<d>::Box owned = elements.owned_box();
+
+    // Weight of each element that the rank lists: its own, and then those
+    // of the layers after its box
+    const double* const weight_of = weights.values().data();
+
+    // Points, closest points, data, functions and vector of a face and
+    // scratch memory, reused by every face: they are allocated again only
+    // where the number of functions of a face differs from that of the
+    // face before, between directions and at knots of another multiplicity
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd closest_points;
+    Eigen::MatrixXd values;
+    typename SkeletonNitscheCondition<d>::Workspace workspace;
+    Eigen::VectorXd face_vector;
+    std::vector<std::int32_t> dofs;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        // Elements of the rank that have one after them along direction k:
+        // the faces between the two are those of the rank
+        const auto [begin, end] = elements.owned_box_before(k);
+
+        if constexpr (d == 1) {
+            // Number of the first element among those of the rank
+            std::int32_t e = begin[0] - owned.begin[0];
+
+            // Loop over the elements e_0 before the faces
+            for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                const double before = weight_of[e];
+                const double after = weight_of[elements.after(e, k)];
+
+                // A face of equal weights adds nothing, and neither its
+                // closest points nor its data are asked. The data are
+                // those at the closest points
+                if (before != after) {
+                    condition.points_on(k, {e_0}, points);
+                    closest_points.resize(points.rows(), points.cols());
+                    closest(points, closest_points);
+                    values.resize(points.cols(), 1);
+                    data(closest_points, values);
+                    condition.vector_on(k, {e_0}, before, after, closest_points,
+                                        values, workspace, face_vector);
+                    space.dofs_across(e, k, dofs);
+                    vector.add(dofs, face_vector);
+                }
+
+                ++e;
+            }
+        }
+        else if constexpr (d == 2) {
+            const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+
+            // Loop over the elements e_1 before the faces, along direction 1
+            for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                // Number of the first element of the row among those of
+                // the rank
+                std::int32_t e = (begin[0] - owned.begin[0])
+                                 + width_0 * (e_1 - owned.begin[1]);
+
+                // Loop over the elements e_0 of the row along direction 0
+                for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                    const double before = weight_of[e];
+                    const double after = weight_of[elements.after(e, k)];
+
+                    // A face of equal weights adds nothing, and neither
+                    // its closest points nor its data are asked. The
+                    // data are those at the closest points
+                    if (before != after) {
+                        condition.points_on(k, {e_0, e_1}, points);
+                        closest_points.resize(points.rows(), points.cols());
+                        closest(points, closest_points);
+                        values.resize(points.cols(), 1);
+                        data(closest_points, values);
+                        condition.vector_on(k, {e_0, e_1}, before, after,
+                                            closest_points, values, workspace,
+                                            face_vector);
+                        space.dofs_across(e, k, dofs);
+                        vector.add(dofs, face_vector);
+                    }
+
+                    ++e;
+                }
+            }
+        }
+        else {
+            const std::int32_t width_0 = owned.end[0] - owned.begin[0];
+            const std::int32_t width_1 = owned.end[1] - owned.begin[1];
+
+            // Loop over the elements e_2 before the faces, along direction 2
+            for (int e_2 = begin[2]; e_2 < end[2]; ++e_2) {
+                // Loop over the elements e_1 along direction 1
+                for (int e_1 = begin[1]; e_1 < end[1]; ++e_1) {
+                    // Number of the first element of the row among those
+                    // of the rank
+                    std::int32_t e =
+                        (begin[0] - owned.begin[0])
+                        + width_0
+                              * ((e_1 - owned.begin[1])
+                                 + width_1 * (e_2 - owned.begin[2]));
+
+                    // Loop over the elements e_0 of the row along
+                    // direction 0
+                    for (int e_0 = begin[0]; e_0 < end[0]; ++e_0) {
+                        const double before = weight_of[e];
+                        const double after = weight_of[elements.after(e, k)];
+
+                        // A face of equal weights adds nothing, and
+                        // neither its closest points nor its data are
+                        // asked. The data are those at the closest points
+                        if (before != after) {
+                            condition.points_on(k, {e_0, e_1, e_2}, points);
+                            closest_points.resize(points.rows(), points.cols());
+                            closest(points, closest_points);
+                            values.resize(points.cols(), 1);
+                            data(closest_points, values);
+                            condition.vector_on(k, {e_0, e_1, e_2}, before,
+                                                after, closest_points, values,
+                                                workspace, face_vector);
+                            space.dofs_across(e, k, dofs);
+                            vector.add(dofs, face_vector);
+                        }
+
+                        ++e;
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SkeletonGhostPenalty<d>& penalty,
               const FunctionSpace<d>& space,
               const ElementWeights<d>& weights,
@@ -1663,6 +1970,17 @@ template void assemble<1>(const SkeletonNitscheCondition<1>&,
                           const ConditionData&,
                           const ElementWeights<1>&,
                           VectorBlock);
+template void assemble<1>(const SkeletonNitscheCondition<1>&,
+                          const FunctionSpace<1>&,
+                          const ClosestPoints&,
+                          const ElementWeights<1>&,
+                          MatrixBlock);
+template void assemble<1>(const SkeletonNitscheCondition<1>&,
+                          const FunctionSpace<1>&,
+                          const ClosestPoints&,
+                          const ConditionData&,
+                          const ElementWeights<1>&,
+                          VectorBlock);
 template void assemble<1>(const SkeletonGhostPenalty<1>&,
                           const FunctionSpace<1>&,
                           const ElementWeights<1>&,
@@ -1725,6 +2043,17 @@ template void assemble<2>(const SkeletonNitscheCondition<2>&,
                           const ConditionData&,
                           const ElementWeights<2>&,
                           VectorBlock);
+template void assemble<2>(const SkeletonNitscheCondition<2>&,
+                          const FunctionSpace<2>&,
+                          const ClosestPoints&,
+                          const ElementWeights<2>&,
+                          MatrixBlock);
+template void assemble<2>(const SkeletonNitscheCondition<2>&,
+                          const FunctionSpace<2>&,
+                          const ClosestPoints&,
+                          const ConditionData&,
+                          const ElementWeights<2>&,
+                          VectorBlock);
 template void assemble<2>(const SkeletonGhostPenalty<2>&,
                           const FunctionSpace<2>&,
                           const ElementWeights<2>&,
@@ -1784,6 +2113,17 @@ template void assemble<3>(const SkeletonNitscheCondition<3>&,
                           MatrixBlock);
 template void assemble<3>(const SkeletonNitscheCondition<3>&,
                           const FunctionSpace<3>&,
+                          const ConditionData&,
+                          const ElementWeights<3>&,
+                          VectorBlock);
+template void assemble<3>(const SkeletonNitscheCondition<3>&,
+                          const FunctionSpace<3>&,
+                          const ClosestPoints&,
+                          const ElementWeights<3>&,
+                          MatrixBlock);
+template void assemble<3>(const SkeletonNitscheCondition<3>&,
+                          const FunctionSpace<3>&,
+                          const ClosestPoints&,
                           const ConditionData&,
                           const ElementWeights<3>&,
                           VectorBlock);
