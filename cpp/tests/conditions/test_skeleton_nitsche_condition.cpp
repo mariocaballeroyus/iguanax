@@ -28,6 +28,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <mpi.h>
+#include <unsupported/Eigen/KroneckerProduct>
 
 using iguanax::BSpline;
 using iguanax::CartesianPartition;
@@ -633,6 +634,417 @@ std::array<double, 3> differences_to_fitted(
     return differences;
 }
 
+/// @brief Round-off allowed in what a condition leaves on a polynomial of
+///        the space shifted beyond its elements, relative to the largest
+///        entry: the functions are large there, and cancel in the polynomial
+constexpr double cancellation_tolerance = 1e-8;
+
+/// @brief Closest points of the tests to some points: each moved along every
+///        direction by a smooth function of its coordinates, to either side
+///        and up to a reach
+void moved_from(const Eigen::MatrixXd& points,
+                double reach,
+                Eigen::MatrixXd& closest)
+{
+    closest.resize(points.rows(), points.cols());
+
+    // Loop over the points q
+    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+        double sum = 0.0;
+
+        // Loop over the directions k, for a sum of the coordinates
+        for (Eigen::Index k = 0; k < points.rows(); ++k) {
+            sum += static_cast<double>(k + 1) * points(k, q);
+        }
+
+        // Loop over the directions k, each moved on its own
+        for (Eigen::Index k = 0; k < points.rows(); ++k) {
+            closest(k, q) =
+                points(k, q)
+                + reach
+                      * std::sin(2.0 * sum + 0.7 * static_cast<double>(k)
+                                 + 0.3);
+        }
+    }
+}
+
+/// @brief Every order of the series of a shift: up to the degree in each
+///        direction, with direction 0 fastest
+template<int d>
+std::vector<std::array<int, d>> orders_of_shift(
+    const std::array<KnotVector, d>& knots)
+{
+    std::vector<std::array<int, d>> orders;
+    std::array<int, d> beta{};
+    bool more = true;
+
+    // Loop over the orders beta, each the one before it with one more along
+    // direction 0
+    while (more) {
+        orders.push_back(beta);
+
+        int l = 0;
+
+        // Loop over the directions l whose order passes the degree: it
+        // starts again, and the next direction takes one more
+        while (l < d && ++beta[l] > knots[l].degree()) {
+            beta[l] = 0;
+            ++l;
+        }
+
+        more = l < d;
+    }
+
+    return orders;
+}
+
+/// @brief Table of the means of the functions of a face shifted to some
+///        points, by the definition of the shift: the series of each
+///        function about the point of the face, from the element of its
+///        side, with every derivative of an order up to the degree in each
+///        direction. Of size (num_functions,num_points)
+template<int d>
+Eigen::MatrixXd shifted_by_series(const std::array<KnotVector, d>& knots,
+                                  int k,
+                                  const std::array<int, d>& element,
+                                  const std::array<double, 2>& shares,
+                                  const Eigen::MatrixXd& points,
+                                  const Eigen::MatrixXd& closest)
+{
+    const Eigen::Index num_points = points.cols();
+    std::array<Eigen::MatrixXd, 3> factors;
+
+    // Loop over the directions l, each with the series of its functions
+    for (int l = 0; l < d; ++l) {
+        const BSpline basis(knots[l]);
+        const int degree = knots[l].degree();
+        const Eigen::Index num_active = knots[l].num_active();
+        const Eigen::Index num_new =
+            l == k ? knots[l].first_active(element[l] + 1)
+                         - knots[l].first_active(element[l])
+                   : 0;
+        const int num_sides = l == k ? 2 : 1;
+
+        std::vector<Eigen::MatrixXd> derivatives(
+            static_cast<std::size_t>(degree) + 1);
+
+        factors[l] = Eigen::MatrixXd::Zero(num_active + num_new, num_points);
+
+        // Loop over the sides: along the normal the element before, whose
+        // functions come first, and the one after, whose functions come last
+        for (int side = 0; side < num_sides; ++side) {
+            const double share = l == k ? shares[side] : 1.0;
+            const Eigen::Index first = side == 1 ? num_new : 0;
+
+            // Loop over the points q of the face
+            for (Eigen::Index q = 0; q < num_points; ++q) {
+                const std::array<double, 1> at{points(l, q)};
+                const double distance = closest(l, q) - points(l, q);
+
+                basis.derivatives_on(element[l] + side, at, derivatives);
+
+                // distance^b / b!
+                double power = 1.0;
+
+                // Loop over the orders b of the series
+                for (int b = 0; b <= degree; ++b) {
+                    factors[l].col(q).segment(first, num_active) +=
+                        share * power
+                        * derivatives[static_cast<std::size_t>(b)].col(0);
+                    power *= distance / (b + 1);
+                }
+            }
+        }
+    }
+
+    Eigen::MatrixXd table;
+
+    // Loop over the points q: the products of the functions of the directions
+    for (Eigen::Index q = 0; q < num_points; ++q) {
+        Eigen::MatrixXd column = factors[0].col(q);
+
+        // Loop over the directions l after the first, each slower
+        for (int l = 1; l < d; ++l) {
+            column = Eigen::kroneckerProduct(factors[l].col(q), column).eval();
+        }
+
+        if (q == 0) {
+            table.resize(column.rows(), num_points);
+        }
+
+        table.col(q) = column;
+    }
+
+    return table;
+}
+
+/// @brief Weights of the points of the face after an element along a
+///        direction: the products of those of the rule on the element along
+///        the other directions, in the order of the points
+template<int d>
+Eigen::VectorXd weights_on(const std::array<KnotVector, d>& knots,
+                           const Quadrature<d>& quadrature,
+                           int k,
+                           const std::array<int, d>& element)
+{
+    Eigen::VectorXd weights = Eigen::VectorXd::Ones(1);
+
+    // Loop over the directions l along the face, direction 0 fastest
+    for (int l = 0; l < d; ++l) {
+        if (l == k) {
+            continue;
+        }
+
+        const GaussLegendre& rule = quadrature.rule(l);
+        const double h = length_of(knots[l], element[l]);
+        Eigen::VectorXd of_direction(rule.num_points());
+
+        // Loop over the points q of the rule of direction l
+        for (int q = 0; q < rule.num_points(); ++q) {
+            of_direction[q] = h * rule.weights()[static_cast<std::size_t>(q)];
+        }
+
+        weights = Eigen::kroneckerProduct(of_direction, weights).eval();
+    }
+
+    return weights;
+}
+
+/// @brief Largest differences, over the faces of the calling rank normal
+///        to every direction, between the matrix and the vector of a
+///        condition with its values at the closest points and the terms of
+///        its method combined here, with the shift by its definition: the
+///        consistency term and the flux of the test function from forms of
+///        their own, the adjoint term from a form with a term per derivative
+///        of the series of the trial function, and the penalty from the
+///        table of the series. The closest points lie up to a reach from the
+///        points of a face. Each difference is relative to the largest entry
+///        of its face when that exceeds one
+template<int d>
+std::array<double, 2> largest_shifted_errors(
+    const FunctionSpace<d>& space,
+    const std::array<KnotVector, d>& knots,
+    const Flux<d>& flux,
+    double theta,
+    double chi,
+    std::size_t first_pair,
+    double reach)
+{
+    const Quadrature<d> quadrature = quadrature_of<d>();
+    const SkeletonNitscheCondition<d> condition(space, quadrature, flux, theta,
+                                                chi);
+    const std::vector<std::array<int, d>> orders = orders_of_shift<d>(knots);
+    const int num_orders = static_cast<int>(orders.size());
+
+    typename SkeletonNitscheCondition<d>::Workspace workspace;
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd closest;
+    Eigen::MatrixXd values;
+    Eigen::MatrixXd matrix;
+    Eigen::VectorXd vector;
+    std::array<Eigen::MatrixXd, 3> tables;
+    std::array<Eigen::VectorXd, 2> vectors;
+    Eigen::MatrixXd selected;
+    Eigen::MatrixXd piece;
+    Eigen::VectorXd vector_piece;
+
+    std::array<double, 2> errors{0.0, 0.0};
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < d; ++k) {
+        const std::vector<FluxTerm<d>>& normal_flux = flux[k];
+        const typename CartesianPartition<d>::Box box =
+            space.elements().owned_box_before(k);
+
+        // Forms with constants of one, from every side: the flux of the
+        // trial function by the test function, the flux of the test
+        // function by each derivative of the series of the trial function,
+        // and the flux of the test function
+        std::vector<SkeletonBilinearTerm<d>> flux_terms;
+        std::vector<SkeletonBilinearTerm<d>> series_terms;
+        std::vector<SkeletonLinearTerm<d>> flux_tests;
+
+        // Loop over the terms of the flux along the normal
+        for (const FluxTerm<d>& term : normal_flux) {
+            // Loop over the sides of the test function
+            for (const Side test_side : sides) {
+                flux_tests.push_back({test_side, term.orders});
+
+                // Loop over the sides of the trial function
+                for (const Side trial_side : sides) {
+                    flux_terms.push_back(
+                        {test_side, {}, trial_side, term.orders, 1.0});
+
+                    // Loop over the orders of the series
+                    for (const std::array<int, d>& order : orders) {
+                        series_terms.push_back(
+                            {test_side, term.orders, trial_side, order, 1.0});
+                    }
+                }
+            }
+        }
+
+        const SkeletonBilinearForm<d> flux_form(space, space, quadrature, k,
+                                                flux_terms);
+        const SkeletonBilinearForm<d> series_form(space, space, quadrature, k,
+                                                  series_terms);
+        const SkeletonLinearForm<d> flux_vectors(space, quadrature, k,
+                                                 flux_tests);
+
+        const int num_active = knots[k].num_active();
+        const double beta = chi * num_active * num_active;
+
+        // Loop over the faces n of the rank normal to direction k
+        for (int n = 0; n < num_in<d>(box); ++n) {
+            const std::array<int, d> element = element_of<d>(box, n);
+            const std::size_t pair = first_pair
+                                     + natural_index<d>(knots, element)
+                                     + static_cast<std::size_t>(k);
+            const std::array<double, 2>& weights =
+                weight_pairs[pair % weight_pairs.size()];
+
+            const double jump = weights[0] - weights[1];
+            const double share = weights[0] / (weights[0] + weights[1]);
+            const std::array<double, 2> shares{share, 1.0 - share};
+            const double inverse_length =
+                shares[0] / length_of(knots[k], element[k])
+                + shares[1] / length_of(knots[k], element[k] + 1);
+            const double penalty = beta * std::abs(jump) * inverse_length;
+
+            // The vector comes first: it must not count on the tables that
+            // the matrix of its face leaves in the scratch memory
+            condition.points_on(k, element, points);
+            moved_from(points, reach, closest);
+            imposed_at(closest, values);
+            condition.vector_on(k, element, weights[0], weights[1], closest,
+                                values, workspace, vector);
+            condition.matrix_on(k, element, weights[0], weights[1], closest,
+                                workspace, matrix);
+
+            // -j <{{N}}, {{F(M)}}>, which has no shift
+            Eigen::MatrixXd expected =
+                Eigen::MatrixXd::Zero(matrix.rows(), matrix.cols());
+
+            // Loop over the terms t of the form of the fluxes
+            for (int t = 0; t < flux_form.num_terms(); ++t) {
+                const double constant =
+                    normal_flux[static_cast<std::size_t>(t / 4)].constant;
+
+                selected.setZero(points.cols(), flux_form.num_terms());
+                selected.col(t).setOnes();
+                flux_form.matrix_on(element, selected, tables, piece);
+
+                expected -= jump * constant
+                            * shares[static_cast<std::size_t>(t % 4) / 2]
+                            * shares[static_cast<std::size_t>(t % 2)] * piece;
+            }
+
+            // -theta j <{{F(N)}}, {{S M}}>: the coefficient of the term of
+            // an order of the series is the distances to its powers over
+            // their factorials, by the shares of the two sides and the
+            // constant of the term of the flux
+            selected.resize(points.cols(), series_form.num_terms());
+
+            // Loop over the terms t of the form of the series
+            for (int t = 0; t < series_form.num_terms(); ++t) {
+                const std::array<int, d>& order =
+                    orders[static_cast<std::size_t>(t % num_orders)];
+                const int sides_of = (t / num_orders) % 4;
+                const double constant =
+                    normal_flux[static_cast<std::size_t>(t / (4 * num_orders))]
+                        .constant;
+                const double factor =
+                    -theta * jump * constant
+                    * shares[static_cast<std::size_t>(sides_of) / 2]
+                    * shares[static_cast<std::size_t>(sides_of % 2)];
+
+                // Loop over the points q of the face
+                for (Eigen::Index q = 0; q < points.cols(); ++q) {
+                    double coefficient = factor;
+
+                    // Loop over the directions l
+                    for (int l = 0; l < d; ++l) {
+                        const double distance = closest(l, q) - points(l, q);
+
+                        // Loop over the factors b of the factorial of the
+                        // order along direction l
+                        for (int b = 1; b <= order[l]; ++b) {
+                            coefficient *= distance / b;
+                        }
+                    }
+
+                    selected(q, t) = coefficient;
+                }
+            }
+
+            series_form.matrix_on(element, selected, tables, piece);
+            expected += piece;
+
+            // beta |j| / h <{{S N}}, {{S M}}>
+            const Eigen::MatrixXd shifted = shifted_by_series<d>(
+                knots, k, element, shares, points, closest);
+            const Eigen::VectorXd face_weights =
+                weights_on<d>(knots, quadrature, k, element);
+
+            expected += penalty * shifted * face_weights.asDiagonal()
+                        * shifted.transpose();
+
+            // The vector: the two sides of the flux of the test function
+            // for each term of the flux, and the shifted test function
+            Eigen::VectorXd expected_vector =
+                penalty * shifted * face_weights.cwiseProduct(values.col(0));
+
+            // Loop over the terms t of the form of the fluxes
+            for (int t = 0; t < flux_vectors.num_terms(); ++t) {
+                const double constant =
+                    normal_flux[static_cast<std::size_t>(t / 2)].constant;
+
+                selected.setZero(points.cols(), flux_vectors.num_terms());
+                selected.col(t) = values.col(0);
+                flux_vectors.vector_on(element, selected, vectors,
+                                       vector_piece);
+
+                expected_vector -= theta * jump * constant
+                                   * shares[static_cast<std::size_t>(t % 2)]
+                                   * vector_piece;
+            }
+
+            const bool sized = matrix.rows() == expected.rows()
+                               && matrix.cols() == expected.cols()
+                               && vector.size() == expected_vector.size();
+
+            if (!sized) {
+                return {std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::infinity()};
+            }
+
+            errors[0] = std::max(
+                errors[0], (matrix - expected).cwiseAbs().maxCoeff()
+                               / std::max(1.0, expected.cwiseAbs().maxCoeff()));
+            errors[1] = std::max(
+                errors[1],
+                (vector - expected_vector).cwiseAbs().maxCoeff()
+                    / std::max(1.0, expected_vector.cwiseAbs().maxCoeff()));
+        }
+    }
+
+    return errors;
+}
+
+/// @brief Greville abscissa of a function of a degree of at least one: the
+///        mean of its interior knots, and its coefficient in the coordinate
+double greville(const KnotVector& knots, int function)
+{
+    const int degree = knots.degree();
+    double sum = 0.0;
+
+    for (int j = 1; j <= degree; ++j) {
+        sum += knots.knots()[static_cast<std::size_t>(function + j)];
+    }
+
+    return sum / degree;
+}
+
 } // namespace
 
 TEST_CASE("The matrix and the vector of a face between two elements of other "
@@ -948,6 +1360,274 @@ TEST_CASE("The symmetric condition between two elements is symmetric, the "
     REQUIRE(on_every_rank(symmetric_part <= tolerance * largest));
     REQUIRE(on_every_rank(penalty_difference <= tolerance * largest));
     REQUIRE(on_every_rank(left_on_one <= tolerance * largest));
+}
+
+TEST_CASE("With its values at the closest points, the matrix and the vector "
+          "of a face take the series of the functions about the points of "
+          "the face, with every derivative up to the degree in each direction",
+          "[skeleton_nitsche_condition]")
+{
+    // The skew-symmetric method without a penalty, the symmetric one, the
+    // incomplete one and one between them. Each starts the pairs of weights
+    // at another one, and takes closest points near a face and beyond its
+    // two elements
+    const std::array<std::array<double, 2>, 4> methods{
+        {{-1.0, 0.0}, {1.0, 3.0}, {0.0, 1.5}, {0.5, 2.0}}};
+    const std::array<double, 2> reaches{0.1, 0.6};
+
+    SECTION("In one direction")
+    {
+        const std::array<KnotVector, 1> knots = first_of<1>(test_knots());
+        const FunctionSpace<1> space = space_of<1>(knots);
+
+        // Loop over the methods m
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            const std::array<double, 2> errors = largest_shifted_errors<1>(
+                space, knots, tensor_flux<1>(), methods[m][0], methods[m][1],
+                3 * m, reaches[m % 2]);
+
+            CAPTURE(m, errors[0], errors[1]);
+            REQUIRE(on_every_rank(errors[0] <= tolerance));
+            REQUIRE(on_every_rank(errors[1] <= tolerance));
+        }
+    }
+
+    SECTION("In two directions")
+    {
+        const std::array<KnotVector, 2> knots = first_of<2>(test_knots());
+        const FunctionSpace<2> space = space_of<2>(knots);
+
+        // Loop over the methods m
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            const std::array<double, 2> errors = largest_shifted_errors<2>(
+                space, knots, gradient<2>(), methods[m][0], methods[m][1], m,
+                reaches[m % 2]);
+            const std::array<double, 2> tensor_errors =
+                largest_shifted_errors<2>(space, knots, tensor_flux<2>(),
+                                          methods[m][0], methods[m][1], m + 3,
+                                          reaches[(m + 1) % 2]);
+
+            CAPTURE(m, errors[0], errors[1], tensor_errors[0],
+                    tensor_errors[1]);
+            REQUIRE(on_every_rank(errors[0] <= tolerance));
+            REQUIRE(on_every_rank(errors[1] <= tolerance));
+            REQUIRE(on_every_rank(tensor_errors[0] <= tolerance));
+            REQUIRE(on_every_rank(tensor_errors[1] <= tolerance));
+        }
+    }
+
+    SECTION("In three directions")
+    {
+        const std::array<KnotVector, 3> knots = test_knots();
+        const FunctionSpace<3> space = space_of<3>(knots);
+
+        // Loop over the methods m
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            const std::array<double, 2> errors = largest_shifted_errors<3>(
+                space, knots, m == 1 ? tensor_flux<3>() : gradient<3>(),
+                methods[m][0], methods[m][1], m, reaches[m % 2]);
+
+            CAPTURE(m, errors[0], errors[1]);
+            REQUIRE(on_every_rank(errors[0] <= tolerance));
+            REQUIRE(on_every_rank(errors[1] <= tolerance));
+        }
+    }
+
+    SECTION("On the faces of each rank of a space cut among the ranks")
+    {
+        // Elements of three lengths along direction 0, two per rank and one
+        // more, with single and double knots of degree 2: the closest points
+        // of the faces of a rank lie on elements of the next one too
+        int size = 0;
+        MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+        const int num_elements = 2 * size + 1;
+        std::vector<double> breakpoints{0.0};
+        std::vector<int> multiplicities;
+
+        for (int e = 0; e < num_elements; ++e) {
+            breakpoints.push_back(breakpoints.back() + 0.5 + 0.25 * (e % 3));
+        }
+
+        for (int b = 1; b < num_elements; ++b) {
+            multiplicities.push_back(1 + b % 2);
+        }
+
+        const std::array<KnotVector, 2> knots{
+            basis_over(2, breakpoints, multiplicities).knot_vector(),
+            test_knots()[1]};
+        const FunctionSpace<2> space(
+            knots, CartesianPartition<2>(MPI_COMM_WORLD, {num_elements, 3},
+                                         {size, 1}));
+
+        // Loop over the methods m
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            const std::array<double, 2> errors = largest_shifted_errors<2>(
+                space, knots, tensor_flux<2>(), methods[m][0], methods[m][1], m,
+                reaches[m % 2]);
+
+            CAPTURE(m, errors[0], errors[1]);
+            REQUIRE(on_every_rank(errors[0] <= tolerance));
+            REQUIRE(on_every_rank(errors[1] <= tolerance));
+        }
+    }
+}
+
+TEST_CASE("With the closest points at the points of a face, the condition is "
+          "that of the values imposed at those points, and it leaves on a "
+          "coordinate that takes its values at any closest points what that "
+          "one leaves",
+          "[skeleton_nitsche_condition]")
+{
+    const std::array<KnotVector, 3> knots = test_knots();
+    const FunctionSpace<3> space = space_of<3>(knots);
+    const Quadrature<3> quadrature = quadrature_of<3>();
+    const Flux<3> flux = tensor_flux<3>();
+
+    const SkeletonNitscheCondition<3> penalty_free(space, quadrature, flux,
+                                                   -1.0, 0.0);
+    const SkeletonNitscheCondition<3> symmetric(space, quadrature, flux, 1.0,
+                                                2.0);
+    const SkeletonNitscheCondition<3> incomplete(space, quadrature, flux, 0.0,
+                                                 1.5);
+    const std::array<const SkeletonNitscheCondition<3>*, 3> conditions{
+        &penalty_free, &symmetric, &incomplete};
+
+    SkeletonNitscheCondition<3>::Workspace workspace;
+    Eigen::MatrixXd points;
+    Eigen::MatrixXd closest;
+    Eigen::MatrixXd values;
+    Eigen::MatrixXd matrix;
+    Eigen::MatrixXd shifted_matrix;
+    Eigen::VectorXd vector;
+    Eigen::VectorXd shifted_vector;
+
+    double matrix_difference = 0.0;
+    double vector_difference = 0.0;
+    double left_on_one = 0.0;
+    double left_on_coordinate = 0.0;
+    double largest = 0.0;
+    std::size_t pair = 0;
+
+    // Loop over the directions k normal to the faces
+    for (int k = 0; k < 3; ++k) {
+        const CartesianPartition<3>::Box box =
+            space.elements().owned_box_before(k);
+
+        // Loop over the faces n normal to direction k
+        for (int n = 0; n < num_in<3>(box); ++n) {
+            const std::array<int, 3> element = element_of<3>(box, n);
+            const std::array<double, 2>& weights =
+                weight_pairs[pair++ % weight_pairs.size()];
+
+            // Functions of the face in each direction: along the normal,
+            // those of its two elements
+            std::array<Eigen::Index, 3> num_on_face;
+
+            // Loop over the directions l
+            for (int l = 0; l < 3; ++l) {
+                num_on_face[l] = knots[l].num_active();
+
+                if (l == k) {
+                    num_on_face[l] += knots[l].first_active(element[l] + 1)
+                                      - knots[l].first_active(element[l]);
+                }
+            }
+
+            // Loop over the methods, each a condition
+            for (const SkeletonNitscheCondition<3>* condition : conditions) {
+                condition->points_on(k, element, points);
+                imposed_at(points, values);
+
+                // The closest points at the points of the face
+                condition->matrix_on(k, element, weights[0], weights[1],
+                                     workspace, matrix);
+                condition->vector_on(k, element, weights[0], weights[1], values,
+                                     workspace, vector);
+                condition->matrix_on(k, element, weights[0], weights[1], points,
+                                     workspace, shifted_matrix);
+                condition->vector_on(k, element, weights[0], weights[1], points,
+                                     values, workspace, shifted_vector);
+
+                largest = std::max(largest, matrix.cwiseAbs().maxCoeff());
+                matrix_difference =
+                    std::max(matrix_difference,
+                             (shifted_matrix - matrix).cwiseAbs().maxCoeff());
+                vector_difference =
+                    std::max(vector_difference,
+                             (shifted_vector - vector).cwiseAbs().maxCoeff());
+
+                // Closest points beyond the two elements. A constant and a
+                // coordinate are polynomials of the space, so the shift
+                // gives their values at the closest points, and what the
+                // condition leaves on them is its consistency term alone,
+                // as with the values at the points of the face
+                moved_from(points, 0.6, closest);
+                condition->matrix_on(k, element, weights[0], weights[1],
+                                     closest, workspace, shifted_matrix);
+
+                const Eigen::MatrixXd ones =
+                    Eigen::MatrixXd::Ones(points.cols(), 1);
+
+                condition->vector_on(k, element, weights[0], weights[1],
+                                     closest, ones, workspace, shifted_vector);
+                left_on_one = std::max(
+                    left_on_one,
+                    (shifted_matrix * Eigen::VectorXd::Ones(matrix.cols())
+                     - shifted_vector)
+                        .cwiseAbs()
+                        .maxCoeff());
+
+                // Loop over the directions c of the coordinates
+                for (int c = 0; c < 3; ++c) {
+                    Eigen::VectorXd coordinate(matrix.cols());
+
+                    // Loop over the functions r of the face: the
+                    // coefficient of each is the Greville abscissa of its
+                    // function along c
+                    for (Eigen::Index r = 0; r < matrix.cols(); ++r) {
+                        Eigen::Index rest = r;
+
+                        // Loop over the directions l before c, whose
+                        // functions vary faster
+                        for (int l = 0; l < c; ++l) {
+                            rest /= num_on_face[l];
+                        }
+
+                        const int r_c = static_cast<int>(rest % num_on_face[c]);
+
+                        coordinate(r) = greville(
+                            knots[c], knots[c].first_active(element[c]) + r_c);
+                    }
+
+                    const Eigen::MatrixXd at_points = points.row(c).transpose();
+                    const Eigen::MatrixXd at_closest =
+                        closest.row(c).transpose();
+
+                    condition->vector_on(k, element, weights[0], weights[1],
+                                         at_points, workspace, vector);
+                    condition->vector_on(k, element, weights[0], weights[1],
+                                         closest, at_closest, workspace,
+                                         shifted_vector);
+                    left_on_coordinate =
+                        std::max(left_on_coordinate,
+                                 ((shifted_matrix * coordinate - shifted_vector)
+                                  - (matrix * coordinate - vector))
+                                     .cwiseAbs()
+                                     .maxCoeff());
+                }
+            }
+        }
+    }
+
+    CAPTURE(matrix_difference, vector_difference, left_on_one,
+            left_on_coordinate, largest);
+    REQUIRE(on_every_rank(largest > 1.0));
+    REQUIRE(on_every_rank(matrix_difference <= tolerance * largest));
+    REQUIRE(on_every_rank(vector_difference <= tolerance * largest));
+    REQUIRE(on_every_rank(left_on_one <= cancellation_tolerance * largest));
+    REQUIRE(
+        on_every_rank(left_on_coordinate <= cancellation_tolerance * largest));
 }
 
 TEST_CASE("A condition between two elements refuses a method that is not "
