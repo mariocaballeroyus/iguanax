@@ -15,6 +15,7 @@ add_library(iguanax
     forms/skeleton_bilinear_form.cpp
     forms/skeleton_linear_form.cpp
     geometry/faceted_boundary.cpp
+    geometry/volume_fractions.cpp
     grid/cartesian_partition.cpp
     grid/element_weights.cpp
     grid/knot_vector.cpp

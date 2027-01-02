@@ -26,6 +26,7 @@
 #include "iguanax/forms/skeleton_bilinear_form.hpp"
 #include "iguanax/forms/skeleton_linear_form.hpp"
 #include "iguanax/geometry/faceted_boundary.hpp"
+#include "iguanax/geometry/volume_fractions.hpp"
 #include "iguanax/grid/cartesian_partition.hpp"
 #include "iguanax/grid/element_weights.hpp"
 #include "iguanax/grid/face.hpp"
