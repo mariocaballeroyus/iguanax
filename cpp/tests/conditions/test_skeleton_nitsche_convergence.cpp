@@ -7,6 +7,7 @@
 #include <iguanax/basis/tensor_bspline.hpp>
 #include <iguanax/conditions/flux.hpp>
 #include <iguanax/conditions/nitsche_condition.hpp>
+#include <iguanax/conditions/skeleton_ghost_penalty.hpp>
 #include <iguanax/conditions/skeleton_nitsche_condition.hpp>
 #include <iguanax/dofs/pattern.hpp>
 #include <iguanax/forms/bilinear_term.hpp>
@@ -56,6 +57,7 @@ using iguanax::Pattern;
 using iguanax::Quadrature;
 using iguanax::SeparableBilinearForm;
 using iguanax::Side;
+using iguanax::SkeletonGhostPenalty;
 using iguanax::SkeletonNitscheCondition;
 using iguanax::TensorBSpline;
 using iguanax::Vector;
@@ -543,6 +545,200 @@ double largest_difference(const std::array<double, 2>& errors,
 ///        of two direct solves of the same problem written in two bases
 constexpr double tolerance = 1e-11;
 
+/// @brief Centre of the disk or the ball of the tests, off the knots of
+///        every grid, and its radius
+constexpr std::array<double, 3> centre{0.03, -0.02, 0.05};
+constexpr double radius = 0.5;
+
+/// @brief Constant of the ghost penalty of the tests
+constexpr double kappa = 1.5;
+
+/// @brief Uniform knot vector of a degree on a number of elements of
+///        [-1, 1]
+KnotVector uniform_on(int degree, int num_elements)
+{
+    const double length = 2.0 / num_elements;
+    std::vector<double> knots(degree + 1, -1.0);
+
+    for (int e = 1; e < num_elements; ++e) {
+        knots.push_back(-1.0 + e * length);
+    }
+
+    knots.insert(knots.end(), degree + 1, 1.0);
+
+    return KnotVector(degree, knots);
+}
+
+/// @brief Closest points of the circle or the sphere of the tests to some
+///        points, none of them its centre
+template<int d>
+void closest_on_body(const Eigen::MatrixXd& points, Eigen::MatrixXd& closest)
+{
+    // Loop over the points q
+    for (Eigen::Index q = 0; q < points.cols(); ++q) {
+        double distance = 0.0;
+
+        // Loop over the directions k, for the distance to the centre
+        for (int k = 0; k < d; ++k) {
+            distance += (points(k, q) - centre[k]) * (points(k, q) - centre[k]);
+        }
+
+        distance = std::sqrt(distance);
+
+        // Loop over the directions k of the closest point
+        for (int k = 0; k < d; ++k) {
+            closest(k, q) =
+                centre[k] + radius * (points(k, q) - centre[k]) / distance;
+        }
+    }
+}
+
+/// @brief Fraction outside the disk or the ball of the tests of each element
+///        that the calling rank owns of a uniform grid of [-1, 1] in every
+///        direction, in the order of their global indices: one and zero
+///        where the element lies wholly outside or inside, and elsewhere
+///        the share of a grid of points of the element that lie outside
+template<int d>
+std::vector<double> fractions_outside(const CartesianPartition<d>& elements,
+                                      int num_elements)
+{
+    // Points per direction of a cut element
+    constexpr int num_samples = 8;
+
+    const double length = 2.0 / num_elements;
+    const double half_diagonal =
+        0.5 * length * std::sqrt(static_cast<double>(d));
+    const auto [begin, end] = elements.owned_box();
+    std::vector<double> owned(static_cast<std::size_t>(elements.num_owned()));
+
+    int num_points = 1;
+
+    for (int k = 0; k < d; ++k) {
+        num_points *= num_samples;
+    }
+
+    // Loop over the elements e of the rank
+    for (std::int32_t e = 0; e < elements.num_owned(); ++e) {
+        std::array<double, d> lower;
+        std::int32_t rest = e;
+        double distance = 0.0;
+
+        // Loop over the directions k, direction 0 fastest
+        for (int k = 0; k < d; ++k) {
+            const int width = end[k] - begin[k];
+
+            lower[k] = -1.0 + (begin[k] + rest % width) * length;
+            rest /= width;
+
+            const double middle = lower[k] + 0.5 * length - centre[k];
+
+            distance += middle * middle;
+        }
+
+        distance = std::sqrt(distance);
+
+        if (distance >= radius + half_diagonal) {
+            owned[static_cast<std::size_t>(e)] = 1.0;
+        }
+        else if (distance <= radius - half_diagonal) {
+            owned[static_cast<std::size_t>(e)] = 0.0;
+        }
+        else {
+            int num_outside = 0;
+
+            // Loop over the points s of the element
+            for (int s = 0; s < num_points; ++s) {
+                int index = s;
+                double square = 0.0;
+
+                // Loop over the directions k, direction 0 fastest
+                for (int k = 0; k < d; ++k) {
+                    const double x =
+                        lower[k]
+                        + (index % num_samples + 0.5) * length / num_samples
+                        - centre[k];
+
+                    index /= num_samples;
+                    square += x * x;
+                }
+
+                num_outside += square > radius * radius ? 1 : 0;
+            }
+
+            owned[static_cast<std::size_t>(e)] =
+                static_cast<double>(num_outside) / num_points;
+        }
+    }
+
+    return owned;
+}
+
+/// @brief Errors in L2 and in the H1 seminorm, by the weights of the
+///        elements, of the Poisson problem with the solution of the tests on
+///        [-1, 1] in every direction without the disk or the ball of the
+///        tests, on a uniform grid: the stiffness and the source by the
+///        fraction of each element outside the body, the values imposed at
+///        the closest points of the body from the faces where the fractions
+///        differ, the ghost penalty, and on the faces of the grid the fitted
+///        method
+template<int d>
+std::array<double, 2> errors_around(
+    MPI_Comm comm,
+    const typename CartesianPartition<d>::MultiIndex& grid_of_ranks,
+    int degree,
+    int num_elements,
+    double theta,
+    double chi)
+{
+    const CartesianPartition<d> elements(
+        comm, in_each_direction<d, int>(num_elements), grid_of_ranks);
+    const FunctionSpace<d> space(
+        in_each_direction<d, KnotVector>(uniform_on(degree, num_elements)),
+        elements);
+    const Quadrature<d> quadrature(
+        in_each_direction<d, GaussLegendre>(GaussLegendre(degree + 2)));
+    const ElementWeights<d> weights(
+        elements, fractions_outside<d>(elements, num_elements));
+
+    Matrix matrix(space, space, Pattern::faces);
+    Vector load(space.index_map());
+    Vector solution = load.duplicate();
+
+    const SeparableBilinearForm<d> form(space, space, quadrature,
+                                        stiffness_terms<d>());
+    const LinearForm<d> load_form(space, quadrature, {LinearTerm<d>{{}}});
+    const SkeletonNitscheCondition<d> condition(space, quadrature,
+                                                gradient_flux<d>(), theta, chi);
+    const SkeletonGhostPenalty<d> penalty(space, quadrature, kappa);
+
+    assemble(form, space, space, weights, matrix);
+    assemble(load_form, space, source_at<d>, weights, load);
+    assemble(condition, space, closest_on_body<d>, weights, matrix);
+    assemble(condition, space, closest_on_body<d>, values_at<d>, weights, load);
+    assemble(penalty, space, weights, matrix);
+
+    // Loop over the directions k normal to the faces of the grid
+    for (int k = 0; k < d; ++k) {
+        // Loop over the two sides of direction k
+        for (const Side side : {Side::lower, Side::upper}) {
+            const NitscheCondition<d> fitted(space, quadrature, {k, side},
+                                             gradient_flux<d>(), theta, chi);
+
+            assemble(fitted, space, matrix);
+            assemble(fitted, space, values_at<d>, load);
+        }
+    }
+
+    matrix.finalize();
+    load.finalize();
+
+    LinearSolver solver(matrix);
+    solver.solve(load, solution);
+    solution.update_ghosts();
+
+    return error_norms<d>(space, solution, weights.values(), degree + 4);
+}
+
 } // namespace
 
 TEST_CASE("With the weight one on the elements of a box and zero on the "
@@ -620,5 +816,106 @@ TEST_CASE("With the weight one on the elements of a box and zero on the "
                         <= tolerance);
             }
         }
+    }
+}
+
+TEST_CASE("Around a circle and a sphere, the Poisson problem with its values "
+          "imposed at the closest points converges at the orders of the degree",
+          "[skeleton_nitsche_convergence]")
+{
+    const int size = num_ranks();
+
+    SECTION("Around a circle")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // The skew-symmetric method without a penalty, and the symmetric one
+        const std::array<std::array<double, 2>, 2> methods{
+            {{-1.0, 0.0}, {1.0, 2.0}}};
+
+        // Elements per direction of the coarse grid of each degree. The fine
+        // one has four times as many, so the orders are those of two
+        // refinements: from one to the next they vary with how the circle
+        // cuts the elements
+        const std::array<int, 3> coarse_sizes{16, 8, 8};
+
+        // Loop over the degrees
+        for (int degree = 1; degree <= 3; ++degree) {
+            const int num_elements =
+                coarse_sizes[static_cast<std::size_t>(degree) - 1];
+
+            // Loop over the methods m
+            for (std::size_t m = 0; m < methods.size(); ++m) {
+                // With a penalty the errors of degree 3 vary widely from one
+                // grid to the next, whatever theta, so a method with one is
+                // solved up to degree 2
+                if (m == 1 && degree == 3) {
+                    continue;
+                }
+
+                const std::array<double, 2> coarse = errors_around<2>(
+                    MPI_COMM_WORLD, grids_2d.at(size), degree, num_elements,
+                    methods[m][0], methods[m][1]);
+                const std::array<double, 2> fine = errors_around<2>(
+                    MPI_COMM_WORLD, grids_2d.at(size), degree, 4 * num_elements,
+                    methods[m][0], methods[m][1]);
+                const std::array<double, 2> orders{
+                    0.5 * std::log2(coarse[0] / fine[0]),
+                    0.5 * std::log2(coarse[1] / fine[1])};
+
+                // Half an order below the best one is asked in L2, where
+                // degree 1 stays below its best order on these grids, and
+                // the degree less a margin in H1
+                CAPTURE(degree, m, coarse[0], coarse[1], fine[0], fine[1],
+                        orders[0], orders[1]);
+                REQUIRE(orders[0] > degree + 0.5);
+                REQUIRE(orders[1] > degree - 0.2);
+            }
+        }
+    }
+
+    SECTION("Around a sphere")
+    {
+        if (!grids_3d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // Degree 2 without a penalty, on 8 and on 12 elements per direction
+        const std::array<double, 2> coarse = errors_around<3>(
+            MPI_COMM_WORLD, grids_3d.at(size), 2, 8, -1.0, 0.0);
+        const std::array<double, 2> fine = errors_around<3>(
+            MPI_COMM_WORLD, grids_3d.at(size), 2, 12, -1.0, 0.0);
+        const std::array<double, 2> orders{
+            std::log(coarse[0] / fine[0]) / std::log(1.5),
+            std::log(coarse[1] / fine[1]) / std::log(1.5)};
+
+        CAPTURE(coarse[0], coarse[1], fine[0], fine[1], orders[0], orders[1]);
+        REQUIRE(orders[0] > 2.5);
+        REQUIRE(orders[1] > 1.8);
+    }
+
+    SECTION("Around a circle, with the errors of a rank alone")
+    {
+        if (!grids_2d.contains(size)) {
+            SKIP("Written for 1 to 4 and for 8 ranks");
+        }
+
+        // The same problem on every rank by itself and on all of them
+        // together: the errors agree to the round-off of the two solves
+        const std::array<double, 2> alone =
+            errors_around<2>(MPI_COMM_SELF, {1, 1}, 2, 16, -1.0, 0.0);
+        const std::array<double, 2> together = errors_around<2>(
+            MPI_COMM_WORLD, grids_2d.at(size), 2, 16, -1.0, 0.0);
+
+        double difference = largest_difference(alone, together);
+
+        MPI_Allreduce(MPI_IN_PLACE, &difference, 1, MPI_DOUBLE, MPI_MAX,
+                      MPI_COMM_WORLD);
+
+        CAPTURE(alone[0], alone[1], together[0], together[1]);
+        REQUIRE(together[0] < 5e-3);
+        REQUIRE(difference <= 1e-8);
     }
 }

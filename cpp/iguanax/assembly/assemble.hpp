@@ -70,6 +70,19 @@ using ConditionData =
     std::function<void(const Eigen::MatrixXd& points, Eigen::MatrixXd& values)>;
 
 /**
+ * @brief Closest points of a boundary to the points of a face
+ *
+ * It is called once per face with the coordinates of all its points, of
+ * size (d,num_points) with one column per point, and fills the coordinates
+ * of the closest point of the boundary to each of them, of the same size,
+ * which the caller has already sized. A condition on the faces between two
+ * elements calls it on the faces where the weights of the two elements
+ * differ, and on no other
+ */
+using ClosestPoints = std::function<void(const Eigen::MatrixXd& points,
+                                         Eigen::MatrixXd& closest)>;
+
+/**
  * @brief Coefficients of a bilinear form at the points of the face between
  *        two elements
  *
@@ -554,6 +567,92 @@ void assemble(const SkeletonNitscheCondition<d>& condition,
 template<int d> requires(d >= 1 && d <= 3)
 void assemble(const SkeletonNitscheCondition<d>& condition,
               const FunctionSpace<d>& space,
+              const ConditionData& data,
+              const ElementWeights<d>& weights,
+              VectorBlock vector);
+
+/**
+ * @brief Adds to a matrix the matrices of a condition on the faces between
+ *        two elements of other weights, with its values imposed at the
+ *        closest points of a boundary, on the faces that belong to the
+ *        calling rank
+ *
+ * It is the assembly of the condition with its values imposed at the
+ * points of the faces, with the shift: on each face where the weights
+ * differ it asks for the closest points of the boundary to the points of
+ * the face, to which the condition shifts its functions. A face of equal
+ * weights adds nothing, and its closest points are not asked. It does not
+ * communicate
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on the faces between two elements
+ * @param space Space of the test and the trial functions
+ * @param closest Closest points of the boundary to the points of a face
+ * @param weights Weights of the elements
+ * @param matrix Block of the space with itself in a matrix, to which its
+ *        own matrix converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the space
+ *         in rows and in columns
+ * @throws std::invalid_argument If the matrix was not created with
+ *         Pattern::faces, which every rank finds alike
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p condition was built on @p space, and @p matrix is its block with
+ *      itself: the sizes do not tell two spaces of equal sizes apart
+ * @pre @p closest does not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ClosestPoints& closest,
+              const ElementWeights<d>& weights,
+              MatrixBlock matrix);
+
+/**
+ * @brief Adds to a vector the vectors of a condition on the faces between
+ *        two elements of other weights, with its values imposed at the
+ *        closest points of a boundary, on the faces that belong to the
+ *        calling rank
+ *
+ * It is the assembly of the condition with its values imposed at the
+ * points of the faces, with the shift: on each face where the weights
+ * differ it asks for the closest points of the boundary to the points of
+ * the face, and evaluates the data at those closest points, the values
+ * that the condition imposes there. A face of equal weights adds nothing,
+ * and neither its closest points nor its data are asked. It does not
+ * communicate
+ *
+ * @tparam d Number of parametric directions, from 1 to 3
+ *
+ * @param condition Condition on the faces between two elements
+ * @param space Space of the test functions
+ * @param closest Closest points of the boundary to the points of a face
+ * @param data Values that the condition imposes, at the closest points
+ * @param weights Weights of the elements
+ * @param vector Block of the space in a vector, to which the vector of
+ *        its index map converts
+ *
+ * @throws std::invalid_argument If the block has not the size of the space
+ * @throws std::invalid_argument If the weights are not those of the
+ *         elements of the space, partitioned alike, which every rank finds
+ *         alike
+ *
+ * @pre @p condition was built on @p space, and @p vector is its block: the
+ *      size does not tell two spaces of equal sizes apart
+ * @pre @p closest and @p data do not throw
+ *
+ * @note Collective
+ */
+template<int d> requires(d >= 1 && d <= 3)
+void assemble(const SkeletonNitscheCondition<d>& condition,
+              const FunctionSpace<d>& space,
+              const ClosestPoints& closest,
               const ConditionData& data,
               const ElementWeights<d>& weights,
               VectorBlock vector);
